@@ -70,6 +70,8 @@ func (s *Server) sanitizedConfig() ServerConfig {
 		}
 		c.K8sClusters = clusters
 	}
+	// 探测配置里的请求头/请求体/事务变量是业务接口凭据（界面不从 /config 读这几段）。
+	maskProbeConfigSecrets(&c)
 	// Never expose the password hash/salt or the MFA secret to the browser.
 	c.Account.Salt, c.Account.Hash, c.Account.MFASecret = "", "", ""
 	c.Users = nil // the user list (with hashes) is served via /api/v1/users, not here

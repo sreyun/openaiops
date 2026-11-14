@@ -249,6 +249,19 @@ func encryptConfigSecrets(c *ServerConfig) {
 			c.APISystems[i].Endpoints[j].Body = encryptSecret(c.APISystems[i].Endpoints[j].Body)
 		}
 	}
+	// 合成事务：初始变量（文档就写着放静态密钥）与各步骤的请求头/请求体，与业务系统同口径加密。
+	// 调用方（ConfigStore.save）同样必须先深拷贝 APITransactions。
+	for i := range c.APITransactions {
+		for k, v := range c.APITransactions[i].Vars {
+			c.APITransactions[i].Vars[k] = encryptSecret(v)
+		}
+		for j := range c.APITransactions[i].Steps {
+			for k, v := range c.APITransactions[i].Steps[j].Headers {
+				c.APITransactions[i].Steps[j].Headers[k] = encryptSecret(v)
+			}
+			c.APITransactions[i].Steps[j].Body = encryptSecret(c.APITransactions[i].Steps[j].Body)
+		}
+	}
 	// 指标抓取目标的请求头（含 Authorization）与 remote_write 令牌是密钥，静态加密
 	for i := range c.ScrapeTargets {
 		for k, v := range c.ScrapeTargets[i].Headers {
@@ -326,6 +339,17 @@ func decryptConfigSecrets(c *ServerConfig) int {
 				c.APISystems[i].Endpoints[j].Headers[k] = decryptSecret(v)
 			}
 			c.APISystems[i].Endpoints[j].Body = decryptSecret(c.APISystems[i].Endpoints[j].Body)
+		}
+	}
+	for i := range c.APITransactions {
+		for k, v := range c.APITransactions[i].Vars {
+			c.APITransactions[i].Vars[k] = decryptSecret(v)
+		}
+		for j := range c.APITransactions[i].Steps {
+			for k, v := range c.APITransactions[i].Steps[j].Headers {
+				c.APITransactions[i].Steps[j].Headers[k] = decryptSecret(v)
+			}
+			c.APITransactions[i].Steps[j].Body = decryptSecret(c.APITransactions[i].Steps[j].Body)
 		}
 	}
 	for i := range c.ScrapeTargets {

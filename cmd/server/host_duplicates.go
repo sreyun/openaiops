@@ -172,6 +172,7 @@ func (s *Server) handleCleanupDuplicates(w http.ResponseWriter, r *http.Request)
 				lastHistoryFallbackReason.Delete(h.ID) // 与 DELETE /hosts/{id} 一致
 				_ = s.cfg.forgetHost(h.ID)
 				s.removeHyperVForHost(h.ID)
+				s.forgetHostTelemetry(h.ID)
 				deleted = append(deleted, h.ID)
 			}
 		}

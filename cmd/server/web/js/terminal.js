@@ -456,6 +456,8 @@ function proceedToTerminal() {
   const pending = TERM_AUTH_PENDING;
   TERM_AUTH_PENDING = null;
   const { id, name, action } = pending;
+  // 一次性的远程执行（如容器内执行命令）：验证通过后重放原请求
+  if (action === "callback") { if (typeof pending.cb === "function") pending.cb(); return; }
   if (action === "desktop") doOpenDesktop(id, name);
   else doOpenTerminal(id, name, pending);
 }

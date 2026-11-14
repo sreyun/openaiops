@@ -276,27 +276,43 @@ func (s *Server) handleHardwareHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Build PromQL query based on metric
-	var promql string
-	switch metric {
-	case "temperature":
-		promql = fmt.Sprintf(`aiops_hardware_temperature{host="%s"`, hostID)
-	case "power":
-		promql = fmt.Sprintf(`aiops_hardware_power_watts{host="%s"`, hostID)
-	case "fan_rpm":
-		promql = fmt.Sprintf(`aiops_hardware_fan_rpm{host="%s"`, hostID)
-	case "health_score":
-		promql = fmt.Sprintf(`aiops_hardware_health_score{host="%s"`, hostID)
-	default:
-		promql = fmt.Sprintf(`aiops_hardware_temperature{host="%s"`, hostID)
-	}
-	if target != "" {
-		promql += fmt.Sprintf(`, target="%s"`, target)
-	}
-	promql += "}"
-
-	points := s.vm.queryRawRange(promql, from, to)
+	points := s.vm.queryRawRange(hardwareHistoryPromQL(metric, hostID, target), from, to)
 	writeJSON(w, http.StatusOK, map[string]any{"points": points})
+}
+
+// forgetHostTelemetry drops a deleted host's in-memory hardware / SNMP / NetFlow
+// state and SNI-DNS observations. 这些缓存直接喂告警评估：主机删了不清，它最后一份
+// 硬件 Critical、SNMP 链路 down / 采集失败、NetFlow 突增会一直出现在告警面与通知里。
+func (s *Server) forgetHostTelemetry(hostID string) {
+	if hostID == "" {
+		return
+	}
+	s.hw.removeHost(hostID)
+	s.snmp.removeHost(hostID)
+	s.nf.remove(hostID)
+	dnsObservations.removeHost(hostID)
+}
+
+// hardwareHistoryPromQL builds the selector for one host's hardware metric.
+//
+// host 与 target 都来自查询参数：原来直接 Sprintf 进 `target="%s"`，一个双引号就能
+// 闭合选择器再拼 `or {__name__=~".+"}`，把 VM 里所有主机、所有指标的序列整库读走——
+// 主机授权只校验了 host，target 才是注入点。这里统一按 PromQL 字符串规则转义。
+func hardwareHistoryPromQL(metric, hostID, target string) string {
+	name := "aiops_hardware_temperature"
+	switch metric {
+	case "power":
+		name = "aiops_hardware_power_watts"
+	case "fan_rpm":
+		name = "aiops_hardware_fan_rpm"
+	case "health_score":
+		name = "aiops_hardware_health_score"
+	}
+	q := name + `{host="` + lblEsc(hostID) + `"`
+	if target != "" {
+		q += `, target="` + lblEsc(target) + `"`
+	}
+	return q + "}"
 }
 
 // handleNetFlowSummary returns Top-N aggregated flow data.
@@ -553,7 +569,7 @@ func (s *Server) handleNetFlowPackets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	promql := fmt.Sprintf(`aiops_netflow_packets{host="%s", source="packet"}`, hostID)
+	promql := fmt.Sprintf(`aiops_netflow_packets{host="%s", source="packet"}`, lblEsc(hostID))
 	points := s.vm.queryRawRange(promql, from, to)
 	writeJSON(w, http.StatusOK, map[string]any{"points": points})
 }

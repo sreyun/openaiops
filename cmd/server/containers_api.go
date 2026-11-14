@@ -280,7 +280,7 @@ func containerRowMatchesQuery(row map[string]any, q string) bool {
 func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request) {
 	hostID := strings.TrimSpace(r.PathValue("hostID"))
 	cid := strings.TrimSpace(r.PathValue("id"))
-	if !s.requireHostAccess(w, r, hostID) {
+	if !s.containerRemoteGate(w, r, hostID) {
 		return
 	}
 	var req struct {
@@ -330,10 +330,40 @@ func (s *Server) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"log": out})
 }
 
+// containerRemoteGate enforces, for a container operation on hostID, the same
+// freeze-window / critical-incident remote gate as the host and container
+// terminals. 容器内执行、启停与 compose 编排都是对主机的远程控制。
+func (s *Server) containerRemoteGate(w http.ResponseWriter, r *http.Request, hostID string) bool {
+	if !s.requireHostAccess(w, r, hostID) {
+		return false
+	}
+	return s.enforceRemoteGate(w, r, hostID, false)
+}
+
+// handleContainerExec runs one non-interactive command inside a container.
+//
+// 这是容器终端的「一次性」版本，必须过同样的闸门：终端总开关、冻结窗/高危事件远程闸门、
+// 终端二次验证；此前只校验了主机授权，终端被全局关闭、处于冻结窗、或者没做终端验证时，
+// 照样可以经这个 POST 在容器里执行任意命令。
 func (s *Server) handleContainerExec(w http.ResponseWriter, r *http.Request) {
 	hostID := strings.TrimSpace(r.PathValue("hostID"))
 	cid := strings.TrimSpace(r.PathValue("id"))
-	if !s.requireHostAccess(w, r, hostID) {
+	if !s.cfg.TerminalEnabled() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": Tr(r, "terminal.disabled")})
+		return
+	}
+	if !s.containerRemoteGate(w, r, hostID) {
+		return
+	}
+	if verified, hasPassword := s.auth.isTerminalVerified(r); !verified {
+		code := "terminal_verify_required"
+		if !hasPassword {
+			code = "terminal_password_not_set"
+		}
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": Tr(r, "terminal_auth."+code),
+			"code":  code,
+		})
 		return
 	}
 	var req struct {
@@ -352,6 +382,11 @@ func (s *Server) handleContainerExec(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(cmd) > 2000 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "command too long"})
+		return
+	}
+	// 与 ops-actions 的 container_exec 同一道危险命令过滤（rm -rf /、反弹 shell 等）。
+	if err := opsValidateCommand(cmd); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	args := map[string]string{"id": cid, "name": strings.TrimSpace(req.Name), "command": cmd}
@@ -409,6 +444,14 @@ func (s *Server) handleContainerComposeAction(w http.ResponseWriter, r *http.Req
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
+	}
+	// ps / logs 只读，冻结窗内照样可以排障；up/down/restart/pull… 才是远程变更。
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "ps", "logs":
+	default:
+		if !s.enforceRemoteGate(w, r, hostID, false) {
+			return
+		}
 	}
 	args := map[string]string{
 		"action":   strings.TrimSpace(req.Action),

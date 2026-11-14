@@ -10,9 +10,53 @@ import (
 
 // ---- custom checks ----
 
+// processCheckHostID returns the managed host a process check reads (its target
+// is "hostID/processName"); "" for every other check type.
+func processCheckHostID(c CustomCheck) string {
+	if c.Type != "process" {
+		return ""
+	}
+	if i := strings.IndexByte(c.Target, '/'); i > 0 {
+		return c.Target[:i]
+	}
+	return ""
+}
+
+// requireCheckAccess enforces the caller's host scope on a stored check by id.
+//
+// 进程拨测读的是那台主机上报的进程表（结果消息里带进程名），此前只在「新建/改目标」时
+// 校验了**提交的**目标：列表、执行、历史、删除都不校验，受限 operator 还能拿别人检查的 ID
+// 提交一个新目标把它整个覆盖掉。非进程类拨测不绑主机，照常放行；不存在的 ID 交给处理器。
+func (s *Server) requireCheckAccess(w http.ResponseWriter, r *http.Request, id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return true
+	}
+	for _, c := range s.cfg.Checks() {
+		if c.ID == id {
+			if hid := processCheckHostID(c); hid != "" {
+				return s.requireHostAccess(w, r, hid)
+			}
+			return true
+		}
+	}
+	return true
+}
+
 func (s *Server) handleGetChecks(w http.ResponseWriter, r *http.Request) {
 	checks := s.cfg.Checks()
+	// 受限账号看不到范围外主机上的进程拨测（结果里有那台主机的进程名）。
+	if can := s.listHostAccess(r); can != nil {
+		kept := checks[:0:0]
+		for _, c := range checks {
+			if hid := processCheckHostID(c); hid == "" || can(hid) {
+				kept = append(kept, c)
+			}
+		}
+		checks = kept
+	}
 	st := s.checks.snapshot()
+	showSecrets := s.probeSecretsVisible(r) // 高级拨测请求头/请求体含鉴权凭据：只读账号只看打码值
 	out := make([]map[string]any, 0, len(checks)+1)
 
 	// Built-in self health-check is always first
@@ -43,7 +87,11 @@ func (s *Server) handleGetChecks(w http.ResponseWriter, r *http.Request) {
 		// HTTP 高级模式配置（供编辑表单回填）
 		m["advanced"] = c.Advanced
 		if c.Advanced {
-			m["method"], m["headers"], m["body"] = c.Method, c.Headers, c.Body
+			headers, body := c.Headers, c.Body
+			if !showSecrets {
+				headers, body = maskHeaderValues(headers), maskSecret(body)
+			}
+			m["method"], m["headers"], m["body"] = c.Method, headers, body
 			m["expect_status"], m["expect_keyword"], m["keyword_is_regex"] = c.ExpectStatus, c.ExpectKeyword, c.KeywordIsRegex
 			m["json_path"], m["json_expect"], m["cert_warn_days"] = c.JSONPath, c.JSONExpect, c.CertWarnDays
 		}
@@ -89,12 +137,14 @@ func (s *Server) handleUpsertCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "check_api.invalid_params")})
 		return
 	}
+	// 覆盖已有检查：先按**已存**检查的主机校验，不能借 ID 把范围外的进程拨测改掉/挪走。
+	if !s.requireCheckAccess(w, r, c.ID) {
+		return
+	}
 	// process 拨测格式 hostID/processName，会读该主机上报的进程表——等同于对主机做持续存在性探测。
-	if c.Type == "process" {
-		if i := strings.IndexByte(c.Target, '/'); i > 0 {
-			if !s.requireHostAccess(w, r, c.Target[:i]) {
-				return
-			}
+	if hid := processCheckHostID(c); hid != "" {
+		if !s.requireHostAccess(w, r, hid) {
+			return
 		}
 	}
 	if c.IntervalSec < 5 {
@@ -115,7 +165,11 @@ func (s *Server) handleUpsertCheck(w http.ResponseWriter, r *http.Request) {
 
 // handleRunCheck triggers one immediate probe of a check (fire-and-forget).
 func (s *Server) handleRunCheck(w http.ResponseWriter, r *http.Request) {
-	s.checks.runNow(r.PathValue("id"))
+	id := r.PathValue("id")
+	if !s.requireCheckAccess(w, r, id) {
+		return
+	}
+	s.checks.runNow(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -123,6 +177,9 @@ func (s *Server) handleRunCheck(w http.ResponseWriter, r *http.Request) {
 // loss over time) for the history-curve view.
 func (s *Server) handleCheckHistory(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.requireCheckAccess(w, r, id) {
+		return
+	}
 	// 优先从 VM 读取（持久化，服务重启后历史仍在）；VM 无数据时回落到本次会话的内存环。
 	var pts []CheckPoint
 	to := time.Now().Unix()
@@ -166,6 +223,9 @@ func (s *Server) handleCheckHistory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteCheck(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.requireCheckAccess(w, r, id) {
+		return
+	}
 	_ = s.cfg.DeleteCheck(id)
 	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "warning", Message: Tz("log.delete_check", id)})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

@@ -29,6 +29,11 @@ func (s *Server) handleRemotePreflight(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "host id required"})
 		return
 	}
+	// 预检结果带冻结窗名称/备注、是否有未决高危事件、关联变更与事件编号——都是那台主机的
+	// 运行情报，范围外主机不能查。
+	if !s.requireHostAccess(w, r, hostID) {
+		return
+	}
 	writeJSON(w, http.StatusOK, s.computeRemotePreflight(r, hostID))
 }
 

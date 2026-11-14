@@ -28,6 +28,26 @@ type nfHostStat struct {
 	surgeBaseline float64 // 并入当前样本之前的基线，供 EvaluateNetFlow 按可配阈值判定突增
 	samples       int
 	dropped       uint64
+	windowSec     int // 上报窗口（秒），决定多久没更新算停更
+}
+
+// nfStaleFloor：NetFlow 统计多久没刷新就不再参与告警评估（窗口更长时取 3 个窗口）。
+const nfStaleFloor = int64(15 * 60)
+
+// stale reports whether the host stopped sending NetFlow windows: the last
+// surge / collector-drop verdict must not keep firing after the feed stopped.
+func (st nfHostStat) stale(now int64) bool {
+	return telemetryStale(st.updatedAt, int64(st.windowSec), now, nfStaleFloor)
+}
+
+// remove drops one host's NetFlow baseline (host deleted).
+func (ns *nfStore) remove(hostID string) {
+	if ns == nil || hostID == "" {
+		return
+	}
+	ns.mu.Lock()
+	delete(ns.byID, hostID)
+	ns.mu.Unlock()
 }
 
 // nfStore 缓存每主机 NetFlow 窗口统计与 EWMA 基线。
@@ -56,6 +76,7 @@ func (ns *nfStore) put(hostID, hostname, ip string, rep shared.NetFlowReport) {
 	}
 	st.hostname, st.ip = hostname, ip
 	st.updatedAt = time.Now().Unix()
+	st.windowSec = win
 	st.curBps = bps
 	st.dropped = rep.Stats.DroppedPackets
 	// 记录"并入本样本之前"的基线，突增判定在 EvaluateNetFlow 按可配阈值进行，避免突增被自身稀释。
@@ -103,6 +124,9 @@ func EvaluateNetFlow(ns *nfStore, th Thresholds) []Alert {
 	var alerts []Alert
 	now := time.Now().Unix()
 	for hostID, st := range ns.snapshot() {
+		if st.stale(now) {
+			continue // 停止上报（采集关闭/agent 下线）时的突增/丢包判定不能一直挂着
+		}
 		surge := st.samples >= nfSurgeMinSamples && st.surgeBaseline > 0 &&
 			st.curBps > ratio*st.surgeBaseline && st.curBps > minBps
 		if surge {

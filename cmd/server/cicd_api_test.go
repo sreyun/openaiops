@@ -78,7 +78,7 @@ func TestCICDConnectionCRUDMasksToken(t *testing.T) {
 
 	// Updating with the masked token must keep the stored secret.
 	upd := httptest.NewRequest(http.MethodPut, "/api/v1/cicd/connections/"+created.ID,
-		strings.NewReader(`{"name":"renamed","provider":"gitlab","project":"infra/platform/api","token":"glpa****n123","enabled":true}`))
+		strings.NewReader(`{"name":"renamed","provider":"gitlab","base_url":"https://gitlab.corp.example/","project":"infra/platform/api","token":"glpa****n123","enabled":true}`))
 	upd.SetPathValue("id", created.ID)
 	rr = httptest.NewRecorder()
 	s.handleCICDConnectionUpdate(rr, upd)

@@ -14,8 +14,12 @@ import (
 func (s *Server) handleScrapeTargets(w http.ResponseWriter, r *http.Request) {
 	targets := s.cfg.ScrapeTargets()
 	st := s.scrapes.snapshot()
+	showSecrets := s.probeSecretsVisible(r) // 抓取请求头（Authorization 等）：只读账号只看打码值
 	out := make([]map[string]any, 0, len(targets))
 	for _, t := range targets {
+		if !showSecrets {
+			t.Headers = maskHeaderValues(t.Headers)
+		}
 		m := map[string]any{
 			"id": t.ID, "name": t.Name, "url": t.URL, "interval_sec": t.IntervalSec,
 			"timeout_sec": t.TimeoutSec, "enabled": t.Enabled, "labels": t.Labels, "headers": t.Headers,

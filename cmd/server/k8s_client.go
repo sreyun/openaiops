@@ -42,6 +42,7 @@ type k8sRESTClient struct {
 	base   string
 	token  string
 	client *http.Client
+	cfg    K8sClusterConfig // 原始集群配置：kubectl 路径据此生成带 CA / 客户端证书的 kubeconfig
 }
 
 type k8sListResult struct {
@@ -99,6 +100,7 @@ func newK8sRESTClient(cfg K8sClusterConfig) (*k8sRESTClient, error) {
 		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
 	return &k8sRESTClient{
+		cfg:   cfg,
 		base:  strings.TrimRight(ep.Server, "/"),
 		token: ep.Token,
 		client: &http.Client{
@@ -548,31 +550,54 @@ func writeTempKubeconfig(cfg K8sClusterConfig) (path string, cleanup func(), err
 		cleanup()
 		return "", nil, err
 	}
-	body := fmt.Sprintf(`apiVersion: v1
-kind: Config
-clusters:
-- cluster:
-    server: %s
-    insecure-skip-tls-verify: %v
-  name: aiops
-contexts:
-- context:
-    cluster: aiops
-    user: aiops
-  name: aiops
-current-context: aiops
-users:
-- name: aiops
-  user:
-    token: %s
-`, ep.Server, ep.Insecure || ep.CACert == "", ep.Token)
-	if _, err := tmp.WriteString(body); err != nil {
+	body, err := kubeconfigForEndpoint(ep)
+	if err != nil {
+		tmp.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if _, err := tmp.Write(body); err != nil {
 		tmp.Close()
 		cleanup()
 		return "", nil, err
 	}
 	tmp.Close()
 	return tmp.Name(), cleanup, nil
+}
+
+// kubeconfigForEndpoint renders a kubeconfig for kubectl from a resolved endpoint.
+//
+// 原来手写 Sprintf 模板：API Server + Token + CA 的集群写成 insecure-skip-tls-verify: false
+// 却**不带** certificate-authority-data，kubectl 对私有 CA 必然 x509 校验失败（apply /
+// 建命名空间全挂）；Pod exec 更是写死 insecure-skip-tls-verify: true 只带 token——配了 CA
+// 的集群也不校验证书，中间人可截走 ServiceAccount 令牌，客户端证书认证的集群则匿名 401。
+// 这里按端点如实生成：有 CA 写 CA，只有显式勾选才跳过校验，带上客户端证书；结构化
+// 序列化也避免了 token / 地址里的特殊字符破坏 YAML。
+func kubeconfigForEndpoint(ep k8sEndpoint) ([]byte, error) {
+	cluster := map[string]any{"server": ep.Server}
+	switch {
+	case ep.Insecure:
+		cluster["insecure-skip-tls-verify"] = true
+	case ep.CACert != "":
+		cluster["certificate-authority-data"] = base64.StdEncoding.EncodeToString([]byte(ep.CACert))
+	}
+	user := map[string]any{}
+	if ep.Token != "" {
+		user["token"] = ep.Token
+	}
+	if ep.ClientCertPEM != "" && ep.ClientKeyPEM != "" {
+		user["client-certificate-data"] = base64.StdEncoding.EncodeToString([]byte(ep.ClientCertPEM))
+		user["client-key-data"] = base64.StdEncoding.EncodeToString([]byte(ep.ClientKeyPEM))
+	}
+	doc := map[string]any{
+		"apiVersion":      "v1",
+		"kind":            "Config",
+		"clusters":        []any{map[string]any{"name": "aiops", "cluster": cluster}},
+		"contexts":        []any{map[string]any{"name": "aiops", "context": map[string]any{"cluster": "aiops", "user": "aiops"}}},
+		"current-context": "aiops",
+		"users":           []any{map[string]any{"name": "aiops", "user": user}},
+	}
+	return yaml.Marshal(doc)
 }
 
 func kubectlBin() (string, error) {
@@ -605,38 +630,17 @@ func (c *k8sRESTClient) PodExecShort(namespace, name, command string, timeoutSec
 	if err != nil {
 		return "", err
 	}
-	tmp, err := os.CreateTemp("", "aiops-kubeconfig-*.yaml")
+	// 与 apply / 建命名空间同一份 kubeconfig：原样 kubeconfig（含客户端证书）或按
+	// API Server + Token + CA 如实生成，绝不再一律跳过 TLS 校验。
+	kcPath, cleanup, err := writeTempKubeconfig(c.cfg)
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(tmp.Name())
-	kc := fmt.Sprintf(`apiVersion: v1
-kind: Config
-clusters:
-- cluster:
-    server: %s
-    insecure-skip-tls-verify: true
-  name: aiops
-contexts:
-- context:
-    cluster: aiops
-    user: aiops
-  name: aiops
-current-context: aiops
-users:
-- name: aiops
-  user:
-    token: %s
-`, c.base, c.token)
-	if _, err := tmp.WriteString(kc); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	tmp.Close()
+	defer cleanup()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 	args := []string{
-		"--kubeconfig", tmp.Name(),
+		"--kubeconfig", kcPath,
 		"exec", "-n", ns, pod, "--",
 		"sh", "-c", cmd,
 	}

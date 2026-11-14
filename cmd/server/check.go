@@ -90,9 +90,11 @@ type checkRunner struct {
 }
 
 func newCheckRunner(cfg *ConfigStore, store *Store, notifier *Notifier, selfAddr string) *checkRunner {
-	httpc := newGuardedHTTPClient(5 * time.Second) // SSRF: block cloud metadata; private nets OK by default
+	// SSRF: block cloud metadata; private nets OK by default. 拨测走不复用连接的专用
+	// Transport，否则 DNS/TCP/TLS 分段与证书天数量到的都是池里旧连接的数据。
+	httpc := newGuardedProbeClient(5 * time.Second)
 	httpc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	httpcAPI := newGuardedHTTPClient(0)
+	httpcAPI := newGuardedProbeClient(0)
 	httpcAPI.Timeout = 0 // per-check TimeoutSec via context (apimon slow APIs)
 	httpcAPI.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &checkRunner{
@@ -389,7 +391,7 @@ func (cr *checkRunner) transition(c CustomCheck, up bool, msg string) {
 	if lvl == "" {
 		lvl = "critical"
 	}
-	a := Alert{Level: lvl, Type: "check", Scope: c.ID, Hostname: c.Name, Timestamp: time.Now().Unix()}
+	a := Alert{HostID: processCheckHostID(c), Level: lvl, Type: "check", Scope: c.ID, Hostname: c.Name, Timestamp: time.Now().Unix()}
 	if up {
 		a.Level = "info"
 		a.Message = Tz("check.custom_recovered", c.Name)
@@ -956,6 +958,10 @@ func (cr *checkRunner) DownAlerts() []Alert {
 		}
 		cs := snap[c.ID]
 		st := cs.st
+		// 进程拨测绑定在具体主机上：带上 HostID，告警面 / 告警历史 / 事件才会按主机范围
+		// 过滤（filterAlertsForUser 放行 HostID 为空的平台级告警），冻结窗、按主机的告警
+		// 收件人等也才能对上这台机器。
+		hostID := processCheckHostID(c)
 
 		// Existing boolean down/up alert
 		if cs.down {
@@ -964,7 +970,8 @@ func (cr *checkRunner) DownAlerts() []Alert {
 				lvl = "critical"
 			}
 			out = append(out, Alert{
-				Level: lvl, Type: "check", Scope: c.ID, Hostname: c.Name,
+				HostID: hostID,
+				Level:  lvl, Type: "check", Scope: c.ID, Hostname: c.Name,
 				Since:   cs.since,
 				Message: Tz("check.custom_failed", c.Name, st.Message), Timestamp: st.CheckedAt,
 			})
@@ -1065,7 +1072,8 @@ func (cr *checkRunner) DownAlerts() []Alert {
 					lv := classify(fc, float64(th.CheckProcFailWarn), float64(th.CheckProcFailCrit))
 					if lv != "" {
 						out = append(out, Alert{
-							Level: lv, Type: "check", Scope: c.ID + "/proc_fail", Hostname: c.Name,
+							HostID: hostID,
+							Level:  lv, Type: "check", Scope: c.ID + "/proc_fail", Hostname: c.Name,
 							Message: Tz("alert.check_proc_fail", cs.fails),
 							Value:   fc, Timestamp: now,
 						})
