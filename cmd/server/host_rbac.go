@@ -199,11 +199,12 @@ func (s *Server) requirePlaybookExecutionHostAccess(w http.ResponseWriter, r *ht
 	if !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return true
 	}
+	can := s.hostAccessFor(u)
 	for hid := range exec.HostResults {
 		if strings.TrimSpace(hid) == "" {
 			continue
 		}
-		if !s.userCanAccessHost(u, hid) {
+		if !can(hid) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权访问该主机（主机组/标签授权）"})
 			return false
 		}
@@ -211,11 +212,41 @@ func (s *Server) requirePlaybookExecutionHostAccess(w http.ResponseWriter, r *ht
 	return true
 }
 
+// memoHostAccess caches a host predicate per host ID for one request: list
+// filters ask about the same few hosts over and over (every incident / run /
+// record of a host), and each miss of hostAccessFor's closure copies the host.
+// Not safe for concurrent use; keep it inside one request goroutine.
+func memoHostAccess(can func(string) bool) func(string) bool {
+	cache := map[string]bool{}
+	return func(id string) bool {
+		if v, ok := cache[id]; ok {
+			return v
+		}
+		v := can(id)
+		cache[id] = v
+		return v
+	}
+}
+
+// listHostAccess returns the caller's memoised host predicate for filtering a
+// list, or nil when the caller is not host-restricted (no filtering needed).
+//
+// The predicate's static inputs (host→folder map copy, folder subtree
+// expansion) are built once per request — the per-row userCanAccessHost calls
+// these filters used to make rebuilt them for every row.
+func (s *Server) listHostAccess(r *http.Request) func(string) bool {
+	can := s.requestHostScope(r)
+	if can == nil {
+		return nil
+	}
+	return memoHostAccess(can)
+}
+
 // filterPlaybookExecutionsForUser drops executions that touch any out-of-scope host.
 // Partial redaction would still leak that foreign hosts were targeted; hide the row.
 func (s *Server) filterPlaybookExecutionsForUser(r *http.Request, list []PlaybookExecution) []PlaybookExecution {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	can := s.listHostAccess(r)
+	if can == nil {
 		return list
 	}
 	out := make([]PlaybookExecution, 0, len(list))
@@ -225,7 +256,7 @@ func (s *Server) filterPlaybookExecutionsForUser(r *http.Request, list []Playboo
 			if strings.TrimSpace(hid) == "" {
 				continue
 			}
-			if !s.userCanAccessHost(u, hid) {
+			if !can(hid) {
 				allowed = false
 				break
 			}
@@ -239,13 +270,13 @@ func (s *Server) filterPlaybookExecutionsForUser(r *http.Request, list []Playboo
 
 // filterIncidentsForUser drops host-bound incidents outside the caller's scope.
 func (s *Server) filterIncidentsForUser(r *http.Request, list []Incident) []Incident {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	can := s.listHostAccess(r)
+	if can == nil {
 		return list
 	}
 	out := make([]Incident, 0, len(list))
 	for _, inc := range list {
-		if strings.TrimSpace(inc.HostID) == "" || s.userCanAccessHost(u, inc.HostID) {
+		if strings.TrimSpace(inc.HostID) == "" || can(inc.HostID) {
 			out = append(out, inc)
 		}
 	}
@@ -272,13 +303,13 @@ func (s *Server) filterAlertsForUser(r *http.Request, alerts []Alert) []Alert {
 
 // filterAlertRecordsForUser mirrors filterAlertsForUser for persistent history.
 func (s *Server) filterAlertRecordsForUser(r *http.Request, records []AlertRecord) []AlertRecord {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	can := s.listHostAccess(r)
+	if can == nil {
 		return records
 	}
 	out := make([]AlertRecord, 0, len(records))
 	for _, rec := range records {
-		if rec.HostID == "" || s.userCanAccessHost(u, rec.HostID) {
+		if rec.HostID == "" || can(rec.HostID) {
 			out = append(out, rec)
 		}
 	}
@@ -322,14 +353,14 @@ func (s *Server) filterTermSessionsForUser(r *http.Request, sessions []termSessi
 
 // filterInventoryRows keeps only inventory maps whose host_id the caller may access.
 func (s *Server) filterInventoryRows(r *http.Request, rows []map[string]any) []map[string]any {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	can := s.listHostAccess(r)
+	if can == nil {
 		return rows
 	}
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		hid, _ := row["host_id"].(string)
-		if hid != "" && s.userCanAccessHost(u, hid) {
+		if hid != "" && can(hid) {
 			out = append(out, row)
 		}
 	}
@@ -480,34 +511,96 @@ func (s *Server) requireTopologyEdgeAccess(w http.ResponseWriter, r *http.Reques
 // caller's host scope. RCA already gates the seed host; without this filter,
 // same_category soft links and crafted edges disclose foreign host timelines.
 func (s *Server) filterTopologyRCAForUser(r *http.Request, rca TopologyRCA) TopologyRCA {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	can := s.requestHostScope(r)
+	if can == nil {
 		return rca
 	}
-	can := s.hostAccessFor(u)
-	hosts := rca.RelatedHosts[:0]
-	kept := map[string]bool{rca.HostID: true}
+	return s.scopeTopologyRCA(can, rca)
+}
+
+// scopeTopologyRCA narrows an RCA result to the hosts can accepts (the seed host
+// itself is always kept: callers gate it before computing the RCA).
+//
+// Every derived field is rebuilt from the narrowed lists: Summary is rendered by
+// computeTopologyRCA from the full result and names foreign hosts, their open
+// incidents and the latest foreign change; Upstream / Downstream carry host:<id>
+// refs; Hints were derived from the unfiltered lists.
+func (s *Server) scopeTopologyRCA(can func(string) bool, rca TopologyRCA) TopologyRCA {
+	seed := rca.HostID
+	ok := func(id string) bool {
+		id = strings.TrimSpace(id)
+		return id == "" || id == seed || can(id)
+	}
+	hosts := make([]TopologyHostHit, 0, len(rca.RelatedHosts))
 	for _, h := range rca.RelatedHosts {
-		if can(h.HostID) {
+		if ok(h.HostID) {
 			hosts = append(hosts, h)
-			kept[h.HostID] = true
 		}
 	}
 	rca.RelatedHosts = hosts
-	incs := rca.OpenIncidents[:0]
+	incs := make([]TopologyIncHit, 0, len(rca.OpenIncidents))
 	for _, inc := range rca.OpenIncidents {
-		if kept[inc.HostID] || can(inc.HostID) {
+		if ok(inc.HostID) {
 			incs = append(incs, inc)
 		}
 	}
 	rca.OpenIncidents = incs
-	chs := rca.RecentChanges[:0]
+	chs := make([]TopologyChangeHit, 0, len(rca.RecentChanges))
 	for _, c := range rca.RecentChanges {
-		if kept[c.HostID] || can(c.HostID) {
+		// Ops change records carry every bound host joined with ",".
+		all := true
+		for _, id := range strings.Split(c.HostID, ",") {
+			if !ok(id) {
+				all = false
+				break
+			}
+		}
+		if all {
 			chs = append(chs, c)
 		}
 	}
 	rca.RecentChanges = chs
+	// Node refs: host:<id> must be in scope; cat:<name> only when every host of
+	// that category is (the same rule as edge visibility). svc/vm/container refs
+	// name no host and come from edges whose other end is the in-scope seed.
+	cats := s.hostCategorySnapshot()
+	keepNode := func(ref string) bool {
+		ref = normalizeTopoRef(ref)
+		switch topoRefKind(ref) {
+		case "host":
+			return ok(topoRefValue(ref))
+		case "cat":
+			for _, id := range s.expandTopoRefToHosts(ref, cats) {
+				if !ok(id) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	filterNodes := func(list []TopologyNodeHit) []TopologyNodeHit {
+		out := make([]TopologyNodeHit, 0, len(list))
+		for _, n := range list {
+			if keepNode(n.Ref) {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	rca.Upstream = filterNodes(rca.Upstream)
+	rca.Downstream = filterNodes(rca.Downstream)
+	edgesConfigured := true
+	for _, h := range rca.Hints {
+		if h == topoHintNoEdges {
+			edgesConfigured = false
+		}
+	}
+	// Same order as computeTopologyRCA: the summary is rendered before hints are set.
+	rca.Hints = nil
+	if rca.HostID != "" {
+		rca.Summary = formatTopologyRCASummary(rca)
+	}
+	rca.Hints = topologyRCAHints(rca, edgesConfigured)
 	return rca
 }
 
@@ -534,19 +627,6 @@ func changeRecordHostIDs(rec ChangeRecord) []string {
 	return out
 }
 
-func (s *Server) userCanAccessAllHosts(u AccountConfig, hostIDs []string) bool {
-	for _, id := range hostIDs {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
-		if !s.userCanAccessHost(u, id) {
-			return false
-		}
-	}
-	return true
-}
-
 // requireChangeAccess enforces host scope on an existing change record.
 func (s *Server) requireChangeAccess(w http.ResponseWriter, r *http.Request, rec ChangeRecord) bool {
 	return s.requireHostIDsAccess(w, r, changeRecordHostIDs(rec))
@@ -556,14 +636,14 @@ func (s *Server) requireChangeAccess(w http.ResponseWriter, r *http.Request, rec
 // 无主机绑定的平台级变更对受限账号仍可见（与无主机事件一致）；一旦挂了 host_id，
 // 必须全部在授权范围内才返回——避免列表本身泄露「范围外主机正在做变更」。
 func (s *Server) filterChangesForUser(r *http.Request, list []ChangeRecord) []ChangeRecord {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	can := s.listHostAccess(r)
+	if can == nil {
 		return list
 	}
 	out := make([]ChangeRecord, 0, len(list))
 	for _, rec := range list {
 		ids := changeRecordHostIDs(rec)
-		if len(ids) == 0 || s.userCanAccessAllHosts(u, ids) {
+		if len(ids) == 0 || hostsAllAllowed(can, ids) {
 			out = append(out, rec)
 		}
 	}
@@ -630,30 +710,20 @@ func (s *Server) requireChangeWindowHosts(w http.ResponseWriter, r *http.Request
 // 与 filterHostsForUser 用同一套判定：解析不出用户、未设限、管理员，三种情况都不过滤。
 // 单独抽出来是因为日志检索要在**环形缓冲的扫描循环里**逐条问一次，不能每条都去解析会话。
 func (s *Server) hostLogVisibility(r *http.Request) func(string) bool {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
-		return nil
-	}
-	// 结果缓存在闭包里：一次检索会对同一批 host_id 反复提问，而 userCanAccessHost
-	// 每次都要查主机、查分组、展开子分组，逐条现算会把日志检索拖慢一个量级。
-	cache := map[string]bool{}
-	return func(hostID string) bool {
-		if v, hit := cache[hostID]; hit {
-			return v
-		}
-		v := s.userCanAccessHost(u, hostID)
-		cache[hostID] = v
-		return v
-	}
+	// 结果缓存在闭包里：一次检索会对同一批 host_id 反复提问，而授权判定要查主机、
+	// 查分组、展开子分组，逐条现算会把日志检索拖慢一个量级。判定的静态输入
+	// （分组映射、子分组展开）也只在这里算一次，不再每台主机重算。
+	return s.listHostAccess(r)
 }
+
 func (s *Server) filterRemediationRunsForUser(r *http.Request, list []RemediationRun) []RemediationRun {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	can := s.listHostAccess(r)
+	if can == nil {
 		return list
 	}
 	out := make([]RemediationRun, 0, len(list))
 	for _, run := range list {
-		if run.HostID == "" || s.userCanAccessHost(u, run.HostID) {
+		if run.HostID == "" || can(run.HostID) {
 			out = append(out, run)
 		}
 	}
@@ -661,13 +731,20 @@ func (s *Server) filterRemediationRunsForUser(r *http.Request, list []Remediatio
 }
 
 func (s *Server) filterTicketsForUser(r *http.Request, list []Ticket) []Ticket {
-	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	can := s.listHostAccess(r)
+	if can == nil {
 		return list
+	}
+	// One snapshot of incident → host for the whole list instead of a locked
+	// linear incidents.Get scan per ticket link.
+	incHosts := s.incidents.hostIDsByID()
+	lookup := func(id int64) (string, bool) {
+		h, ok := incHosts[id]
+		return h, ok
 	}
 	out := make([]Ticket, 0, len(list))
 	for _, tk := range list {
-		if s.userCanAccessTicket(u, tk) {
+		if hostsAllAllowed(can, ticketHostIDsWith(tk, lookup)) {
 			out = append(out, tk)
 		}
 	}
@@ -761,6 +838,15 @@ func (s *Server) requireTicketHostBindings(w http.ResponseWriter, r *http.Reques
 // ticketHostIDs returns every host this ticket is bound to: linked incident host
 // plus any OpsLink of type "host". Empty means platform-level (no host scope).
 func (s *Server) ticketHostIDs(tk Ticket) []string {
+	return ticketHostIDsWith(tk, func(id int64) (string, bool) {
+		inc, ok := s.incidents.Get(id)
+		return inc.HostID, ok
+	})
+}
+
+// ticketHostIDsWith is ticketHostIDs with the incident → host lookup supplied by
+// the caller (list filters pass one snapshot map for the whole list).
+func ticketHostIDsWith(tk Ticket, incidentHost func(int64) (string, bool)) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(id string) {
@@ -772,8 +858,8 @@ func (s *Server) ticketHostIDs(tk Ticket) []string {
 		out = append(out, id)
 	}
 	if tk.IncidentID > 0 {
-		if inc, ok := s.incidents.Get(tk.IncidentID); ok {
-			add(inc.HostID)
+		if h, ok := incidentHost(tk.IncidentID); ok {
+			add(h)
 		}
 	}
 	for _, l := range tk.Links {
@@ -782,8 +868,8 @@ func (s *Server) ticketHostIDs(tk Ticket) []string {
 		}
 		if strings.EqualFold(l.Type, "incident") {
 			if id := parseOpsLinkInt(l.ID); id > 0 {
-				if inc, ok := s.incidents.Get(id); ok {
-					add(inc.HostID)
+				if h, ok := incidentHost(id); ok {
+					add(h)
 				}
 			}
 		}
@@ -801,10 +887,5 @@ func (s *Server) userCanAccessTicket(u AccountConfig, tk Ticket) bool {
 	if len(hosts) == 0 {
 		return true
 	}
-	for _, h := range hosts {
-		if !s.userCanAccessHost(u, h) {
-			return false
-		}
-	}
-	return true
+	return hostsAllAllowed(s.hostAccessFor(u), hosts)
 }

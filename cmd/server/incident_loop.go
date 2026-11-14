@@ -156,7 +156,8 @@ func (s *Server) loopDryRun(w http.ResponseWriter, r *http.Request, inc Incident
 		}
 	}
 	if s.cfg != nil {
-		if win, frozen := s.cfg.activeFreezeWindow(inc.HostID, inc.Type, time.Now().Unix()); frozen {
+		// 冻结窗的 Categories 是主机分类（与 remediation / remote 预检一致），不是告警类型。
+		if win, frozen := s.cfg.activeFreezeWindow(inc.HostID, s.effectiveCategory(inc.HostID), time.Now().Unix()); frozen {
 			notes = append(notes, "处于冻结窗「"+win.Name+"」——修复须审批")
 		}
 	}

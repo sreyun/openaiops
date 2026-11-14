@@ -252,10 +252,15 @@ func (n *Notifier) tick() {
 	for _, a := range resolves {
 		todo = append(todo, transition{a, false, cfg.AlertsEnabled})
 	}
-	// 配置保存后（ResetState）：仍在告警的条目只重推通知，不重复记账。
-	if repush := n.takeRepush(fires); cfg.AlertsEnabled {
-		for _, a := range repush {
+	// 配置保存后（ResetState）：仍在告警且已记账的条目只重推通知，不重复记账；
+	// 告警关闭期间开始、从未记账的条目（启用告警的那次保存最常见）按一次正常触发
+	// 处理——写告警历史、开事件、走自愈，与原先「清空活跃集后重新触发」的结果一致。
+	if pushOnly, unrecorded := n.takeRepush(fires); cfg.AlertsEnabled {
+		for _, a := range pushOnly {
 			n.enqueuePush(cfg, a, true)
+		}
+		for _, a := range unrecorded {
+			todo = append(todo, transition{a, true, true})
 		}
 	}
 
@@ -267,7 +272,8 @@ func (n *Notifier) tick() {
 			incID := n.incidents.OnAlertTransition(t.a, alertKey(t.a), t.firing)
 			if t.firing && incID != 0 {
 				if n.cfg != nil {
-					if w, ok := n.cfg.activeFreezeWindow(t.a.HostID, t.a.Type, time.Now().Unix()); ok {
+					// 冻结窗按主机分类匹配（Categories 写的是主机分类，不是告警类型）。
+					if w, ok := n.cfg.activeFreezeWindow(t.a.HostID, n.hostCategory(t.a.HostID), time.Now().Unix()); ok {
 						// Deduplicate freeze annotations on flapping re-fires of the same incident.
 						note := fmt.Sprintf("处于变更窗/冻结期「%s」", w.Name)
 						already := false
@@ -345,25 +351,50 @@ func (n *Notifier) reconcile(cur map[string]Alert) (fires, resolves []Alert) {
 
 // takeRepush consumes a pending ResetState request and returns the alerts that
 // are still firing and were not just fired in this round (those already go out
-// through dispatch).
-func (n *Notifier) takeRepush(justFired []Alert) []Alert {
+// through dispatch): pushOnly already have an unresolved alert record (only the
+// notification is repeated); unrecorded never went through dispatch — they
+// started while alert notifications were off — and need a full fire.
+func (n *Notifier) takeRepush(justFired []Alert) (pushOnly, unrecorded []Alert) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if !n.repush {
-		return nil
+		return nil, nil
 	}
 	n.repush = false
 	skip := make(map[string]bool, len(justFired))
 	for _, a := range justFired {
 		skip[alertKey(a)] = true
 	}
-	out := make([]Alert, 0, len(n.active))
 	for k, a := range n.active {
-		if !skip[k] {
-			out = append(out, a)
+		if skip[k] {
+			continue
+		}
+		if _, open := n.recordIDs[k]; open {
+			pushOnly = append(pushOnly, a)
+		} else {
+			unrecorded = append(unrecorded, a)
 		}
 	}
-	return out
+	return pushOnly, unrecorded
+}
+
+// hostCategory is the host's effective category (manual override first, like
+// Server.effectiveCategory) — what ChangeWindow.Categories are matched against.
+func (n *Notifier) hostCategory(hostID string) string {
+	if hostID == "" {
+		return ""
+	}
+	if n.cfg != nil {
+		if ov, ok := n.cfg.CategoryOverride(hostID); ok {
+			return ov
+		}
+	}
+	if n.store != nil {
+		if h, ok := n.store.GetHost(hostID); ok && h != nil {
+			return h.Category
+		}
+	}
+	return ""
 }
 
 // enqueuePush 把「往外发」交给一条固定的投递协程，评估循环不再等网络。

@@ -24,6 +24,19 @@ func (s *Server) requestHostScope(r *http.Request) func(string) bool {
 	return s.hostAccessFor(u)
 }
 
+// actorHostScope is requestHostScope for an agent tool call made on behalf of
+// actor (empty actor = system-initiated: unrestricted).
+func (h *SreyunCore) actorHostScope(actor string) func(string) bool {
+	if actor == "" || h == nil || h.s == nil || h.s.cfg == nil {
+		return nil
+	}
+	u, ok := h.s.cfg.UserByName(actor)
+	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+		return nil
+	}
+	return h.s.hostAccessFor(u)
+}
+
 // hostsAllAllowed reports whether every non-empty id passes can (nil = unrestricted).
 func hostsAllAllowed(can func(string) bool, ids []string) bool {
 	if can == nil {
@@ -121,49 +134,101 @@ func (s *Server) filterTopologyEdgesForUser(r *http.Request, edges []TopologyEdg
 	return out
 }
 
-// scopedTopologyRCASummary renders the topology RCA summary of hostID as the
-// caller may see it: rows on out-of-scope hosts are dropped and the summary is
-// rebuilt from what remains (computeTopologyRCA renders it from the full,
-// unfiltered result). Unrestricted callers get the full summary.
-func (s *Server) scopedTopologyRCASummary(r *http.Request, hostID string) string {
-	rca := s.computeTopologyRCA(hostID, 7)
+// hostIDsByID returns incident ID → host ID for every stored incident in one
+// pass under the lock (no Incident copies), for filters that resolve many
+// ticket → incident links per request.
+func (m *incidentManager) hostIDsByID() map[int64]string {
+	if m == nil {
+		return map[int64]string{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int64]string, len(m.incidents))
+	for i := range m.incidents {
+		out[m.incidents[i].ID] = m.incidents[i].HostID
+	}
+	return out
+}
+
+// ---- incident timelines ----
+
+// incidentTopologyRCAHidden replaces stored topology RCA timeline entries in
+// incident lists returned to host-scoped callers (the detail view re-renders
+// the RCA from in-scope rows instead, see scopeIncidentForUser).
+const incidentTopologyRCAHidden = "拓扑 RCA 原文可能涉及授权范围外的主机，列表中不展示；请打开事件详情查看按授权范围重算的拓扑 RCA。"
+
+// scopeIncidentTimeline returns inc with its topology_rca timeline entries
+// rewritten to text(). Timeline is copied first: the slice shares its backing
+// array with the incident manager's state.
+func scopeIncidentTimeline(inc Incident, text func() string) Incident {
+	idx := -1
+	for i, e := range inc.Timeline {
+		if e.Kind == "topology_rca" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return inc
+	}
+	tl := make([]IncidentEvent, len(inc.Timeline))
+	copy(tl, inc.Timeline)
+	for i := idx; i < len(tl); i++ {
+		if tl[i].Kind == "topology_rca" {
+			tl[i].Text = text()
+		}
+	}
+	inc.Timeline = tl
+	return inc
+}
+
+// scopeIncidentForUser prepares one incident for the requesting user.
+//
+// appendTopologyRCAToIncident stores the RCA summary computed over every
+// related host — foreign hostnames, their open incidents (ID and title) and the
+// latest change on them — in the incident's own timeline, which anyone who may
+// view the incident reads. For host-scoped callers those entries are replaced
+// with the RCA re-rendered from in-scope rows (computed at most once per call).
+func (s *Server) scopeIncidentForUser(r *http.Request, inc Incident) Incident {
 	can := s.requestHostScope(r)
 	if can == nil {
-		return rca.Summary
+		return inc
 	}
-	rca = s.filterTopologyRCAForUser(r, rca)
-	cats := s.hostCategorySnapshot()
-	keepNode := func(ref string) bool {
-		ref = normalizeTopoRef(ref)
-		if topoRefKind(ref) == "host" {
-			id := topoRefValue(ref)
-			return id == hostID || can(id)
-		}
-		hids := s.expandTopoRefToHosts(ref, cats)
-		if len(hids) == 0 {
-			return true
-		}
-		for _, id := range hids {
-			if id == hostID || can(id) {
-				return true
+	var cached *string
+	return scopeIncidentTimeline(inc, func() string {
+		if cached == nil {
+			v := incidentTopologyRCAHidden
+			if inc.HostID != "" {
+				v = s.scopeTopologyRCA(can, s.computeTopologyRCA(inc.HostID, 7)).Summary
 			}
+			cached = &v
 		}
-		return false
+		return *cached
+	})
+}
+
+// scopeIncidentsForUser is scopeIncidentForUser for lists: re-computing the RCA
+// of every listed incident would cost a topology walk (and PG queries) per row,
+// so stored entries are replaced with a pointer to the detail view.
+func (s *Server) scopeIncidentsForUser(r *http.Request, list []Incident) []Incident {
+	if s.requestHostScope(r) == nil {
+		return list
 	}
-	filterNodes := func(list []TopologyNodeHit) []TopologyNodeHit {
-		out := make([]TopologyNodeHit, 0, len(list))
-		for _, n := range list {
-			if keepNode(n.Ref) {
-				out = append(out, n)
-			}
-		}
-		return out
+	out := make([]Incident, len(list))
+	for i, inc := range list {
+		out[i] = scopeIncidentTimeline(inc, func() string { return incidentTopologyRCAHidden })
 	}
-	rca.Upstream = filterNodes(rca.Upstream)
-	rca.Downstream = filterNodes(rca.Downstream)
-	// Hints were derived from the unfiltered lists; the rows above speak for themselves.
-	rca.Hints = nil
-	return formatTopologyRCASummary(rca)
+	return out
+}
+
+// scopeIncidentBriefForUser is the cheap single-incident variant used for the
+// echo of mutations (ack / resolve / comment / assign): the UI re-opens the
+// detail view afterwards, which re-renders the scoped RCA.
+func (s *Server) scopeIncidentBriefForUser(r *http.Request, inc Incident) Incident {
+	if s.requestHostScope(r) == nil {
+		return inc
+	}
+	return scopeIncidentTimeline(inc, func() string { return incidentTopologyRCAHidden })
 }
 
 // ---- logs ----

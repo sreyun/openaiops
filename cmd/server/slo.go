@@ -41,6 +41,13 @@ type SLO struct {
 	WindowDays int     `json:"window_days"`           // rolling window
 	CreatedAt  int64   `json:"created_at"`
 	UpdatedAt  int64   `json:"updated_at"`
+	// GlobalFreeze: may a breach of this host-less SLO freeze the whole fleet?
+	// Server-controlled — handleUpsertSLO sets it from the saver's role on every
+	// save (client values are ignored): global freeze windows are admin-only, so
+	// only an admin-saved host-less SLO keeps the platform-wide error-budget
+	// freeze. nil = saved before the field existed (legacy: global freeze).
+	// Host-bound SLOs ignore it (their freeze covers only the measured hosts).
+	GlobalFreeze *bool `json:"global_freeze,omitempty"`
 }
 
 // SLOStatus is an SLO plus its computed health.
@@ -635,6 +642,18 @@ func (m *sloManager) ensureSLOFreezeWindow(s SLO, st SLOStatus) {
 	now := time.Now().Unix()
 	id := "slo-freeze-" + s.ID
 	hosts := sloScopeHostIDs(m.cfg, s)
+	if len(hosts) == 0 && s.GlobalFreeze != nil && !*s.GlobalFreeze {
+		// A host-less SLO saved by a non-admin would freeze every host (and SQL
+		// change execution) — the same effect as a global change window, which
+		// only admins may create. Its breach still raises incidents; no freeze.
+		for _, cur := range m.cfg.ChangeWindows() {
+			if cur.ID == id {
+				_ = m.cfg.DeleteChangeWindow(id)
+				break
+			}
+		}
+		return
+	}
 	for _, cur := range m.cfg.ChangeWindows() {
 		if cur.ID == id && cur.Freeze && cur.Recur == "" && len(cur.Categories) == 0 &&
 			sameNonEmptyStringSet(cur.HostIDs, hosts) && cur.End-now > ttlSec/2 {

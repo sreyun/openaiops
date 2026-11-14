@@ -529,7 +529,8 @@ func (h *SreyunCore) execDiagnoseIncident(args map[string]any) (string, error) {
 	if !cfg.Enabled || cfg.Endpoint == "" || cfg.Model == "" {
 		return capabilityJSON(capabilityResult{OK: false, Error: "AI 未配置或未启用"}), nil
 	}
-	sys := h.s.buildIncidentDiagnosisPrompt(inc)
+	// The topology RCA section names related hosts: render it in the actor's scope.
+	sys := h.s.buildIncidentDiagnosisPromptScoped(h.actorHostScope(scopeActorFromArgs(args)), inc)
 	liveExtra, _ := h.s.gatherLiveDiagnoseEvidence(inc)
 	sys += liveExtra
 	ragQuery := strings.TrimSpace(inc.Title + " " + inc.Type + " " + inc.Hostname)
