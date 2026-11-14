@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -88,15 +90,105 @@ type agentUpdateManager struct {
 	failStreaks map[string]agentUpdateFailStreak
 	// lastScanAt is updated by the periodic fleet scanner.
 	lastScanAt int64
+	// rollbackHolds: host_id → 回滚时的目标版本。操作员把一台主机回滚之后，自动升级
+	// 不能在下一次上报时又把同一个坏版本推回去（回滚恰恰是降级告警里给出的处置手段）。
+	// 手工推送一次非回滚升级、或服务端换了目标版本，才解除。
+	rollbackHolds map[string]string
+	// slots is the fleet-wide execution limit shared by every job. Auto-update is
+	// one job per host, so a per-job semaphore alone never throttles anything:
+	// after a server upgrade every lagging host would download and restart at once.
+	slots chan struct{}
 }
+
+// agentUpdateGlobalConcurrency caps how many hosts execute an update at the same
+// time across ALL jobs (manual and auto). Hosts beyond it stay "pending" in their
+// job — still visible, still holding their in-flight stamp — until a slot frees.
+const agentUpdateGlobalConcurrency = 8
 
 func newAgentUpdateManager() *agentUpdateManager {
 	return &agentUpdateManager{
-		jobs:        map[string]*agentUpdateJob{},
-		inFlight:    map[string]int64{},
-		skipReasons: map[string]agentUpdateSkipInfo{},
-		failStreaks: map[string]agentUpdateFailStreak{},
+		jobs:          map[string]*agentUpdateJob{},
+		inFlight:      map[string]int64{},
+		skipReasons:   map[string]agentUpdateSkipInfo{},
+		failStreaks:   map[string]agentUpdateFailStreak{},
+		rollbackHolds: map[string]string{},
+		slots:         make(chan struct{}, agentUpdateGlobalConcurrency),
 	}
+}
+
+// acquireFleetSlot blocks until a fleet-wide execution slot is free and returns
+// its release func. While waiting, the host row says why it has not started.
+func (m *agentUpdateManager) acquireFleetSlot(hr *agentUpdateHostResult) (release func()) {
+	if m == nil || m.slots == nil {
+		return func() {}
+	}
+	select {
+	case m.slots <- struct{}{}:
+	default:
+		if hr != nil {
+			m.mu.Lock()
+			if hr.Status == "pending" {
+				hr.Message = fmt.Sprintf("queued: waiting for a fleet-wide update slot (at most %d hosts update at once)", cap(m.slots))
+				hr.Updated = time.Now().Unix()
+			}
+			m.mu.Unlock()
+		}
+		m.slots <- struct{}{}
+	}
+	var once sync.Once
+	return func() { once.Do(func() { <-m.slots }) }
+}
+
+// setRollbackHold records that an operator rolled hostID back from target.
+func (m *agentUpdateManager) setRollbackHold(hostID, target string) {
+	if m == nil || hostID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.rollbackHolds == nil {
+		m.rollbackHolds = map[string]string{}
+	}
+	m.rollbackHolds[hostID] = target
+}
+
+// rollbackHold returns the target version hostID was rolled back from, if any.
+func (m *agentUpdateManager) rollbackHold(hostID string) (string, bool) {
+	if m == nil || hostID == "" {
+		return "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.rollbackHolds[hostID]
+	return v, ok
+}
+
+func (m *agentUpdateManager) clearRollbackHold(hostID string) {
+	if m == nil || hostID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.rollbackHolds, hostID)
+}
+
+// hostResultStatus reads hr.Status under the manager lock.
+func (m *agentUpdateManager) hostResultStatus(hr *agentUpdateHostResult) string {
+	if m == nil || hr == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return hr.Status
+}
+
+// agentUpdateJobSeq disambiguates job ids minted within one clock tick. The
+// Windows wall clock advances in coarse steps, so back-to-back auto-update
+// enqueues used to get the same UnixNano and overwrite each other in m.jobs.
+var agentUpdateJobSeq atomic.Uint64
+
+func newAgentUpdateJobID() string {
+	return fmt.Sprintf("au-%d-%d", time.Now().UnixNano(), agentUpdateJobSeq.Add(1))
 }
 
 // put stores a job, evicting the oldest **finished** one when over cap.
@@ -117,6 +209,14 @@ func newAgentUpdateManager() *agentUpdateManager {
 func (m *agentUpdateManager) put(job *agentUpdateJob) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// A different job under the same id would silently replace a live one (its
+	// verify outcome and evidence lost). Never overwrite: re-key the newcomer.
+	for base, n := job.ID, 1; ; n++ {
+		if cur, dup := m.jobs[job.ID]; !dup || cur == job {
+			break
+		}
+		job.ID = fmt.Sprintf("%s-%d", base, n)
+	}
 	m.jobs[job.ID] = job
 	for len(m.jobs) > agentUpdateMaxJobs {
 		var oldest string
@@ -464,6 +564,12 @@ func (s *Server) handleAgentUpdateStart(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot resolve server URL for /dl downloads"})
 		return
 	}
+	if !req.Rollback {
+		// 人明确地再推一次升级 = 撤销之前那次回滚的「别再自动推」。
+		for _, h := range allowed {
+			s.agentUpdates.clearRollbackHold(h.ID)
+		}
+	}
 	job := s.createAgentUpdateJob(allowed, s.actorName(r), fallback, req.Force, req.Rollback, skipped...)
 	s.store.AddLog(LogEntry{
 		Kind: KindOperation, Level: "warning", Actor: s.actorName(r), IP: s.clientIP(r),
@@ -473,9 +579,42 @@ func (s *Server) handleAgentUpdateStart(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusAccepted, s.agentUpdates.snapshot(job.ID))
 }
 
+// agentUpdateHostFilter returns the caller's host-scope predicate, or nil when
+// the caller sees the whole fleet (admin, unrestricted account, auth disabled).
+//
+// 升级任务表、跳过原因、熔断记录里每一行都带着主机身份、版本、失败原文，Windows 那一行
+// 还挂着助手现场证据（目录清单、计划任务结果）。按主机组/标签受限的账号在主机列表里看
+// 不到的机器，不能从这几个接口绕出来。
+func (s *Server) agentUpdateHostFilter(r *http.Request) func(string) bool {
+	u, ok := s.currentUser(r)
+	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+		return nil
+	}
+	return s.hostAccessFor(u)
+}
+
+// scopeAgentUpdateJob drops the host rows the caller may not see. It returns nil
+// when nothing visible is left, so the job itself does not leak either.
+func scopeAgentUpdateJob(job *agentUpdateJob, can func(string) bool) *agentUpdateJob {
+	if job == nil || can == nil {
+		return job
+	}
+	kept := make([]*agentUpdateHostResult, 0, len(job.Hosts))
+	for _, hr := range job.Hosts {
+		if hr != nil && can(hr.HostID) {
+			kept = append(kept, hr)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	job.Hosts = kept
+	return job
+}
+
 func (s *Server) handleAgentUpdateJob(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	job := s.agentUpdates.snapshot(id)
+	job := scopeAgentUpdateJob(s.agentUpdates.snapshot(id), s.agentUpdateHostFilter(r))
 	if job == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
 		return
@@ -490,7 +629,23 @@ func (s *Server) handleAgentUpdateJobs(w http.ResponseWriter, r *http.Request) {
 			limit = min(n, agentUpdateMaxJobs)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.agentUpdates.list(limit)})
+	can := s.agentUpdateHostFilter(r)
+	if can == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": s.agentUpdates.list(limit)})
+		return
+	}
+	// Scope first, then apply the limit — otherwise a scoped user's own jobs can
+	// be pushed out of the window by jobs they are not allowed to see.
+	out := make([]*agentUpdateJob, 0, limit)
+	for _, j := range s.agentUpdates.list(0) {
+		if j = scopeAgentUpdateJob(j, can); j != nil {
+			out = append(out, j)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
 }
 
 type agentAutoUpdatePolicyRequest struct {
@@ -521,6 +676,15 @@ func (s *Server) handleAgentAutoUpdatePolicySet(w http.ResponseWriter, r *http.R
 	}
 	cats := normalizeCSVList(req.ExemptCategories)
 	hosts := normalizeCSVList(req.ExemptHosts)
+	// 维护窗写错一个字符（中文输入法的全角冒号、漏了冒号、用 ~ 连接）以前会被原样存下，
+	// 而判定函数把解析失败当成「全天开放」——升级在业务高峰照样重启 Agent、停 Windows
+	// 服务，屏幕上一个错字都没有。这里先归一化常见写法，仍不合格就当场拒绝。
+	window, ok := normalizeAgentAutoUpdateWindow(req.Window)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "agent_update.window_invalid", strings.TrimSpace(req.Window))})
+		return
+	}
+	req.Window = window
 	if err := s.cfg.SetAgentAutoUpdatePolicy(req.Enabled, req.Window, cats, hosts); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -583,7 +747,7 @@ func (s *Server) resolveAgentUpdateTargets(req agentUpdateRequest) []*Host {
 
 func (s *Server) createAgentUpdateJob(hosts []*Host, actor, serverURL string, force, rollback bool, preSkipped ...*agentUpdateHostResult) *agentUpdateJob {
 	job := &agentUpdateJob{
-		ID:        fmt.Sprintf("au-%d", time.Now().UnixNano()),
+		ID:        newAgentUpdateJobID(),
 		CreatedAt: time.Now().Unix(),
 		Actor:     actor,
 		TargetVer: appVersion,
@@ -620,6 +784,7 @@ func (s *Server) runAgentUpdateJob(job *agentUpdateJob) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			s.executeAgentUpdateHost(job, hr)
+			s.noteRollbackOutcome(job, hr)
 			// Release or refresh in-flight based on outcome / version ack.
 			s.finishHostInFlight(job, hr)
 		}()
@@ -628,6 +793,19 @@ func (s *Server) runAgentUpdateJob(job *agentUpdateJob) {
 	// Windows helpers report "restart scheduled" before version bumps — keep the
 	// job open until pending_verify clears (or verify timeout), so the UI polls.
 	go s.finalizeAgentUpdateJobWhenVerified(job)
+}
+
+// noteRollbackOutcome records a rollback hold once a rollback has been dispatched
+// to a host (success, or pending_verify on Windows). Without it auto-update sees
+// the host behind again on its next report and pushes the very binary the
+// operator just rolled back from.
+func (s *Server) noteRollbackOutcome(job *agentUpdateJob, hr *agentUpdateHostResult) {
+	if s == nil || s.agentUpdates == nil || job == nil || hr == nil || !job.Rollback {
+		return
+	}
+	if st := s.agentUpdates.hostResultStatus(hr); st == "success" || st == "pending_verify" {
+		s.agentUpdates.setRollbackHold(hr.HostID, job.TargetVer)
+	}
 }
 
 func (s *Server) finalizeAgentUpdateJobWhenVerified(job *agentUpdateJob) {
@@ -1098,6 +1276,9 @@ func (s *Server) executeAgentUpdateHost(job *agentUpdateJob, hr *agentUpdateHost
 	// 这一段最长可以跑 3×600s，远超软重试窗口——不按住 in-flight，同一台主机会被
 	// 第二次入队，两次升级并发抢同一次换版。见 holdHostInFlight。
 	defer s.holdHostInFlight(hr.HostID)()
+	// 全机队并发上限：排队期间 in-flight 由上面的 hold 持续续期，行状态保持 pending
+	// （hostPendingAgentUpdate 因此不会让同一台主机再入队一次）。
+	defer s.agentUpdates.acquireFleetSlot(hr)()
 	s.agentUpdates.setHostResult(hr, "running", "", "")
 	h := s.hostByID(hr.HostID)
 	if h == nil {
@@ -1315,11 +1496,16 @@ func bool01(v bool) string {
 
 // agentReportedDownloadBase is the URL the agent itself uses (relay or direct).
 // Empty means the agent_update module should use its configured report base.
+//
+// server_url 来自 Agent 上报，而上报只凭机器指纹鉴权——它是**不可信输入**，却会被
+// 写进以 root / SYSTEM 执行的升级脚本。所以这里必须过 sanitizeDownloadBaseURL：
+// 不合格就当作没上报，调用方回退到 job 基址 / public_url，而不是把它原样交出去。
+// 库里可能还留着修复之前存下的脏值，读侧这一道不能省。
 func agentReportedDownloadBase(h *Host) string {
 	if h == nil {
 		return ""
 	}
-	return strings.TrimRight(strings.TrimSpace(h.ServerURL), "/")
+	return sanitizeDownloadBaseURL(h.ServerURL)
 }
 
 // agentDownloadBase prefers the agent-reported base; falls back to job/dashboard
@@ -1328,7 +1514,7 @@ func agentDownloadBase(h *Host, fallback string) string {
 	if u := agentReportedDownloadBase(h); u != "" {
 		return u
 	}
-	return strings.TrimRight(strings.TrimSpace(fallback), "/")
+	return sanitizeDownloadBaseURL(fallback)
 }
 
 // agentUpdateDownloadBase resolves the /dl base for the SERVER-generated scripts
@@ -1347,7 +1533,7 @@ func (s *Server) agentUpdateDownloadBase(h *Host, jobURL string) string {
 	if u := agentDownloadBase(h, jobURL); u != "" {
 		return u
 	}
-	return s.agentPublicBaseURL()
+	return sanitizeDownloadBaseURL(s.agentPublicBaseURL())
 }
 
 func (s *Server) runLegacyAgentUpdateScriptKind(h *Host, serverURL string, force bool) (string, execKind, error) {
@@ -1485,6 +1671,11 @@ func (s *Server) decideAutoUpdate(h *Host) (bool, string, string) {
 	if !isComparableAgentVer(appVersion) {
 		return false, "version_not_comparable", fmt.Sprintf("服务端版本 %q 不是可比较的版本号（需 vX.Y.Z 格式，构建时未注入版本号）", appVersion)
 	}
+	if _, ok := normalizeAgentAutoUpdateWindow(cfg.AgentAutoUpdateWindow); !ok {
+		return false, "window_invalid", fmt.Sprintf(
+			"维护窗 %q 无法识别（应为 HH:MM-HH:MM，例如 22:00-06:00）：为免在业务时段重启 Agent，"+
+				"自动升级已暂停，请在自动更新策略里改正", cfg.AgentAutoUpdateWindow)
+	}
 	if !agentAutoUpdateWindowOpen(cfg.AgentAutoUpdateWindow) {
 		return false, "window_closed", fmt.Sprintf("当前不在维护窗内（%s），下一轮扫描会自动补上", cfg.AgentAutoUpdateWindow)
 	}
@@ -1504,17 +1695,29 @@ func (s *Server) decideAutoUpdate(h *Host) (bool, string, string) {
 		// 版本追上了，之前那串失败无论因为什么都已经过去：熔断必须自动解除，
 		// 否则一台被人工升好的机器会永远挂在「已暂停自动升级」上。
 		s.agentUpdates.clearFailStreak(h.ID)
+		// 回滚保持同理：主机已经在目标版本上（人工重装/手工推送），它不再有意义。
+		s.agentUpdates.clearRollbackHold(h.ID)
 		// 「判定为不落后」是这条闸门里**唯一完全静默**的出口：不记跳过原因、不打日志。
 		// 正常情况没问题（绝大多数主机本来就是最新的，记下来只会淹没真实原因）。但如果
 		// 上报的版本串**和目标不一样**却仍被判成不落后，那要么是版本比较出了偏差，要么是
 		// Agent 上报的版本与它实际运行的二进制不符——这台机器会被永久忽略，而屏幕上一个
 		// 字都不会有。这正是「没升级、也没报错」的形态，所以只在这种可疑情形下记一条。
-		if normalizeAgentVer(h.AgentVersion) != normalizeAgentVer(appVersion) {
+		if agentVerSansBuild(h.AgentVersion) != agentVerSansBuild(appVersion) {
 			return false, "version_not_behind", fmt.Sprintf(
 				"上报版本 %q 与目标 %q 不同，但比较结果判定为「不落后」，因此不会升级；"+
 					"请核对该 Agent 实际运行的二进制版本", h.AgentVersion, appVersion)
 		}
 		return false, "", ""
+	}
+	// 操作员刚把这台回滚下来：同一个目标版本不再自动推回去。这是人的决定，和豁免名单
+	// 一个性质，所以排在「能不能升」那几项之前。
+	if held, ok := s.agentUpdates.rollbackHold(h.ID); ok {
+		if held == appVersion {
+			return false, "rolled_back", fmt.Sprintf(
+				"操作员已将该主机从 %s 回滚，自动升级不会再把同一版本推回去；"+
+					"确认问题解决后请手动推送一次升级（或等服务端发布新版本）", held)
+		}
+		s.agentUpdates.clearRollbackHold(h.ID) // 目标版本已变：回滚针对的那个版本不再是要推的版本
 	}
 	// 先问「这台机器**能不能**升」，再问「现在轮不轮得到升」。两类闸门都会挡住升级，但
 	// 只有前者是需要人去处理的：dist 里没有对应二进制、老 agent 没有下载基址——这些不修
@@ -1640,43 +1843,97 @@ func (s *Server) handleAgentAutoUpdateStatusGet(w http.ResponseWriter, r *http.R
 	s.agentUpdates.mu.Lock()
 	lastScan := s.agentUpdates.lastScanAt
 	s.agentUpdates.mu.Unlock()
+	skips := s.agentUpdates.skipSnapshot(s)
+	streaks := s.agentUpdates.failStreakSnapshot(s)
+	if can := s.agentUpdateHostFilter(r); can != nil {
+		vs := skips[:0]
+		for _, v := range skips {
+			if can(v.HostID) {
+				vs = append(vs, v)
+			}
+		}
+		skips = vs
+		fs := streaks[:0]
+		for _, v := range streaks {
+			if can(v.HostID) {
+				fs = append(fs, v)
+			}
+		}
+		streaks = fs
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"agent_auto_update":        cfg.AgentAutoUpdate,
 		"agent_auto_update_window": cfg.AgentAutoUpdateWindow,
 		"target_version":           appVersion,
 		"comparable":               isComparableAgentVer(appVersion),
 		"last_scan_at":             lastScan,
-		"skips":                    s.agentUpdates.skipSnapshot(s),
-		"fail_streaks":             s.agentUpdates.failStreakSnapshot(s),
+		"skips":                    skips,
+		"fail_streaks":             streaks,
 	})
 }
 
+// agentAutoUpdateWindowRe is the only accepted window shape after normalisation.
+var agentAutoUpdateWindowRe = regexp.MustCompile(`^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$`)
+
+// agentAutoUpdateWindowNormalizer folds the punctuation CJK input methods and
+// common habits produce into the canonical ASCII form. Built once: the gate runs
+// after every agent report.
+var agentAutoUpdateWindowNormalizer = strings.NewReplacer(
+	"：", ":", "－", "-", "～", "-", "~", "-", "–", "-", "—", "-", "至", "-",
+	" ", "", "\t", "", "　", "",
+)
+
+// normalizeAgentAutoUpdateWindow canonicalises a maintenance window to
+// "HH:MM-HH:MM". Full-width punctuation from CJK input methods (：－～) and the
+// common "~"/en-dash separators are accepted; whitespace is ignored. ok=false
+// means the window cannot be understood. Empty input is valid (= any time).
+func normalizeAgentAutoUpdateWindow(window string) (string, bool) {
+	w := strings.TrimSpace(window)
+	if w == "" {
+		return "", true
+	}
+	w = agentAutoUpdateWindowNormalizer.Replace(w)
+	m := agentAutoUpdateWindowRe.FindStringSubmatch(w)
+	if m == nil {
+		return "", false
+	}
+	var v [4]int
+	for i := range v {
+		n, err := strconv.Atoi(m[i+1])
+		if err != nil {
+			return "", false
+		}
+		v[i] = n
+	}
+	if v[0] > 23 || v[1] > 59 || v[2] > 23 || v[3] > 59 {
+		return "", false
+	}
+	return fmt.Sprintf("%02d:%02d-%02d:%02d", v[0], v[1], v[2], v[3]), true
+}
+
 // agentAutoUpdateWindowOpen parses "HH:MM-HH:MM" local time; empty = always open.
+//
+// 解析不了的窗口按**关闭**处理（fail-safe）：自动升级会重启 Agent、停 Windows 服务，
+// 「看不懂就当全天开放」等于把一次笔误变成业务高峰期的全机队重启。decideAutoUpdate
+// 会为这种情况单独记一条 window_invalid，让人知道要去改。
 func agentAutoUpdateWindowOpen(window string) bool {
-	window = strings.TrimSpace(window)
-	if window == "" {
+	norm, ok := normalizeAgentAutoUpdateWindow(window)
+	if !ok {
+		return false
+	}
+	if norm == "" {
 		return true
 	}
-	parts := strings.Split(window, "-")
-	if len(parts) != 2 {
-		return true
+	m := agentAutoUpdateWindowRe.FindStringSubmatch(norm)
+	if m == nil {
+		return false
 	}
-	parse := func(s string) (int, bool) {
-		s = strings.TrimSpace(s)
-		var h, m int
-		if _, err := fmt.Sscanf(s, "%d:%d", &h, &m); err != nil {
-			return 0, false
-		}
-		if h < 0 || h > 23 || m < 0 || m > 59 {
-			return 0, false
-		}
-		return h*60 + m, true
+	at := func(h, mm string) int {
+		hi, _ := strconv.Atoi(h)
+		mi, _ := strconv.Atoi(mm)
+		return hi*60 + mi
 	}
-	start, ok1 := parse(parts[0])
-	end, ok2 := parse(parts[1])
-	if !ok1 || !ok2 {
-		return true
-	}
+	start, end := at(m[1], m[2]), at(m[3], m[4])
 	now := time.Now()
 	cur := now.Hour()*60 + now.Minute()
 	if start <= end {

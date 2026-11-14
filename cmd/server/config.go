@@ -595,8 +595,12 @@ type ServerConfig struct {
 	// only to permit token-less agents (not recommended).
 	AllowAnonymousAgents bool `json:"allow_anonymous_agents"`
 	// AgentAutoUpdate: when true, online hosts whose agent_version lags the
-	// server dist version are queued for a push update (default false).
-	AgentAutoUpdate bool `json:"agent_auto_update,omitempty"`
+	// server dist version are queued for a push update (default true).
+	//
+	// 不能带 omitempty：NewConfigStore 把「键不存在」当成老配置并迁移成 true，而
+	// omitempty 恰好让管理员显式关掉的 false 永远写不进文件——重启一次自动升级就被
+	// 悄悄打开，整支落后的机队随即被换二进制、重启服务。
+	AgentAutoUpdate bool `json:"agent_auto_update"`
 	// AgentAutoUpdateExemptCategories / Hosts skip auto-update when matched.
 	AgentAutoUpdateExemptCategories []string `json:"agent_auto_update_exempt_categories,omitempty"`
 	AgentAutoUpdateExemptHosts      []string `json:"agent_auto_update_exempt_hosts,omitempty"`
@@ -760,6 +764,12 @@ func NewConfigStore(path string, pg *pgStore) (*ConfigStore, error) {
 	dirty := false
 	// Legacy configs omit agent_auto_update (JSON false zero-value). Treat absent
 	// key as the new fleet default (enabled); keep explicit false intact.
+	//
+	// 子串匹配是**有意**的，不要改成精确键：agent_auto_update 曾带 omitempty，那些版本
+	// 写出的「已关闭」配置里没有这个键，但只要管理员配过维护窗/豁免名单，
+	// agent_auto_update_window / _exempt_* 就在——它们的存在说明这份配置出自认识自动升级
+	// 的版本，而那时若是开启状态必然会写出 true，所以缺键就意味着显式关闭。精确键匹配
+	// 反倒会把这批配置在升级后重新打开。去掉 omitempty 之后新写出的配置总是带键。
 	if len(rawBlob) > 0 && !bytes.Contains(rawBlob, []byte("agent_auto_update")) {
 		cs.cfg.AgentAutoUpdate = true
 		dirty = true
@@ -1177,6 +1187,33 @@ func (cs *ConfigStore) ValidInstallToken(got string) bool {
 		return true
 	}
 	return false
+}
+
+// TryConsumeInstallToken is the admission check for a NEW agent: it validates got
+// exactly like ValidInstallToken and, for the current token, takes one use in the
+// SAME critical section. Checking and counting under one lock is what makes
+// max_uses hold under concurrent registrations. The grace-period (previous) token
+// is admitted without counting, as before.
+func (cs *ConfigStore) TryConsumeInstallToken(got string) bool {
+	now := time.Now().Unix()
+	cs.mu.Lock()
+	cur := cs.cfg.InstallToken
+	if cur != "" && subtle.ConstantTimeCompare([]byte(got), []byte(cur)) == 1 {
+		if cs.cfg.InstallTokenRevoked ||
+			(cs.cfg.InstallTokenExpiresAt > 0 && now >= cs.cfg.InstallTokenExpiresAt) ||
+			(cs.cfg.InstallTokenMaxUses > 0 && cs.cfg.InstallTokenUseCount >= cs.cfg.InstallTokenMaxUses) {
+			cs.mu.Unlock()
+			return false
+		}
+		cs.cfg.InstallTokenUseCount++
+		cs.mu.Unlock()
+		_ = cs.save()
+		return true
+	}
+	prev := cs.cfg.PrevInstallToken
+	prevExp := cs.cfg.PrevTokenExpiresAt
+	cs.mu.Unlock()
+	return prev != "" && now < prevExp && subtle.ConstantTimeCompare([]byte(got), []byte(prev)) == 1
 }
 
 // ConsumeInstallTokenUse increments the use counter after a successful NEW agent

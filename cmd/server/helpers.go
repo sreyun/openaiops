@@ -670,6 +670,11 @@ func sanitizeFolderID(s string) string {
 // sanitizeServerURL validates an install/public server URL for safe embedding
 // into install scripts. Only http(s) scheme+host(+port) is kept; userinfo,
 // path, query and fragment are rejected. IPv6 hosts are re-emitted with brackets.
+//
+// 主机名必须走白名单（scriptSafeURLHostname），不能只排除几个分隔符：Go 的 url.Parse
+// 按 RFC 3986 放行 reg-name 里的 sub-delims（' ( ) + $ ; , & = !）以及 " < >，
+// 于是 `http://x'+(calc)+'` 能原样通过，再被写进 install.ps1 的单引号字面量里就成了
+// 一段可执行的 PowerShell；非 ASCII 同样危险——PowerShell 把 ‘ ’ “ ” 当成引号。
 func sanitizeServerURL(u string) string {
 	u = strings.TrimSpace(u)
 	if u == "" || len(u) > 256 {
@@ -687,27 +692,114 @@ func sanitizeServerURL(u string) string {
 		return ""
 	}
 	host := parsed.Hostname()
-	if host == "" || strings.ContainsAny(host, "/?#@ \\") {
+	port := parsed.Port()
+	if !scriptSafeURLHostname(host) || !scriptSafeURLPort(port) {
 		return ""
 	}
-	port := parsed.Port()
-	var out string
-	if strings.Contains(host, ":") {
-		// IPv6 literal from Hostname() is unbracketed.
-		if port != "" {
-			out = scheme + "://[" + host + "]:" + port
-		} else {
-			out = scheme + "://[" + host + "]"
-		}
-	} else if port != "" {
-		out = scheme + "://" + host + ":" + port
-	} else {
-		out = scheme + "://" + host
-	}
+	out := scheme + "://" + joinURLHostPort(host, port)
 	if len(out) > 256 {
 		return ""
 	}
 	return out
+}
+
+// sanitizeDownloadBaseURL validates a /dl download base before it is written into
+// a server-generated update script (run as root / SYSTEM on the target host).
+//
+// 与 sanitizeServerURL 的区别只有一处：**保留路径**——Agent 上报的基址可能是中继或
+// 反代子路径（https://gw/aiops）。但路径同样逐字节白名单，主机名/端口与安装脚本同一
+// 套规则。返回值由校验过的部件重新拼出，查询串与片段一律丢弃，任何一处不合格就返回
+// ""，调用方据此回退到其它来源（job 基址 / public_url）。
+//
+// 这条闸门守的是一条真实的提权链：上报只凭机器指纹鉴权，而指纹是 machine-id 与 MAC
+// 的哈希，本机任何普通用户都能算出来；server_url 又被原样写进 legacy 升级脚本，
+// `$(...)`、反引号或一个 `"` 就足以让升级通道以 root / SYSTEM 执行任意命令。
+func sanitizeDownloadBaseURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 512 {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil {
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := parsed.Hostname()
+	port := parsed.Port()
+	if !scriptSafeURLHostname(host) || !scriptSafeURLPort(port) {
+		return ""
+	}
+	if parsed.RawPath != "" {
+		return "" // percent-escapes in the path: never needed for a /dl base
+	}
+	path := parsed.Path
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == '~', c == '/', c == '-':
+		default:
+			return ""
+		}
+	}
+	return scheme + "://" + joinURLHostPort(host, port) + strings.TrimRight(path, "/")
+}
+
+// scriptSafeURLHostname reports whether host (url.URL.Hostname, i.e. without
+// brackets) is inert in every script dialect the server generates: POSIX sh in
+// single or double quotes, PowerShell single/double-quoted literals, and cmd.exe.
+// DNS names are limited to ASCII letters, digits, '.', '-' and '_' (IDN must use
+// punycode, which is what browsers send in Host anyway); IPv6 literals must parse.
+func scriptSafeURLHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if strings.Contains(host, ":") {
+		// IPv6 literal. net.ParseIP rejects zones ("%eth0") and anything that is
+		// not hex digits, ':' and '.'.
+		return net.ParseIP(host) != nil
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// scriptSafeURLPort accepts "" (default port) or a decimal port in 1..65535.
+func scriptSafeURLPort(port string) bool {
+	if port == "" {
+		return true
+	}
+	if len(port) > 5 {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// joinURLHostPort re-emits host[:port], bracketing IPv6 literals.
+func joinURLHostPort(host, port string) string {
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
 }
 
 // sanitizeUsername validates the login username: 2–32 chars of ASCII letters,

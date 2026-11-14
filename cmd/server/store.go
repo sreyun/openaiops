@@ -346,7 +346,7 @@ func (s *Store) UpsertAuthenticated(r shared.Report, fingerprint string) (*Host,
 	} else if subtle.ConstantTimeCompare([]byte(fingerprint), []byte(h.Fingerprint)) != 1 {
 		return nil, false // fingerprint mismatch
 	}
-	h.Hostname = r.Hostname
+	h.Hostname = capAgentHostname(r.Hostname)
 	h.OS = r.OS
 	h.Platform = r.Platform
 	h.Arch = r.Arch
@@ -356,8 +356,10 @@ func (s *Store) UpsertAuthenticated(r shared.Report, fingerprint string) (*Host,
 	if v := strings.TrimSpace(r.AgentVersion); v != "" {
 		h.AgentVersion = v
 	}
-	if v := strings.TrimSpace(r.ServerURL); v != "" {
-		h.ServerURL = strings.TrimRight(v, "/")
+	// server_url 会被写进服务端生成的升级脚本（root / SYSTEM 执行），而上报只凭指纹
+	// 鉴权：不合格的值一律不收，保留上一次的好值（真实 Agent 的下一次上报会覆盖它）。
+	if v := sanitizeDownloadBaseURL(r.ServerURL); v != "" {
+		h.ServerURL = v
 	}
 	h.LastSeen = now
 	if r.Desktop != nil {

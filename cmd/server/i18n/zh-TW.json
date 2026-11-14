@@ -313,6 +313,8 @@
   "agent.fingerprint_failed": "指紋鑒權失敗：未註冊或指紋不匹配",
   "agent.fingerprint_required": "指紋資訊必填",
   "agent.fingerprint_conflict": "主機指紋與已登記記錄衝突，拒絕覆蓋身分",
+  "agent.host_id_invalid": "主機 ID 無效：須為 1–128 個字母、數字或 . _ : - 字元",
+  "agent_update.window_invalid": "維護窗 %q 格式無效，請填寫 HH:MM-HH:MM（例如 22:00-06:00），留空表示不限時段",
   "email.not_configured": "信箱服務未設定或未啟用",
   "email.invalid_header": "非法的收件人 / 主題 / 發件人名稱",
   "email.tls_failed": "TLS 連線失敗: %v",

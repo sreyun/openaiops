@@ -315,6 +315,8 @@
   "agent.fingerprint_failed": "Fingerprint authentication failed: not registered or fingerprint mismatch",
   "agent.fingerprint_required": "Fingerprint required",
   "agent.fingerprint_conflict": "Host fingerprint conflicts with an existing record; identity rebind refused",
+  "agent.host_id_invalid": "Invalid host ID: use 1-128 letters, digits or . _ : - characters",
+  "agent_update.window_invalid": "Invalid maintenance window %q: use HH:MM-HH:MM (for example 22:00-06:00), or leave it empty for any time",
   "email.not_configured": "Email service is not configured or enabled",
   "email.invalid_header": "Invalid recipient / subject / sender name",
   "email.tls_failed": "TLS connection failed: %v",
