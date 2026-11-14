@@ -195,8 +195,16 @@ func (s *Server) routeAllowed(r *http.Request, role string) bool {
 		if r.Method == http.MethodGet {
 			return rank >= roleRank(RoleViewer)
 		}
+		// 批量导出是**数据出境**：一次几十万行与"页面上翻 200 行"不是一回事，
+		// 单独拔高到 operator+，并在历史里留痕（recordSQLHistory 的 export 动作）。
+		// （v0.20.38 清理 Vue v2 时这两条规则连同路由一起被删，/query/stream 与
+		// /query/export 不再以 "/query" 结尾，掉进兜底的 admin 分支，普通用户全哑。）
+		if strings.HasSuffix(p, "/query/export") {
+			return rank >= roleRank(RoleOperator)
+		}
 		if p == "/api/v1/sql/beautify" || p == "/api/v1/sql/audit" || p == "/api/v1/sql/optimize" ||
-			p == "/api/v1/sql/analyze" || strings.HasSuffix(p, "/explain") || strings.HasSuffix(p, "/query") {
+			p == "/api/v1/sql/analyze" || strings.HasSuffix(p, "/explain") ||
+			strings.HasSuffix(p, "/query") || strings.HasSuffix(p, "/query/stream") {
 			return rank >= roleRank(RoleViewer)
 		}
 		if strings.HasSuffix(p, "/exec-ddl") {
