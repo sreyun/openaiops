@@ -209,25 +209,28 @@ func (ls *logStore) searchStats(hostID, level, keyword string, since int64, allo
 		}
 		// 统计面板刻意不按 level 过滤：ByLevel 需展示所有级别的总数（需求：筛选某级别时其他级别
 		// 保留总数）；TopHosts / 时间分布同样按整体口径统计。level 过滤只作用于日志列表(searchPage)。
-		if since > 0 && l.Ts < since {
-			// Still count for time distribution if within 24h window
-			if l.Ts < now-86400 {
-				continue
-			}
+		//
+		// since 则不同：ByLevel / TopHosts 紧挨着列表显示，必须与列表同一时间窗，否则会出现
+		// 「error: 120」旁边列表总数只有 3 的自相矛盾。只有 1h/6h/24h 时间分布按 24h 口径统计。
+		inSince := since <= 0 || l.Ts >= since
+		if !inSince && l.Ts < now-86400 {
+			continue
 		}
 		if kw != "" && !containsSubstrFold(l.Message, kw) {
 			continue
 		}
 
-		// Level breakdown
-		stats.ByLevel[l.Level]++
+		if inSince {
+			// Level breakdown
+			stats.ByLevel[l.Level]++
 
-		// Host distribution
-		if l.Hostname != "" {
-			hc := hostCounts[l.Hostname]
-			hc.hostname = l.Hostname
-			hc.count++
-			hostCounts[l.Hostname] = hc
+			// Host distribution
+			if l.Hostname != "" {
+				hc := hostCounts[l.Hostname]
+				hc.hostname = l.Hostname
+				hc.count++
+				hostCounts[l.Hostname] = hc
+			}
 		}
 
 		// Time distribution

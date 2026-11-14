@@ -19,8 +19,10 @@ func TestResetWriteCacheClearsSeedAndHashes(t *testing.T) {
 
 	ps := &pgStore{wc: c}
 	ps.resetWriteCache()
-	if ps.wc == nil || ps.wc == c {
-		t.Fatal("resetWriteCache must replace the cache instance")
+	// Cleared in place: swapping the pointer raced with the flush goroutine and
+	// saveKV callers that read p.wc without synchronisation.
+	if ps.wc != c {
+		t.Fatal("resetWriteCache must clear the cache in place, not replace the pointer")
 	}
 	if !ps.wc.needsSeed("hosts") {
 		t.Fatal("after reset, hosts id set must re-seed from PG")

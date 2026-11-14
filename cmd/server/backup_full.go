@@ -215,14 +215,10 @@ func (s *Server) finishBackupArtifact(id, path, operator, note string) (BackupMe
 		ID: id, CreatedAt: time.Now().Unix(), SizeBytes: size,
 		SHA256: sum, Operator: operator, Path: path, Note: note,
 	}
-	if s.pg != nil {
-		_, _ = s.pg.db.Exec(`INSERT INTO backup_meta(id, created_at, size_bytes, sha256, operator, path, note)
-			VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO UPDATE SET size_bytes=EXCLUDED.size_bytes, sha256=EXCLUDED.sha256`,
-			meta.ID, meta.CreatedAt, meta.SizeBytes, meta.SHA256, meta.Operator, meta.Path, meta.Note)
-	}
+	s.recordBackupMeta(meta)
 	cfg := s.cfg.BackupCfg()
 	if cfg.Remote.Enabled {
-		if err := s.uploadBackupRemote(path, id); err != nil {
+		if err := s.uploadBackupRemote(path, id, sum, size); err != nil {
 			slog.Error("远端备份上传失败", "err", err, "id", id)
 			meta.Note = strings.TrimSpace(meta.Note + " remote_upload_error:" + err.Error())
 		} else {

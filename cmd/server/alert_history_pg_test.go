@@ -90,6 +90,10 @@ func TestStoreAlertHistoryRoundTripPersistsResolvedState(t *testing.T) {
 	if len(hist) != 1 || hist[0].Status != "resolved" || hist[0].ResolvedAt != resolvedAt {
 		t.Fatalf("in-memory resolve broken: %+v", hist)
 	}
+	// PG writes go through the FIFO alert-history writer; wait for it.
+	if !p.drainAlertOps(5 * time.Second) {
+		t.Fatal("alert-history writer did not drain")
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("PG write order/args: %v", err)
 	}
