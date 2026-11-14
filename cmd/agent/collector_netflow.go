@@ -484,6 +484,14 @@ func (nr *netflowReceiver) decodeV9Data(templateID uint16, data []byte, sourceID
 				fr.SrcAS = uint32(readUint(fieldData))
 			case 17: // DST_AS
 				fr.DstAS = uint32(readUint(fieldData))
+			case 27: // IPV6_SRC_ADDR
+				if len(fieldData) == 16 {
+					fr.SrcIP = net.IP(fieldData).String()
+				}
+			case 28: // IPV6_DST_ADDR
+				if len(fieldData) == 16 {
+					fr.DstIP = net.IP(fieldData).String()
+				}
 			}
 			pos += int(f.fieldLen)
 		}

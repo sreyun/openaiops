@@ -47,3 +47,35 @@ func TestParseV9TemplateBounds(t *testing.T) {
 		t.Errorf("超上限字段数的模板不应入缓存, count=%d", nr.v9TemplateCount)
 	}
 }
+
+// TestDecodeV9DataIPv6Addresses: IPv6 templates (fields 27/28) used to leave
+// SrcIP/DstIP empty, and the server's INET columns rejected the whole batch.
+func TestDecodeV9DataIPv6Addresses(t *testing.T) {
+	nr := newNetflowReceiver(NetFlowConfig{}, "h", "fp")
+	// Template 300: IN_BYTES(4) IPV6_SRC_ADDR(16) IPV6_DST_ADDR(16) L4_DST_PORT(2)
+	tmpl := make([]byte, 4+4*4)
+	binary.BigEndian.PutUint16(tmpl[0:2], 300)
+	binary.BigEndian.PutUint16(tmpl[2:4], 4)
+	fields := [][2]uint16{{1, 4}, {27, 16}, {28, 16}, {11, 2}}
+	for i, f := range fields {
+		binary.BigEndian.PutUint16(tmpl[4+i*4:], f[0])
+		binary.BigEndian.PutUint16(tmpl[6+i*4:], f[1])
+	}
+	nr.parseV9Template(tmpl, 7)
+
+	rec := make([]byte, 4+16+16+2)
+	binary.BigEndian.PutUint32(rec[0:4], 1500)
+	copy(rec[4:20], []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+	copy(rec[20:36], []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
+	binary.BigEndian.PutUint16(rec[36:38], 443)
+	nr.decodeV9Data(300, rec, 7)
+
+	records, _ := nr.agg.flush()
+	if len(records) != 1 {
+		t.Fatalf("want 1 aggregated flow, got %d", len(records))
+	}
+	got := records[0]
+	if got.SrcIP != "2001:db8::1" || got.DstIP != "2001:db8::2" || got.DstPort != 443 || got.Bytes != 1500 {
+		t.Fatalf("IPv6 v9 record decoded wrong: %+v", got)
+	}
+}

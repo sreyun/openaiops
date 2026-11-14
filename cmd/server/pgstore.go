@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -58,6 +59,11 @@ type pgStore struct {
 	// wc 让 15 秒一次的 pgFlush 只写「真的变了」的行/blob。没有它，绝大多数周期
 	// 写都是内容完全相同的重复 UPDATE，只产生死元组和 WAL（见 pgstore_writecache.go）。
 	wc *pgWriteCache
+	// 告警历史的单消费者 FIFO 写队列（见 alertQueue）：告警评估循环不等 PG，
+	// 同一告警的 INSERT 又一定排在它的 resolve 之前。
+	alertOnce sync.Once
+	alertQ    chan alertPersistOp
+	alertDrop atomic.Int64
 }
 
 // flowJob 是一批待入库的 Flow 明细。
@@ -1204,12 +1210,106 @@ func (p *pgStore) loadRecentEvents(limit int) ([]storedEvent, error) {
 
 // --- alert history (fire on insert, resolve on update; unbounded in PG) ---
 
+// alertPersistQueue bounds the alert-history write queue. A mass-offline event
+// produces one fire per host (hundreds), so this holds several such waves while
+// PG is slow; when it is full the write is dropped and reported, never blocking
+// the alert evaluation loop.
+const alertPersistQueue = 4096
+
+// alertPersistTimeout bounds one alert-history statement so a partitioned PG
+// (lib/pq has no read deadline) cannot wedge the writer for minutes.
+const alertPersistTimeout = 30 * time.Second
+
+// alertPersistOp is one queued alert-history write: an INSERT when rec is set,
+// a resolve-by-key UPDATE otherwise; done marks a drain barrier.
+type alertPersistOp struct {
+	rec        *AlertRecord
+	key        string
+	resolvedAt int64
+	done       chan struct{}
+}
+
+func (p *pgStore) alertQueue() chan alertPersistOp {
+	p.alertOnce.Do(func() {
+		p.alertQ = make(chan alertPersistOp, alertPersistQueue)
+		go func() {
+			// One consumer = FIFO: an alert's INSERT always lands before its resolve.
+			for op := range p.alertQ {
+				switch {
+				case op.done != nil:
+					close(op.done)
+				case op.rec != nil:
+					p.appendAlertRecord(*op.rec)
+				default:
+					p.resolveAlertRecord(op.key, op.resolvedAt)
+				}
+			}
+		}()
+	})
+	return p.alertQ
+}
+
+func (p *pgStore) enqueueAlertOp(op alertPersistOp) {
+	if p == nil {
+		return
+	}
+	select {
+	case p.alertQueue() <- op:
+	default:
+		n := p.alertDrop.Add(1)
+		what := "resolve:" + op.key
+		if op.rec != nil {
+			what = "fire:" + op.rec.Key
+		}
+		slog.Warn("告警历史写入队列已满，丢弃本条", "op", what, "dropped_total", n)
+		if n == 1 || n%100 == 0 {
+			reportFault("pg", "alert_history_queue_full", "warning", "",
+				fmt.Sprintf("告警历史写入队列已满（%d），已累计丢弃 %d 条（最近：%s）；PG 写入跟不上，这些告警不会出现在事后复盘与 SLO 统计里",
+					alertPersistQueue, n, what), "")
+		}
+	}
+}
+
+// enqueueAlertAppend queues the INSERT for a newly fired alert record.
+func (p *pgStore) enqueueAlertAppend(r AlertRecord) {
+	p.enqueueAlertOp(alertPersistOp{rec: &r})
+}
+
+// enqueueAlertResolve queues the resolve of every open PG row for key.
+func (p *pgStore) enqueueAlertResolve(key string, resolvedAt int64) {
+	p.enqueueAlertOp(alertPersistOp{key: key, resolvedAt: resolvedAt})
+}
+
+// drainAlertOps waits until every alert-history write queued before the call
+// has been attempted (used on shutdown before the final flush, and by tests).
+func (p *pgStore) drainAlertOps(timeout time.Duration) bool {
+	if p == nil {
+		return true
+	}
+	done := make(chan struct{})
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case p.alertQueue() <- alertPersistOp{done: done}:
+	case <-t.C:
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
 func (p *pgStore) appendAlertRecord(r AlertRecord) {
 	raw, err := json.Marshal(r)
 	if err != nil {
 		return
 	}
-	if _, err := p.db.Exec(`INSERT INTO alert_history(key,fired_at,data) VALUES($1,$2,$3)`,
+	ctx, cancel := context.WithTimeout(context.Background(), alertPersistTimeout)
+	defer cancel()
+	if _, err := p.db.ExecContext(ctx, `INSERT INTO alert_history(key,fired_at,data) VALUES($1,$2,$3)`,
 		r.Key, r.FiredAt, raw); err != nil {
 		slog.Warn("PG 写告警历史失败", "err", err)
 		// 告警照常弹给人，历史里却没有它。事后复盘（MTTR、噪音率、SLO）读的是这张表，
@@ -1219,30 +1319,29 @@ func (p *pgStore) appendAlertRecord(r AlertRecord) {
 	}
 }
 
-// resolveAlertRecord marks the latest unresolved PG row for key as resolved.
+// resolveAlertRecord marks every unresolved PG row for key as resolved.
 //
 // Must update both the resolved_at column AND the JSONB payload: loadRecentAlerts
 // rebuilds in-memory history from data, so a column-only write left Status=firing
 // / ResolvedAt=0 after every restart (ghost active alerts in /alerts/history).
 // Match by key (not memory alertSeq): PG BIGSERIAL is independent of the
 // in-memory ID embedded in JSONB, and they diverge after a failed insert.
+// All open rows, not only the newest: a key firing across a restart has one row
+// from before (reloaded) and one re-fired after; Store.ResolveAlert resolves both.
 func (p *pgStore) resolveAlertRecord(key string, resolvedAt int64) {
 	if key == "" || resolvedAt <= 0 {
 		return
 	}
-	res, err := p.db.Exec(`
+	ctx, cancel := context.WithTimeout(context.Background(), alertPersistTimeout)
+	defer cancel()
+	res, err := p.db.ExecContext(ctx, `
 UPDATE alert_history
 SET resolved_at = $1,
     data = jsonb_set(
       jsonb_set(COALESCE(data, '{}'::jsonb), '{resolved_at}', to_jsonb($1::bigint), true),
       '{status}', '"resolved"', true
     )
-WHERE id = (
-  SELECT id FROM alert_history
-  WHERE key = $2 AND COALESCE(resolved_at, 0) = 0
-  ORDER BY id DESC
-  LIMIT 1
-)`, resolvedAt, key)
+WHERE key = $2 AND COALESCE(resolved_at, 0) = 0`, resolvedAt, key)
 	if err != nil {
 		slog.Warn("PG 更新告警恢复时间失败", "err", err)
 		return
@@ -2645,6 +2744,17 @@ func (p *pgStore) close() {
 	}
 }
 
+// dropIdleConns closes every idle pooled connection and re-applies the pool
+// limits. Used after an online restore swapped the database: the idle
+// connections belonged to the dropped database and would each fail one query.
+func (p *pgStore) dropIdleConns() {
+	if p == nil || p.db == nil {
+		return
+	}
+	p.db.SetMaxIdleConns(0)
+	applyPGPoolSettings(p.db)
+}
+
 // bindPG wires an already-open PostgreSQL store as the persistence backend for
 // all durable relational state: incidents, work orders, host metadata, alert-ack
 // states and login sessions. It loads existing rows on start, then periodically
@@ -2800,8 +2910,24 @@ const (
 // restart (fresh openPGStore + BindPG).
 var pgFlushSuspended atomic.Bool
 
+// pgFlushMu serialises pgFlush runs (ticker vs. shutdown) and lets an online
+// restore wait for an in-flight flush before it swaps the database.
+var pgFlushMu sync.Mutex
+
 func suspendPGFlushAfterRestore() {
 	pgFlushSuspended.Store(true)
+}
+
+// freezePGFlushForRestore sets the restore hold under pgFlushMu, so it returns
+// only after any in-flight pgFlush has finished, and every later flush sees the
+// hold. Returns whether the hold was already set (an earlier restore without a
+// restart), so a swap that never touched the live DB can undo only its own hold.
+func freezePGFlushForRestore() (wasSuspended bool) {
+	pgFlushMu.Lock()
+	defer pgFlushMu.Unlock()
+	wasSuspended = pgFlushSuspended.Load()
+	pgFlushSuspended.Store(true)
+	return wasSuspended
 }
 
 // pgFlush persists the current relational state to PostgreSQL (also called on
@@ -2809,6 +2935,8 @@ func suspendPGFlushAfterRestore() {
 // changes every cycle — the aggregated-log blob and the metric-carrying half of
 // the hosts rows — so the 15s flush does not rewrite them every time.
 func (s *Server) pgFlush(ps *pgStore, heavy bool) {
+	pgFlushMu.Lock()
+	defer pgFlushMu.Unlock()
 	if pgFlushSuspended.Load() {
 		slog.Warn("跳过 PG 刷写：刚完成在线还原，请重启服务端以重新加载内存并恢复刷写")
 		return
@@ -3386,14 +3514,33 @@ func (p *pgStore) insertFlowRecords(hostID, source string, flows []shared.FlowRe
 			b := i * cols
 			fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
 				b+1, b+2, b+3, b+4, b+5, b+6, b+7, b+8, b+9, b+10, b+11)
-			args = append(args, hostID, source, f.SrcIP, f.DstIP, f.SrcPort, f.DstPort, f.Protocol,
+			args = append(args, hostID, source, flowIPArg(f.SrcIP), flowIPArg(f.DstIP), f.SrcPort, f.DstPort, f.Protocol,
 				f.Bytes, f.Packets, time.Unix(f.FirstSeen, 0), time.Unix(f.LastSeen, 0))
 		}
 		if _, err := p.db.Exec(sb.String(), args...); err != nil {
-			slog.Warn("批量写入 flow_records 失败", "host", hostID, "rows", len(chunk), "err", err)
-			return
+			// 一批失败不能连带放弃同一作业后面的所有批次；丢失必须计数并上报，
+			// 和队列满丢批是同一类「事后查不到、也不会说自己被丢了」的沉默。
+			n := p.flowDrop.Add(1)
+			slog.Warn("批量写入 flow_records 失败", "host", hostID, "rows", len(chunk), "dropped_total", n, "err", err)
+			if n == 1 || n%200 == 0 {
+				reportFault("pg", "flow_insert_failed", "warning", hostID,
+					fmt.Sprintf("NetFlow 明细批量写库失败，已累计丢弃 %d 批；这批明细已经永久丢失", n), err.Error())
+			}
+			continue
 		}
 	}
+}
+
+// flowIPArg turns an agent-supplied address into an INET argument. Empty or
+// unparsable values (IPv6 templates an older agent cannot decode, garbage from
+// an unauthenticated UDP exporter) become SQL NULL: an empty string is not a valid inet, and
+// one such row used to fail the whole 500-row multi-VALUES INSERT.
+func flowIPArg(s string) any {
+	s = strings.TrimSpace(s)
+	if s == "" || net.ParseIP(s) == nil {
+		return nil
+	}
+	return s
 }
 
 // flowSummaryDims whitelists the columns callers may GROUP BY.
@@ -3673,7 +3820,10 @@ func (p *pgStore) getFlowRecordsRange(hostID, filter string, limit int, from, to
 
 	var results []map[string]any
 	for rows.Next() {
-		var source, srcIP, dstIP string
+		var source string
+		// src_ip / dst_ip may be NULL (insertFlowRecords stores unparsable
+		// addresses as NULL); scanning NULL into a string would drop the row.
+		var srcIP, dstIP sql.NullString
 		var srcPort, dstPort, protocol int
 		var bytes, packets int64
 		var firstSeen, lastSeen time.Time
@@ -3683,8 +3833,8 @@ func (p *pgStore) getFlowRecordsRange(hostID, filter string, limit int, from, to
 		}
 		results = append(results, map[string]any{
 			"source":     source,
-			"src_ip":     srcIP,
-			"dst_ip":     dstIP,
+			"src_ip":     srcIP.String,
+			"dst_ip":     dstIP.String,
 			"src_port":   srcPort,
 			"dst_port":   dstPort,
 			"protocol":   protocol,

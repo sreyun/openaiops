@@ -52,6 +52,54 @@ type Notifier struct {
 	pushOnce sync.Once
 	pushQ    chan notifyJob
 	pushDrop atomic.Uint64
+
+	// 启动后一次性的告警历史对账（见 maybeResolveStaleHistory）。
+	staleEvalTicks   int
+	staleFirstTickAt time.Time
+	staleSwept       bool
+}
+
+// startupStaleAlertGrace is how long after the first evaluation the start-up
+// history sweep waits, so collectors (agents, Redfish, SNMP…) have reported at
+// least once and still-present alerts are already back in the active set.
+var startupStaleAlertGrace = 5 * time.Minute
+
+// maybeResolveStaleHistory resolves, once per process, alert-history records
+// still marked firing whose key is neither active nor pending after start-up.
+// The active set starts empty, so an alert that cleared while the server was
+// down never gets a resolve transition and stayed "firing" in history forever.
+func (n *Notifier) maybeResolveStaleHistory(cur map[string]Alert) {
+	if n == nil || n.store == nil {
+		return
+	}
+	n.mu.Lock()
+	if n.staleSwept {
+		n.mu.Unlock()
+		return
+	}
+	n.staleEvalTicks++
+	if n.staleFirstTickAt.IsZero() {
+		n.staleFirstTickAt = time.Now()
+	}
+	if n.staleEvalTicks < alertConfirmTicks || time.Since(n.staleFirstTickAt) < startupStaleAlertGrace {
+		n.mu.Unlock()
+		return
+	}
+	n.staleSwept = true
+	keep := make(map[string]bool, len(n.active)+len(n.pending)+len(cur))
+	for k := range n.active {
+		keep[k] = true
+	}
+	for k := range n.pending {
+		keep[k] = true
+	}
+	for k := range cur {
+		keep[k] = true
+	}
+	n.mu.Unlock()
+	if keys := n.store.ResolveStaleAlerts(func(k string) bool { return keep[k] }, time.Now().Unix()); len(keys) > 0 {
+		slog.Info("启动对账：已将停机期间恢复的告警历史标记为已恢复", "count", len(keys))
+	}
 }
 
 // notifyJob 是一次待投递的告警通知。cfg 随任务带走而不是投递时再读：
@@ -229,6 +277,7 @@ func (n *Notifier) tick() {
 	}
 	var todo []transition
 	fires, resolves := n.reconcile(cur)
+	n.maybeResolveStaleHistory(cur)
 	// 状态始终维护（即便告警关闭），re-enable 不会重放；仅在启用时才真正派发通知。
 	if cfg.AlertsEnabled {
 		for _, a := range fires {

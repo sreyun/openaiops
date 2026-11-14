@@ -164,6 +164,10 @@ func TestBackfillPartitionTwinsUsesMultiplicityAwareBidirectionalRanks(t *testin
 	p := &pgStore{db: db}
 
 	mock.ExpectBegin()
+	mock.ExpectExec(`SET LOCAL statement_timeout = 0`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT EXISTS\(SELECT 1 FROM kv_state WHERE k = \$1\)`).
+		WithArgs(partitionTwinsBackfillMarker).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	for i := 0; i < 4; i++ {
 		mock.ExpectExec(`(?s)setval.*MAX\(id\)`).WillReturnResult(sqlmock.NewResult(0, 1))
 	}
@@ -174,6 +178,9 @@ func TestBackfillPartitionTwinsUsesMultiplicityAwareBidirectionalRanks(t *testin
 	for i := 0; i < 4; i++ {
 		mock.ExpectExec(`(?s)setval.*MAX\(id\)`).WillReturnResult(sqlmock.NewResult(0, 1))
 	}
+	mock.ExpectExec(`INSERT INTO kv_state\(k, data\)`).
+		WithArgs(partitionTwinsBackfillMarker, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
 	if err := p.backfillPartitionTwins(context.Background()); err != nil {
@@ -193,6 +200,9 @@ func TestBackfillPartitionTwinsRollsBackOnRepairFailure(t *testing.T) {
 	p := &pgStore{db: db}
 
 	mock.ExpectBegin()
+	mock.ExpectExec(`SET LOCAL statement_timeout = 0`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT EXISTS\(SELECT 1 FROM kv_state WHERE k = \$1\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	for i := 0; i < 4; i++ {
 		mock.ExpectExec(`(?s)setval.*MAX\(id\)`).WillReturnResult(sqlmock.NewResult(0, 1))
 	}

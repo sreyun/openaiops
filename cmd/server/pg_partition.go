@@ -164,10 +164,49 @@ func (p *pgStore) migrateDualTrackPartitions() error {
 			return fmt.Errorf("dual-track partition migrate: %w", err)
 		}
 	}
+	if err := p.reconcileAuditMirrorsOnce(context.Background()); err != nil {
+		return err
+	}
+	p.ensureTSPartitions("audit_log_p", 3)
+	p.ensureTSPartitions("events_p", 3)
+	p.ensureTSPartitions("ai_call_events_p", 3)
+	return nil
+}
+
+// auditMirrorGuardsPresent reports whether both unique guard indexes exist.
+// They are created in the same transaction that completes a reconcile, and
+// every audit write since is a transactional dual write (appendAuditChained),
+// so once they exist the mirrors cannot drift apart again.
+func auditMirrorGuardsPresent(ctx context.Context, q interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}) (bool, error) {
+	var ok bool
+	err := q.QueryRowContext(ctx, `SELECT to_regclass('audit_log_content_hash_uq') IS NOT NULL
+  AND to_regclass('audit_log_p_content_hash_ts_uq') IS NOT NULL`).Scan(&ok)
+	return ok, err
+}
+
+// reconcileAuditMirrorsOnce runs the full audit mirror reconcile only until the
+// guard indexes exist. It used to run on every boot: a GROUP BY over every
+// audit JSONB row of both never-pruned tables, which eventually exceeded the
+// 60s statement_timeout every pooled connection carries — the migration then
+// failed and mustOpenPG made the server unable to start at all. When it does
+// run, the statement timeout is lifted for this transaction only.
+func (p *pgStore) reconcileAuditMirrorsOnce(ctx context.Context) error {
+	guarded, err := auditMirrorGuardsPresent(ctx, p.db)
+	if err != nil {
+		slog.Warn("检查审计镜像守护索引失败，执行完整对账", "err", err)
+	} else if guarded {
+		slog.Debug("audit mirrors already guarded by unique indexes; skipping full reconcile")
+		return nil
+	}
 	var stats auditMirrorStats
-	if err := p.withPgTx(context.Background(), func(tx *sql.Tx) error {
+	if err := p.withPgTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL statement_timeout = 0`); err != nil {
+			return fmt.Errorf("lift statement timeout for audit reconcile: %w", err)
+		}
 		var err error
-		stats, err = reconcileAuditMirrors(context.Background(), tx)
+		stats, err = reconcileAuditMirrors(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -177,7 +216,7 @@ ON audit_log(content_hash) WHERE content_hash <> ''`,
 			`CREATE UNIQUE INDEX IF NOT EXISTS audit_log_p_content_hash_ts_uq
 ON audit_log_p(content_hash, ts) WHERE content_hash <> ''`,
 		} {
-			if _, err := tx.ExecContext(context.Background(), stmt); err != nil {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("guard reconciled audit mirrors: %w", err)
 			}
 		}
@@ -192,9 +231,6 @@ ON audit_log_p(content_hash, ts) WHERE content_hash <> ''`,
 		"removed_duplicates", stats.RemovedDuplicates,
 		"backfilled_legacy", stats.BackfilledLegacy,
 		"backfilled_partition", stats.BackfilledPartition)
-	p.ensureTSPartitions("audit_log_p", 3)
-	p.ensureTSPartitions("events_p", 3)
-	p.ensureTSPartitions("ai_call_events_p", 3)
 	return nil
 }
 
@@ -321,10 +357,33 @@ SELECT
 	return stats, nil
 }
 
+// partitionTwinsBackfillMarker is the kv_state key recording that the one-time
+// events / AI-call twin backfill has completed for this database.
+const partitionTwinsBackfillMarker = "migration:partition_twins_backfill_v1"
+
 // backfillPartitionTwins reconciles event and AI-call multiplicity after all
 // versioned columns exist. It never treats two equal business events as one.
+//
+// It runs once per database (marker in kv_state, written in the same
+// transaction): since the twins are written transactionally (appendEventDual /
+// appendAICallEventDual) they cannot drift apart again, while re-running the
+// window-function scans on every boot only grew with the tables — and copied
+// rows the legacy table's daily retention had just deleted back into it. The
+// statement timeout is lifted for this transaction only. A database restored
+// from an older dump has no marker and is backfilled again.
 func (p *pgStore) backfillPartitionTwins(ctx context.Context) error {
 	return p.withPgTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL statement_timeout = 0`); err != nil {
+			return fmt.Errorf("lift statement timeout for twin backfill: %w", err)
+		}
+		var done bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kv_state WHERE k = $1)`,
+			partitionTwinsBackfillMarker).Scan(&done); err != nil {
+			return fmt.Errorf("read twin backfill marker: %w", err)
+		}
+		if done {
+			return nil
+		}
 		if err := alignTwinIdentitySequences(ctx, tx); err != nil {
 			return err
 		}
@@ -478,7 +537,14 @@ WHERE NOT EXISTS (
 				return fmt.Errorf("backfill %s: %w", stmt.name, err)
 			}
 		}
-		return alignTwinIdentitySequences(ctx, tx)
+		if err := alignTwinIdentitySequences(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO kv_state(k, data) VALUES($1, $2::jsonb) ON CONFLICT (k) DO NOTHING`,
+			partitionTwinsBackfillMarker, fmt.Sprintf(`{"done_at":%d}`, time.Now().Unix())); err != nil {
+			return fmt.Errorf("record twin backfill marker: %w", err)
+		}
+		return nil
 	})
 }
 

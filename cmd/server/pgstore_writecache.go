@@ -49,11 +49,27 @@ func newPGWriteCache() *pgWriteCache {
 // resetWriteCache drops every remembered hash / id set so the next flush
 // re-seeds from PostgreSQL. Required after an online DROP+pg_restore: the
 // process keeps running with a cache that still describes the pre-restore DB.
+//
+// The cache is cleared in place under its own lock rather than by swapping the
+// p.wc pointer: the flush goroutine and direct saveKV callers read p.wc without
+// synchronisation, so replacing it was a data race.
 func (p *pgStore) resetWriteCache() {
 	if p == nil {
 		return
 	}
-	p.wc = newPGWriteCache()
+	p.wc.reset()
+}
+
+// reset forgets everything the cache knows.
+func (c *pgWriteCache) reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.hash = map[string][32]byte{}
+	c.ids = map[string]map[string]bool{}
+	c.seeded = map[string]bool{}
+	c.mu.Unlock()
 }
 
 // isChanged reports whether raw differs from the last value remembered for key.

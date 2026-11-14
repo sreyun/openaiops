@@ -80,15 +80,22 @@ func (s *Server) verifyDurableHistoryAfterStart(bootAt int64) {
 }
 
 // durableHistoryProbeHost picks the host most likely to prove the point: the one
-// managed longest before this process started.
+// managed longest before this process started that was still reporting through
+// the probe window. A decommissioned-but-never-deleted host has no samples in
+// [boot-2h, boot-30m] by definition, and probing it raised a false "history
+// missing" critical on every restart.
 func (s *Server) durableHistoryProbeHost(bootAt int64) *Host {
 	var best *Host
+	probeTo := bootAt - int64(durableHistoryProbeGap/time.Second)
 	for _, h := range s.store.ListHosts() {
 		if h == nil || h.FirstSeen <= 0 {
 			continue
 		}
 		if bootAt-h.FirstSeen < int64(durableHistoryProbeAge/time.Second) {
 			continue
+		}
+		if h.LastSeen < probeTo {
+			continue // 窗口右端之前就已失联：窗口里本来就不该有样本
 		}
 		if best == nil || h.FirstSeen < best.FirstSeen {
 			best = h

@@ -501,6 +501,9 @@ func main() {
 		// punched a hole in every chart. HTTP shutdown has already finished
 		// in-flight /agent/report handlers, so this is the last enqueue.
 		server.vm.shutdown(vmQueryTimeout() + 2*time.Second)
+		// Alert-history fires/resolves are written by a background FIFO writer;
+		// let it finish what is queued before the final flush closes the pool.
+		pg.drainAlertOps(10 * time.Second)
 		// Final flush of all relational state to PostgreSQL, then close cleanly.
 		server.pgFlush(pg, true)
 		pg.close()

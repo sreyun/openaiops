@@ -877,33 +877,76 @@ func (s *Store) AddAlertRecord(r AlertRecord) int64 {
 	s.dirty = true
 	pg := s.pg
 	s.mu.Unlock()
-	// Persist before return so a quick ResolveAlert cannot race an async INSERT
-	// and leave the PG row permanently unresolved.
+	// Persist through the single FIFO alert-history writer: a later ResolveAlert
+	// for the same key is queued behind this INSERT (so the row cannot be left
+	// unresolved by a race), while the alert evaluation loop that calls us never
+	// waits on PostgreSQL.
 	if pg != nil {
-		pg.appendAlertRecord(r)
+		pg.enqueueAlertAppend(r)
 	}
 	return r.ID
 }
 
-// ResolveAlert marks the most recent firing record for key as resolved.
+// ResolveAlert marks every still-firing record for key as resolved.
+//
+// Not just the newest one: a key that was firing at shutdown is reloaded from
+// PG as record A, the notifier (whose active set starts empty) re-fires it as
+// record B, and resolving only B left A "firing" forever across restarts.
 func (s *Store) ResolveAlert(key string, resolvedAt int64) {
 	s.mu.Lock()
-	found := false
-	// Walk backwards to find the latest firing record for this key.
 	for i := len(s.alertHistory) - 1; i >= 0; i-- {
 		if s.alertHistory[i].Key == key && s.alertHistory[i].ResolvedAt == 0 {
 			s.alertHistory[i].ResolvedAt = resolvedAt
 			s.alertHistory[i].Status = "resolved"
 			s.dirty = true
-			found = true
-			break
 		}
 	}
 	pg := s.pg
 	s.mu.Unlock()
-	if found && pg != nil {
-		pg.resolveAlertRecord(key, resolvedAt)
+	// Always persist, even when no in-memory record matched: it may have rotated
+	// out of the 500-entry ring while the PG row is still open.
+	if pg != nil {
+		pg.enqueueAlertResolve(key, resolvedAt)
 	}
+}
+
+// isNotifierAlertKey reports whether r was written by the alert notifier
+// (key = hostID/type/scope, see alertKey). Fire-only records such as CI/CD
+// failures or playbook approvals use other key shapes and are never resolved
+// by the notifier, so the start-up sweep must leave them alone.
+func isNotifierAlertKey(r AlertRecord) bool {
+	return r.Key != "" && r.Key == r.HostID+"/"+r.Type+"/"+r.Scope
+}
+
+// ResolveStaleAlerts resolves notifier records that are still marked firing but
+// whose key is no longer active (keep returns false) — alerts that cleared while
+// the server was down never get a resolve transition otherwise. Returns the
+// distinct keys that were resolved.
+func (s *Store) ResolveStaleAlerts(keep func(key string) bool, resolvedAt int64) []string {
+	s.mu.Lock()
+	seen := map[string]bool{}
+	var keys []string
+	for i := range s.alertHistory {
+		r := &s.alertHistory[i]
+		if r.ResolvedAt != 0 || !isNotifierAlertKey(*r) || (keep != nil && keep(r.Key)) {
+			continue
+		}
+		r.ResolvedAt = resolvedAt
+		r.Status = "resolved"
+		s.dirty = true
+		if !seen[r.Key] {
+			seen[r.Key] = true
+			keys = append(keys, r.Key)
+		}
+	}
+	pg := s.pg
+	s.mu.Unlock()
+	if pg != nil {
+		for _, k := range keys {
+			pg.enqueueAlertResolve(k, resolvedAt)
+		}
+	}
+	return keys
 }
 
 // AlertHistory returns alert history records, newest first.
