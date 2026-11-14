@@ -312,7 +312,8 @@ async function applyOpsActionPlan(text, opts) {
         return false;
       }
       okN++;
-      if (a.type === "sql_ddl" && typeof opts.onDDLResult === "function" && r.output) {
+      // 生产连接的 DDL 由服务端改为提交变更单（mode=change_request），没有 EXPLAIN 对比结果可展示。
+      if (a.type === "sql_ddl" && r.mode !== "change_request" && typeof opts.onDDLResult === "function" && r.output) {
         try { opts.onDDLResult(r.output); } catch (_) {}
       }
       try { await verifyAction(a, opts); } catch (ve) { console.warn("verify failed", ve); }

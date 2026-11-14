@@ -256,8 +256,14 @@ func validateOneOpsAction(typ string, a OpsAction) (OpsAction, string, error) {
 
 	case "host_playbook":
 		copyStr(out.Target, tgt, "host_id", "name")
-		if strMap(out.Target, "host_id") == "" {
+		hostID := strMap(out.Target, "host_id")
+		if hostID == "" {
 			return out, "", fmt.Errorf("missing host_id")
+		}
+		// host_id becomes the step target selector "host:<id>": a comma / space
+		// would smuggle extra selectors (e.g. "x,all") into it.
+		if strings.ContainsAny(hostID, ", \t\r\n") {
+			return out, "", fmt.Errorf("invalid host_id")
 		}
 		stepsRaw, ok := params["steps"].([]any)
 		if !ok || len(stepsRaw) == 0 {
@@ -284,12 +290,20 @@ func validateOneOpsAction(typ string, a OpsAction) (OpsAction, string, error) {
 				return out, "", fmt.Errorf("step[%d]: %w", si, err)
 			}
 			step := map[string]any{}
-			copyStr(step, sm, "name", "module", "command", "command_win", "target")
+			copyStr(step, sm, "name", "module", "command", "command_win")
+			// Every step is bound to the confirmed action host. AI-supplied
+			// targets are ignored: the confirm dialog only shows target.host_id,
+			// and a (possibly prompt-injected) "all" / "folder:x" would fan the
+			// commands out across the fleet. A missing target also failed
+			// playbook validation, so every AI host_playbook action errored.
+			step["target"] = "host:" + hostID
 			if sm["args"] != nil {
 				step["args"] = sm["args"]
 			}
 			if sm["timeout_sec"] != nil {
 				step["timeout_sec"] = sm["timeout_sec"]
+			} else {
+				step["timeout_sec"] = 60
 			}
 			if v, ok := sm["continue_on_error"].(bool); ok {
 				step["continue_on_error"] = v

@@ -65,9 +65,28 @@ type RemediationRun struct {
 	CreatedAt  int64  `json:"created_at"`
 	DecidedAt  int64  `json:"decided_at,omitempty"`
 	DecidedBy  string `json:"decided_by,omitempty"`
+	// ProposedBy is the user who filed a manual proposal (ProposeManual). The
+	// approver must be someone else (separation of duties) unless an admin uses
+	// break-glass. Empty for rule-triggered runs.
+	ProposedBy string `json:"proposed_by,omitempty"`
 }
 
 const remediationRunCap = 300
+
+// runProposer returns who proposed a manual run. Older rows only carry it in
+// Reason ("proposed_by:<user>").
+func (r RemediationRun) runProposer() string {
+	if p := strings.TrimSpace(r.ProposedBy); p != "" {
+		return p
+	}
+	if strings.HasPrefix(r.Reason, "proposed_by:") {
+		return strings.TrimSpace(strings.TrimPrefix(r.Reason, "proposed_by:"))
+	}
+	return ""
+}
+
+// errRemediationSoD is returned when a proposer tries to approve their own run.
+var errRemediationSoD = fmt.Errorf("职责分离：提案人不能审批自己的修复提案（管理员 break-glass 除外）")
 
 func levelRank(l string) int {
 	switch l {
@@ -91,12 +110,16 @@ func levelRank(l string) int {
 const remediationVerifyDelay = 90 * time.Second
 
 type remediationManager struct {
-	mu      sync.Mutex
-	cfg     *ConfigStore
-	runs    []RemediationRun
-	nextID  int64
-	lastRun map[string]int64   // ruleID|hostID -> last run unix (cooldown)
-	hourly  map[string][]int64 // ruleID -> recent run unix times (rate limit)
+	mu sync.Mutex
+	// persistMu serializes "copy the run + write it" so PG writes land in the
+	// order the in-memory state changed (a stale snapshot can never be the last
+	// write and regress a finished run back to running).
+	persistMu sync.Mutex
+	cfg       *ConfigStore
+	runs      []RemediationRun
+	nextID    int64
+	lastRun   map[string]int64   // ruleID|hostID -> last run unix (cooldown)
+	hourly    map[string][]int64 // ruleID -> recent run unix times (rate limit)
 
 	// Server-provided hooks (set during wiring).
 	getPlaybook func(id string) (Playbook, bool)
@@ -104,7 +127,12 @@ type remediationManager struct {
 	category    func(hostID string) string
 	// trigger runs the playbook on one host asynchronously, invokes onDone(ok)
 	// when it finishes, and returns the playbook execution ID immediately.
-	trigger    func(pb Playbook, host *Host, operator string, onDone func(ok bool)) int64
+	trigger func(pb Playbook, host *Host, operator string, onDone func(ok bool)) int64
+	// inTargets reports whether the playbook's step targets include the host.
+	// A remediation only runs a playbook on a host that playbook targets: the
+	// alert host is otherwise arbitrary, so a rule could run an operator's steps
+	// on hosts outside their scope. Nil skips the check (unit tests).
+	inTargets  func(pb Playbook, host *Host) bool
 	onIncident func(incidentID int64, kind, actor, text string)
 	// onNotify surfaces a remediation transition (awaiting approval / success /
 	// failure) to the message center so operators are alerted out-of-band.
@@ -194,55 +222,65 @@ func (m *remediationManager) evaluateRule(r RemediationRule, a Alert, incidentID
 			}
 		}
 	}
+	// record files a terminal / early-exit run and persists it outside the lock.
+	record := func(status, reason, pbName string) {
+		m.mu.Lock()
+		run := m.recordLocked(r, a, incidentID, status, reason, pbName)
+		m.mu.Unlock()
+		m.persistLatest(run)
+	}
 	pb, okPB := m.getPlaybookSafe(r.PlaybookID)
 	if okPB && m.cfg != nil {
 		pol := m.cfg.CmdPolicy()
 		if err := validatePlaybookCommands(pb.Steps, pol); err != nil {
-			m.mu.Lock()
-			m.recordLocked(r, a, incidentID, "skipped_policy", err.Error())
-			m.mu.Unlock()
+			record("skipped_policy", err.Error(), pb.Name)
 			return
 		}
 		if !r.RequireApproval && playbookNeedsForcedApproval(pb.Steps, pol) {
 			r.RequireApproval = true
 		}
 	}
+	// Scope: only run (or queue) the playbook on a host its own targets include.
+	if okPB && m.inTargets != nil {
+		var host *Host
+		if m.resolveHost != nil {
+			host = m.resolveHost(a.HostID)
+		}
+		if host == nil || !m.inTargets(pb, host) {
+			record("skipped_scope", remediationScopeReason(pb.Name, a.Hostname, a.HostID), pb.Name)
+			return
+		}
+	}
 	m.mu.Lock()
 	// Cooldown: same rule + host within the window.
 	ck := r.ID + "|" + a.HostID
 	if r.CooldownSec > 0 && now-m.lastRun[ck] < int64(r.CooldownSec) {
-		m.recordLocked(r, a, incidentID, "skipped_cooldown", Tz("remediation.reason_cooldown", r.CooldownSec))
+		run := m.recordLocked(r, a, incidentID, "skipped_cooldown", Tz("remediation.reason_cooldown", r.CooldownSec), pb.Name)
 		m.mu.Unlock()
+		m.persistLatest(run)
 		return
 	}
 	// Rate limit: prune to last hour, then check the cap.
 	if r.MaxPerHour > 0 {
-		cut := now - 3600
-		times := m.hourly[r.ID][:0]
-		for _, t := range m.hourly[r.ID] {
-			if t >= cut {
-				times = append(times, t)
-			}
-		}
-		m.hourly[r.ID] = times
+		times := m.pruneHourlyLocked(r.ID, now)
 		if len(times) >= r.MaxPerHour {
-			m.recordLocked(r, a, incidentID, "skipped_ratelimit", Tz("remediation.reason_ratelimit", r.MaxPerHour))
+			run := m.recordLocked(r, a, incidentID, "skipped_ratelimit", Tz("remediation.reason_ratelimit", r.MaxPerHour), pb.Name)
 			m.mu.Unlock()
+			m.persistLatest(run)
 			return
 		}
 	}
 	pbName := pb.Name
 	if !okPB {
-		m.recordLocked(r, a, incidentID, "no_playbook", Tz("remediation.reason_no_playbook"))
+		run := m.recordLocked(r, a, incidentID, "no_playbook", Tz("remediation.reason_no_playbook"), "")
 		m.mu.Unlock()
+		m.persistLatest(run)
 		return
 	}
 	if r.DryRun {
-		run := m.recordLocked(r, a, incidentID, "dry_run", "演练模式：已匹配规则，未执行剧本")
-		run.PlaybookName = pbName
-		run.RollbackPlaybookID = r.RollbackPlaybookID
-		m.setPlaybookNameLocked(run.ID, pbName)
+		run := m.recordLocked(r, a, incidentID, "dry_run", "演练模式：已匹配规则，未执行剧本", pbName)
 		m.mu.Unlock()
+		m.persistLatest(run)
 		if m.onNotify != nil {
 			m.onNotify("info", "自动修复演练："+r.Name,
 				"主机 "+a.Hostname+" 匹配剧本「"+pbName+"」，dry_run 未实际执行。", incidentID)
@@ -253,12 +291,10 @@ func (m *remediationManager) evaluateRule(r RemediationRule, a Alert, incidentID
 		// Reserve cooldown/rate-limit even while waiting for approval, otherwise
 		// flapping alerts enqueue unbounded pending_approval runs.
 		m.lastRun[ck] = now
-		m.hourly[r.ID] = append(m.hourly[r.ID], now)
-		reason := freezeReason
-		run := m.recordLocked(r, a, incidentID, "pending_approval", reason)
-		run.PlaybookName = pbName
-		m.setPlaybookNameLocked(run.ID, pbName)
+		m.noteHourlyLocked(r.ID, now)
+		run := m.recordLocked(r, a, incidentID, "pending_approval", freezeReason, pbName)
 		m.mu.Unlock()
+		m.persistLatest(run)
 		if m.onIncident != nil && incidentID > 0 {
 			msg := Tz("remediation.evt_pending", r.Name, pbName)
 			if freezeReason != "" {
@@ -277,14 +313,24 @@ func (m *remediationManager) evaluateRule(r RemediationRule, a Alert, incidentID
 	}
 	// Auto-run: reserve cooldown/rate-limit slots now to prevent double-fire.
 	m.lastRun[ck] = now
-	m.hourly[r.ID] = append(m.hourly[r.ID], now)
-	run := m.recordLocked(r, a, incidentID, "running", "")
-	run.RollbackPlaybookID = r.RollbackPlaybookID
-	m.setPlaybookNameLocked(run.ID, pbName)
+	m.noteHourlyLocked(r.ID, now)
+	run := m.recordLocked(r, a, incidentID, "running", "", pbName)
 	runID := run.ID
 	rollbackID := r.RollbackPlaybookID
 	m.mu.Unlock()
+	// Persist the complete "running" row before launching, synchronously, so it
+	// can never land after the terminal write from finish().
+	m.persistLatest(run)
 	m.launch(runID, pb, a.HostID, incidentID, r.Name, rollbackID)
+}
+
+// remediationScopeReason explains a skipped_scope run.
+func remediationScopeReason(pbName, hostname, hostID string) string {
+	who := strings.TrimSpace(hostname)
+	if who == "" {
+		who = hostID
+	}
+	return fmt.Sprintf("剧本「%s」的目标范围不包含主机 %s，未执行", pbName, who)
 }
 
 // launch executes the playbook for a run (outside the lock).
@@ -306,6 +352,9 @@ func (m *remediationManager) launch(runID int64, pb Playbook, hostID string, inc
 		run.RollbackPlaybookID = rollbackPlaybookID
 	}
 	m.mu.Unlock()
+	// persistLatest copies the newest in-memory state under persistMu, so even if
+	// finish() already wrote the terminal row this write cannot regress it.
+	m.persistLatest(RemediationRun{ID: runID})
 	if m.onIncident != nil && incidentID > 0 {
 		m.onIncident(incidentID, "remediation", "auto",
 			Tz("remediation.evt_triggered", ruleName, pb.Name, host.Hostname))
@@ -333,7 +382,7 @@ func (m *remediationManager) finish(runID int64, ok bool, reason, rollbackPlaybo
 		rollbackPlaybookID = run.RollbackPlaybookID
 	}
 	m.mu.Unlock()
-	m.persistRun(cp)
+	m.persistLatest(cp)
 	if m.onIncident != nil && incID > 0 {
 		key := "remediation.evt_success"
 		if !ok {
@@ -359,6 +408,16 @@ func (m *remediationManager) finish(runID int64, ok bool, reason, rollbackPlaybo
 			if m.resolveHost != nil {
 				host = m.resolveHost(hostID)
 			}
+			// The rollback playbook obeys the same scope rule as the remediation.
+			if host != nil && m.inTargets != nil && !m.inTargets(rpb, host) {
+				m.mu.Lock()
+				if run := m.findRun(runID); run != nil {
+					run.Reason = strings.TrimSpace(run.Reason + "；回滚剧本 " + rpb.Name + " 的目标不包含该主机，未触发")
+				}
+				m.mu.Unlock()
+				m.persistLatest(RemediationRun{ID: runID})
+				host = nil
+			}
 			if host != nil {
 				m.mu.Lock()
 				if run := m.findRun(runID); run != nil {
@@ -373,7 +432,7 @@ func (m *remediationManager) finish(runID int64, ok bool, reason, rollbackPlaybo
 					run.Reason = strings.TrimSpace(run.Reason + "；已触发回滚剧本 " + rpb.Name)
 					cp2 := *run
 					m.mu.Unlock()
-					m.persistRun(cp2)
+					m.persistLatest(cp2)
 				} else {
 					m.mu.Unlock()
 				}
@@ -411,7 +470,7 @@ func (m *remediationManager) scheduleVerify(runID int64) {
 	cp := *run
 	delay := m.verifyAfter
 	m.mu.Unlock()
-	m.persistRun(cp)
+	m.persistLatest(cp)
 	if delay <= 0 {
 		delay = remediationVerifyDelay
 	}
@@ -452,7 +511,7 @@ func (m *remediationManager) verifyRun(runID int64) {
 	verdict := run.Verify
 	cp := *run
 	m.mu.Unlock()
-	m.persistRun(cp)
+	m.persistLatest(cp)
 
 	if m.onIncident != nil && incID > 0 {
 		key := "remediation.evt_verify_cleared"
@@ -493,14 +552,12 @@ func (m *remediationManager) ProposeManual(pb Playbook, hostID, hostname string,
 		PlaybookID: pb.ID, PlaybookName: pb.Name,
 		Status: "pending_approval", IncidentID: incidentID,
 		CreatedAt: time.Now().Unix(), Reason: "proposed_by:" + actor,
+		ProposedBy: actor,
 	}
 	m.runs = append(m.runs, run)
-	if len(m.runs) > remediationRunCap {
-		m.runs = m.runs[len(m.runs)-remediationRunCap:]
-	}
-	out := *m.findRun(run.ID)
+	m.trimRunsLocked()
 	m.mu.Unlock()
-	m.persistRun(out)
+	m.persistLatest(run)
 	if m.onIncident != nil && incidentID > 0 {
 		m.onIncident(incidentID, "remediation", actor,
 			Tz("remediation.evt_pending", title, pb.Name))
@@ -509,11 +566,19 @@ func (m *remediationManager) ProposeManual(pb Playbook, hostID, hostname string,
 		m.onNotify("warning", "修复提案待审批："+title,
 			"剧本「"+pb.Name+"」已挂到事件，等待人工审批后在主机 "+hostname+" 执行。", incidentID)
 	}
-	return out, nil
+	return run, nil
 }
 
 // Approve runs a pending remediation; Reject discards it.
 func (m *remediationManager) Approve(runID int64, actor string) error {
+	return m.ApproveSoD(runID, actor, false)
+}
+
+// ApproveSoD approves a pending run. A manual proposal cannot be approved by its
+// own proposer unless breakGlass is set (admin only, enforced and audited by the
+// HTTP layer) — the incident loop's "approved" stage opens remoteGateCheck, so a
+// self-approval would be a self-authorization path.
+func (m *remediationManager) ApproveSoD(runID int64, actor string, breakGlass bool) error {
 	m.mu.Lock()
 	run := m.findRun(runID)
 	if run == nil {
@@ -524,32 +589,49 @@ func (m *remediationManager) Approve(runID int64, actor string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("%s", Tz("remediation.not_pending"))
 	}
+	if p := run.runProposer(); p != "" && strings.EqualFold(p, strings.TrimSpace(actor)) && !breakGlass {
+		m.mu.Unlock()
+		return errRemediationSoD
+	}
 	pb, ok := m.getPlaybookSafe(run.PlaybookID)
 	if !ok {
 		run.Status = "no_playbook"
 		cp := *run
 		m.mu.Unlock()
-		m.persistRun(cp)
+		m.persistLatest(cp)
 		return fmt.Errorf("%s", Tz("remediation.reason_no_playbook"))
 	}
+	// Scope: the playbook (possibly edited since the run was queued) must still
+	// target the run's host.
+	if m.inTargets != nil {
+		var host *Host
+		if m.resolveHost != nil {
+			host = m.resolveHost(run.HostID)
+		}
+		if host == nil || !m.inTargets(pb, host) {
+			run.Status = "skipped_scope"
+			run.Reason = remediationScopeReason(pb.Name, run.Hostname, run.HostID)
+			run.DecidedAt = time.Now().Unix()
+			run.DecidedBy = actor
+			cp := *run
+			m.mu.Unlock()
+			m.persistLatest(cp)
+			return fmt.Errorf("%s", cp.Reason)
+		}
+	}
+	now := time.Now().Unix()
 	run.Status = "running"
-	run.DecidedAt = time.Now().Unix()
+	run.DecidedAt = now
 	run.DecidedBy = actor
 	// 规则触发的 runs 才占冷却/限频槽；一键提案（RuleID 空）不占用
 	if run.RuleID != "" {
-		m.lastRun[run.RuleID+"|"+run.HostID] = time.Now().Unix()
-		m.hourly[run.RuleID] = append(m.hourly[run.RuleID], time.Now().Unix())
+		m.lastRun[run.RuleID+"|"+run.HostID] = now
+		m.noteHourlyLocked(run.RuleID, now)
 	}
 	cp := *run
-	runID, hostID, incID, ruleName := run.ID, run.HostID, run.IncidentID, run.RuleName
+	runID, hostID, incID, ruleName, rb := run.ID, run.HostID, run.IncidentID, run.RuleName, run.RollbackPlaybookID
 	m.mu.Unlock()
-	m.persistRun(cp)
-	rb := ""
-	m.mu.Lock()
-	if run := m.findRun(runID); run != nil {
-		rb = run.RollbackPlaybookID
-	}
-	m.mu.Unlock()
+	m.persistLatest(cp)
 	m.launch(runID, pb, hostID, incID, ruleName, rb)
 	return nil
 }
@@ -572,11 +654,30 @@ func (m *remediationManager) Reject(runID int64, actor string) error {
 	incID := run.IncidentID
 	ruleName := run.RuleName
 	m.mu.Unlock()
-	m.persistRun(cp)
+	m.persistLatest(cp)
 	if m.onIncident != nil && incID > 0 {
 		m.onIncident(incID, "remediation", actor, Tz("remediation.evt_rejected", ruleName))
 	}
 	return nil
+}
+
+// ensureRun re-hydrates a run (typically a PG-only pending_approval that fell out
+// of the in-memory ring) so Approve / Reject can act on it.
+func (m *remediationManager) ensureRun(run RemediationRun) {
+	if run.ID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.findRun(run.ID) != nil {
+		return
+	}
+	m.runs = append(m.runs, run)
+	sort.SliceStable(m.runs, func(i, j int) bool { return m.runs[i].ID < m.runs[j].ID })
+	if run.ID > m.nextID {
+		m.nextID = run.ID
+	}
+	m.trimRunsLocked()
 }
 
 // --- internal helpers (caller holds mu unless noted) ---
@@ -597,40 +698,119 @@ func (m *remediationManager) getPlaybookSafe(id string) (Playbook, bool) {
 	return m.getPlaybook(id)
 }
 
-func (m *remediationManager) setPlaybookNameLocked(runID int64, name string) {
-	if run := m.findRun(runID); run != nil {
-		run.PlaybookName = name
+// persistLatest writes the newest in-memory state of a run (falling back to the
+// given copy when the run is no longer in the ring). Copy and write happen under
+// persistMu, so writes reach PG in state order and a stale snapshot can never be
+// the last write. Must be called WITHOUT m.mu held.
+func (m *remediationManager) persistLatest(fallback RemediationRun) {
+	if m.onPersist == nil || fallback.ID <= 0 {
+		return
 	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.Lock()
+	cp := fallback
+	if cur := m.findRun(fallback.ID); cur != nil {
+		cp = *cur
+	}
+	m.mu.Unlock()
+	if cp.RuleID == "" && cp.CreatedAt == 0 && cp.Status == "" {
+		return // fallback was only an ID and the run is gone: nothing to write
+	}
+	m.onPersist(cp)
 }
 
-func (m *remediationManager) persistRun(run RemediationRun) {
-	if m.onPersist != nil {
-		m.onPersist(run)
-	}
-}
-
-func (m *remediationManager) recordLocked(r RemediationRule, a Alert, incidentID int64, status, reason string) *RemediationRun {
+// recordLocked files a run and returns a complete copy of it (playbook name and,
+// for running / dry_run, the rollback playbook already set). It does not persist:
+// callers persist the copy after unlocking (persistLatest), once every field is
+// final — the old detached goroutine wrote an incomplete row that could also land
+// after a later synchronous write.
+func (m *remediationManager) recordLocked(r RemediationRule, a Alert, incidentID int64, status, reason, pbName string) RemediationRun {
 	m.nextID++
 	run := RemediationRun{
 		ID: m.nextID, RuleID: r.ID, RuleName: r.Name,
 		AlertKey: alertKey(a), AlertType: a.Type,
 		HostID: a.HostID, Hostname: a.Hostname,
-		PlaybookID: r.PlaybookID, Status: status, Reason: reason,
+		PlaybookID: r.PlaybookID, PlaybookName: pbName, Status: status, Reason: reason,
 		IncidentID: incidentID, CreatedAt: time.Now().Unix(),
+	}
+	if status == "running" || status == "dry_run" {
+		run.RollbackPlaybookID = r.RollbackPlaybookID
 	}
 	m.runs = append(m.runs, run)
 	// In-memory ring only; PG table keeps full history via onPersist.
-	if len(m.runs) > remediationRunCap {
-		m.runs = m.runs[len(m.runs)-remediationRunCap:]
+	m.trimRunsLocked()
+	return run
+}
+
+// remediationRunLive reports runs that must stay addressable in memory:
+// pending approvals (Approve/Reject act on the ring) and in-flight runs
+// (finish / verify update them).
+func remediationRunLive(r RemediationRun) bool {
+	return r.Status == "pending_approval" || r.Status == "running" || r.Status == "rolling_back" || r.Verify == "pending"
+}
+
+// trimRunsLocked enforces remediationRunCap by dropping the OLDEST finished runs
+// (lowest IDs) while never evicting live ones — a burst of skipped_cooldown /
+// skipped_ratelimit records used to push pending approvals out of memory, after
+// which approve / reject failed with "run not found".
+func (m *remediationManager) trimRunsLocked() {
+	excess := len(m.runs) - remediationRunCap
+	if excess <= 0 {
+		return
 	}
-	found := m.findRun(run.ID)
-	if found != nil {
-		// Persist asynchronously after unlock is preferred; call with copy here is OK
-		// because insert is idempotent upsert by id.
-		cp := *found
-		go m.persistRun(cp)
+	ids := make([]int64, 0, len(m.runs))
+	for _, r := range m.runs {
+		if !remediationRunLive(r) {
+			ids = append(ids, r.ID)
+		}
 	}
-	return found
+	if len(ids) == 0 {
+		return
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if excess > len(ids) {
+		excess = len(ids)
+	}
+	drop := make(map[int64]int, excess)
+	for _, id := range ids[:excess] {
+		drop[id]++
+	}
+	kept := make([]RemediationRun, 0, len(m.runs)-excess)
+	for _, r := range m.runs {
+		if n := drop[r.ID]; n > 0 && !remediationRunLive(r) {
+			drop[r.ID] = n - 1
+			continue
+		}
+		kept = append(kept, r)
+	}
+	m.runs = kept
+}
+
+// pruneHourlyLocked drops rate-limit timestamps older than one hour and returns
+// what is left for ruleID.
+func (m *remediationManager) pruneHourlyLocked(ruleID string, now int64) []int64 {
+	cut := now - 3600
+	times := m.hourly[ruleID][:0]
+	for _, t := range m.hourly[ruleID] {
+		if t >= cut {
+			times = append(times, t)
+		}
+	}
+	if len(times) == 0 {
+		delete(m.hourly, ruleID)
+		return nil
+	}
+	m.hourly[ruleID] = times
+	return times
+}
+
+// noteHourlyLocked records one run for the rule's hourly rate limit, pruning
+// first so rules without a cap (max_per_hour=0) do not grow the slice forever
+// (it is serialized into the remediation_guards KV on every flush).
+func (m *remediationManager) noteHourlyLocked(ruleID string, now int64) {
+	times := m.pruneHourlyLocked(ruleID, now)
+	m.hourly[ruleID] = append(times, now)
 }
 
 // Runs returns run history newest-first.
@@ -682,6 +862,12 @@ func (m *remediationManager) ImportGuards(lastRun map[string]int64, hourly map[s
 	}
 	if hourly != nil {
 		m.hourly = hourly
+		// Older builds never pruned uncapped rules: drop everything outside the
+		// rate-limit window on load.
+		now := time.Now().Unix()
+		for id := range m.hourly {
+			m.pruneHourlyLocked(id, now)
+		}
 	}
 }
 
@@ -694,18 +880,43 @@ func (m *remediationManager) Export() []RemediationRun {
 	return out
 }
 
-func (m *remediationManager) Import(list []RemediationRun) {
+// Import restores run history at startup and returns the runs whose orphaned
+// in-flight state was corrected, so the caller can persist the correction.
+//
+// PG returns newest-first; rows are sorted by ID so the ring keeps the newest
+// runs (plus every pending approval), and nextID covers the whole imported set.
+// A run that was "running" when the process stopped can never finish: it is
+// marked failed ("server restart") instead of staying running forever (the
+// incident loop's verify step would otherwise wait on it indefinitely).
+func (m *remediationManager) Import(list []RemediationRun) []RemediationRun {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.runs = make([]RemediationRun, len(list))
-	copy(m.runs, list)
-	var maxID int64
-	for _, r := range m.runs {
-		if r.ID > maxID {
-			maxID = r.ID
+	runs := append([]RemediationRun(nil), list...)
+	sort.SliceStable(runs, func(i, j int) bool { return runs[i].ID < runs[j].ID })
+	var corrected []RemediationRun
+	for i := range runs {
+		r := &runs[i]
+		if r.ID > m.nextID {
+			m.nextID = r.ID
+		}
+		changed := false
+		if r.Status == "running" || r.Status == "rolling_back" {
+			r.Status = "failed"
+			r.Reason = strings.TrimSpace(strings.TrimPrefix(r.Reason+"；服务重启，执行中断", "；"))
+			changed = true
+		}
+		if r.Verify == "pending" {
+			// The verification timer died with the process.
+			r.Verify = "unknown"
+			changed = true
+		}
+		if changed {
+			corrected = append(corrected, *r)
 		}
 	}
-	m.nextID = maxID
+	m.runs = runs
+	m.trimRunsLocked()
+	return corrected
 }
 
 // validateRemediationRule normalizes and checks a rule before persisting.

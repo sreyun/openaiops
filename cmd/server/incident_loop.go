@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,25 @@ type diagnosisGateResult struct {
 	Reason       string `json:"reason,omitempty"`
 	Text         string `json:"text,omitempty"`
 	RunHint      string `json:"run_hint,omitempty"`
+}
+
+// diagConfidenceRE captures the value of the diagnosis' fixed confidence line
+// ("置信度：高/中/低", English "Confidence: high/medium/low"), tolerating
+// markdown emphasis around the label.
+var diagConfidenceRE = regexp.MustCompile(`(?i)(?:置信度|confidence)[\s*_]*(?:[:：]|为|是|is)?[\s*_]*(高|中|低|(?:high|medium|low)\b)`)
+
+// diagnosisLowConfidence reports whether the diagnosis states LOW confidence.
+// Only the value of the confidence line counts (the last one wins when the text
+// repeats it): a stray 「低」/"low" elsewhere — 降低、低于、偏低、slow、below,
+// allow — used to flag ordinary high-confidence diagnoses as low and block the
+// closed loop behind an admin-only force.
+func diagnosisLowConfidence(text string) bool {
+	m := diagConfidenceRE.FindAllStringSubmatch(text, -1)
+	if len(m) == 0 {
+		return false
+	}
+	v := strings.ToLower(m[len(m)-1][1])
+	return v == "低" || v == "low"
 }
 
 func latestDiagnosisGate(inc Incident) diagnosisGateResult {
@@ -37,7 +57,7 @@ func latestDiagnosisGate(inc Incident) diagnosisGateResult {
 		Text:         ev.Text,
 		OK:           true,
 	}
-	low := strings.Contains(ev.Text, "置信度") && (strings.Contains(ev.Text, "低") || strings.Contains(ev.Text, "low"))
+	low := diagnosisLowConfidence(ev.Text)
 	out.LowConf = low
 	if !diagnosisEvidenceOK(ev.Citations) {
 		out.OK = false
@@ -122,7 +142,9 @@ func (s *Server) handleIncidentLoopAction(w http.ResponseWriter, r *http.Request
 	case "propose":
 		s.loopPropose(w, r, inc, actor, force, body)
 	case "approve":
-		s.loopApprove(w, r, inc, actor)
+		// force is admin-only (requireLoopForceAdmin above); treat it like an
+		// explicit break-glass for the proposer≠approver rule.
+		s.loopApprove(w, r, inc, actor, s.remediationBreakGlass(r) || (force && s.actorIsAdmin(r)))
 	case "verify":
 		s.loopVerify(w, r, inc, actor)
 	case "promote":
@@ -156,7 +178,9 @@ func (s *Server) loopDryRun(w http.ResponseWriter, r *http.Request, inc Incident
 		}
 	}
 	if s.cfg != nil {
-		if win, frozen := s.cfg.activeFreezeWindow(inc.HostID, inc.Type, time.Now().Unix()); frozen {
+		// Match category-scoped windows against the host's effective category —
+		// inc.Type is the alert type (cpu / disk …), not a host category.
+		if win, frozen := s.freezeWindowForHost(inc.HostID, time.Now().Unix()); frozen {
 			notes = append(notes, "处于冻结窗「"+win.Name+"」——修复须审批")
 		}
 	}
@@ -244,6 +268,10 @@ func (s *Server) loopPropose(w http.ResponseWriter, r *http.Request, inc Inciden
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "指定剧本不存在"})
 			return
 		}
+		if host := s.hostByID(inc.HostID); host == nil || !s.playbookTargetsHost(pb, host) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "指定剧本的目标范围不包含该事件主机"})
+			return
+		}
 	} else {
 		// Minimal safe draft from diagnosis text.
 		pb = Playbook{
@@ -296,12 +324,25 @@ func (s *Server) loopPropose(w http.ResponseWriter, r *http.Request, inc Inciden
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "run": run, "playbook_id": pb.ID, "loop": inc.Loop, "gate": gate})
 }
 
-func (s *Server) loopApprove(w http.ResponseWriter, r *http.Request, inc Incident, actor string) {
+// loopApprove approves the loop's remediation run or emergency change. The
+// remediation branch enforces the same separation of duties as change approval
+// (proposer ≠ approver): the "approved" stage opens remoteGateCheck for the host,
+// so a self-approval would be a self-authorization path. breakGlass is only true
+// for admins (explicit break_glass / admin force / the admin-only demo) and is
+// audited.
+func (s *Server) loopApprove(w http.ResponseWriter, r *http.Request, inc Incident, actor string, breakGlass bool) {
 	loop := ensureLoop(&inc)
 	if loop.RemediationRunID > 0 {
-		if err := s.remediation.Approve(loop.RemediationRunID, actor); err != nil {
+		run, found := s.lookupRemediationRun(loop.RemediationRunID)
+		if found {
+			s.remediation.ensureRun(run)
+		}
+		if err := s.remediation.ApproveSoD(loop.RemediationRunID, actor, breakGlass); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
+		}
+		if found {
+			s.auditRemediationBreakGlass(r, run, actor, breakGlass)
 		}
 		loop.Stage = "approved"
 		inc, _ = s.incidents.SetLoop(inc.ID, *loop)
@@ -313,7 +354,7 @@ func (s *Server) loopApprove(w http.ResponseWriter, r *http.Request, inc Inciden
 		return
 	}
 	if loop.ChangeID > 0 {
-		_, freeze := s.cfg.activeFreezeForHosts([]string{inc.HostID}, time.Now().Unix())
+		_, freeze := s.activeFreezeForHosts([]string{inc.HostID}, time.Now().Unix())
 		out, err := s.changes.Transition(loop.ChangeID, "approve", actor, freeze)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -572,7 +613,8 @@ func (s *Server) loopRunDemo(w http.ResponseWriter, r *http.Request, inc Inciden
 			"title": "Demo 闭环修复提案 · " + trimLine(inc.Title, 40),
 		})
 	})
-	runStep("approve", func(rw http.ResponseWriter) { s.loopApprove(rw, r, inc, actor) })
+	// Admin-only demo proposes and approves as the same user: explicit break-glass.
+	runStep("approve", func(rw http.ResponseWriter) { s.loopApprove(rw, r, inc, actor, true) })
 	runStep("verify", func(rw http.ResponseWriter) { s.loopVerify(rw, r, inc, actor) })
 	runStep("promote", func(rw http.ResponseWriter) { s.loopPromote(rw, r, inc, actor, true) })
 

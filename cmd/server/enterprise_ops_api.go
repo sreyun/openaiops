@@ -98,10 +98,9 @@ func (s *Server) tickOnCallEscalation() {
 				users = append(users, resolveLayerUsers(sch, step.Target.Layer, time.Now())...)
 			}
 		}
-		nextAt := now + int64(step.AfterSec)
-		if step.AfterSec <= 0 && next+1 < len(pol.Steps) {
-			nextAt = now + int64(pol.Steps[next+1].AfterSec)
-		}
+		// AfterSec is the delay before a step fires: having just fired `next`,
+		// schedule `next+1` with ITS delay (or the exhaustion grace after the last).
+		nextAt := escalationNextAt(pol.Steps, next, now)
 		s.oncall.Advance(page.ID, next, users, nextAt, false)
 		s.messages.push("oncall", "warning",
 			fmt.Sprintf("On-call 升级至第 %d 级", next+1),
@@ -296,7 +295,11 @@ func (s *Server) handleUpsertChange(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
-	in.Status = normalizeChangeStatus(in.Status)
+	// Keep an omitted status empty (normalizeChangeStatus maps "" to draft):
+	// UpsertByUser treats "" on update as "keep the stored status".
+	if strings.TrimSpace(in.Status) != "" {
+		in.Status = normalizeChangeStatus(in.Status)
+	}
 	// Preserve prior host bindings on partial updates before scope checks, so a
 	// scoped caller cannot "edit title only" on a foreign-host change.
 	if in.ID > 0 {
@@ -330,7 +333,7 @@ func (s *Server) handleUpsertChange(w http.ResponseWriter, r *http.Request) {
 					in.Kind = prev.Kind
 				}
 				prevSt := normalizeChangeStatus(prev.Status)
-				_, freeze := s.cfg.activeFreezeForHosts(hosts, time.Now().Unix())
+				_, freeze := s.activeFreezeForHosts(hosts, time.Now().Unix())
 				needs := freeze && (in.Risk == "high" || in.Kind == "emergency")
 				if needs && prevSt != ChangeApproved && prevSt != ChangeScheduled && prevSt != ChangeInProgress {
 					writeJSON(w, http.StatusBadRequest, map[string]string{
@@ -340,7 +343,7 @@ func (s *Server) handleUpsertChange(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else {
-			_, freeze := s.cfg.activeFreezeForHosts(hosts, time.Now().Unix())
+			_, freeze := s.activeFreezeForHosts(hosts, time.Now().Unix())
 			if freeze && (in.Risk == "high" || in.Kind == "emergency") {
 				writeJSON(w, http.StatusBadRequest, map[string]string{
 					"error": "高风险/应急变更处于冻结窗内，不能直接创建为执行中，请先提交审批",
@@ -349,7 +352,10 @@ func (s *Server) handleUpsertChange(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	out, err := s.changes.Upsert(in, s.actorName(r))
+	// Client input never sets workflow fields: status moves only via the
+	// /submit|/approve|/start… actions (SoD + freeze checks), author/approver
+	// stamps are server-owned. See changeManager.UpsertByUser.
+	out, err := s.changes.UpsertByUser(in, s.actorName(r))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -452,7 +458,7 @@ func (s *Server) handleChangeAction(w http.ResponseWriter, r *http.Request, acti
 	if !s.requireChangeAccess(w, r, rec) {
 		return
 	}
-	_, freeze := s.cfg.activeFreezeForHosts(rec.HostIDs, time.Now().Unix())
+	_, freeze := s.activeFreezeForHosts(rec.HostIDs, time.Now().Unix())
 	actor := s.actorName(r)
 	breakGlass := s.actorIsAdmin(r) && (r.URL.Query().Get("break_glass") == "1" || r.Header.Get("X-Break-Glass") == "1")
 	out, err := s.changes.TransitionSoD(id, action, actor, freeze, breakGlass)

@@ -165,6 +165,11 @@ func (s *Server) handleRestorePlaybookRevision(w http.ResponseWriter, r *http.Re
 	if !s.requirePlaybookTargetsAccess(w, r, pb) {
 		return
 	}
+	// Restoring replaces the current version: the caller must also be allowed to
+	// act on the targets of what is being overwritten.
+	if cur, ok := s.playbooks.Get(id); ok && !s.requirePlaybookTargetsAccess(w, r, cur) {
+		return
+	}
 	saved, err := s.playbooks.Upsert(pb)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

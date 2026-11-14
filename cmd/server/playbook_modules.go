@@ -234,8 +234,12 @@ func validatePlaybookCommands(steps []PlaybookStep, pol CmdPolicyConfig) error {
 // validatePlaybookVariables rejects typoed/forward-referenced variables rather
 // than silently replacing them with an empty string at execution time.
 func validatePlaybookVariables(steps []PlaybookStep) error {
-	known := map[string]bool{
-		"host_id": true, "hostname": true, "ip": true, "os": true, "category": true,
+	// Built-in host variables come from the same source the executor uses
+	// (playbookHostVars), so documented ones such as {{distro}} / {{arch}} /
+	// {{distro_version}} / {{platform}} are never rejected as "unknown".
+	known := map[string]bool{}
+	for k := range playbookHostVars(&Host{}) {
+		known[k] = true
 	}
 	check := func(stepName, field, value string) error {
 		for _, match := range pbVarRE.FindAllStringSubmatch(value, -1) {

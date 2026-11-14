@@ -60,7 +60,9 @@ func (s *Server) handleIncidentCaseExport(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	out["changes"] = changes
+	// A platform incident (no host) correlates against every change; linked
+	// changes may bind foreign hosts. Apply the same scope filter as GET /changes.
+	out["changes"] = s.filterChangesForUser(r, changes)
 
 	var sqlIDs []string
 	for _, l := range inc.Links {
@@ -78,14 +80,20 @@ func (s *Server) handleIncidentCaseExport(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	out["terminal_sessions"] = termSessions
+	// Sessions tagged with this incident can live on other hosts: drop the ones
+	// outside the caller's scope (host, operator, client IP are sensitive).
+	out["terminal_sessions"] = s.filterTermSessionsForUser(r, termSessions)
 
 	var deskIDs []string
 	if s.desk != nil {
+		var desk []deskSessionInfo
 		for _, d := range s.desk.listSessions() {
 			if d.HostID == inc.HostID {
-				deskIDs = append(deskIDs, d.ID)
+				desk = append(desk, d)
 			}
+		}
+		for _, d := range s.filterDeskSessionsForUser(r, desk) {
+			deskIDs = append(deskIDs, d.ID)
 		}
 	}
 	out["desktop_session_ids"] = deskIDs

@@ -269,7 +269,13 @@ func (n *Notifier) tick() {
 			incID := n.incidents.OnAlertTransition(t.a, alertKey(t.a), t.firing)
 			if t.firing && incID != 0 {
 				if n.cfg != nil {
-					if w, ok := n.cfg.activeFreezeWindow(t.a.HostID, t.a.Type, time.Now().Unix()); ok {
+					// Category-scoped windows match the host's effective category
+					// (t.a.Type is the alert type, not a host category).
+					cat := ""
+					if n.remediation != nil && n.remediation.category != nil && t.a.HostID != "" {
+						cat = n.remediation.category(t.a.HostID)
+					}
+					if w, ok := n.cfg.activeFreezeWindow(t.a.HostID, cat, time.Now().Unix()); ok {
 						// Deduplicate freeze annotations on flapping re-fires of the same incident.
 						note := fmt.Sprintf("处于变更窗/冻结期「%s」", w.Name)
 						already := false

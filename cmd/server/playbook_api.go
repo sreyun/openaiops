@@ -200,6 +200,14 @@ func (s *Server) handleUpsertPlaybook(w http.ResponseWriter, r *http.Request) {
 	if !s.requirePlaybookTargetsAccess(w, r, p) {
 		return
 	}
+	// Overwriting an existing playbook replaces its steps for everyone who runs it
+	// (schedules, remediation rules). The caller must also be allowed to act on the
+	// targets of the version being replaced, not only on the new body.
+	if id := strings.TrimSpace(p.ID); id != "" {
+		if prev, ok := s.playbooks.Get(id); ok && !s.requirePlaybookTargetsAccess(w, r, prev) {
+			return
+		}
+	}
 	saved, err := s.playbooks.Upsert(p)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -217,6 +225,16 @@ func (s *Server) handleUpsertPlaybook(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeletePlaybook(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	prev, ok := s.playbooks.Get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "playbook.not_found")})
+		return
+	}
+	// Host-scoped operators may only delete playbooks whose targets are entirely
+	// inside their scope (fleet-wide / foreign ones belong to someone else).
+	if !s.requirePlaybookTargetsAccess(w, r, prev) {
+		return
+	}
 	_ = s.playbooks.Delete(id)
 	s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: s.actorName(r), IP: s.clientIP(r), Message: Tz("log.delete_playbook", id)})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -371,13 +389,17 @@ func (s *Server) buildPlaybookPreflight(pb Playbook) playbookPreflight {
 	// Change freeze: any online target under an active freeze window requires explicit ack.
 	if s.cfg != nil {
 		nowFreeze := time.Now().Unix()
+		rawCat := make(map[string]string, len(allHosts))
+		for _, h := range allHosts {
+			rawCat[h.ID] = h.Category
+		}
 		for id := range onlineUnion {
-			cat := ""
-			for _, h := range allHosts {
-				if h.ID == id {
-					cat = h.Category
-					break
-				}
+			// Effective category: an operator override wins over the agent-reported
+			// one (same rule as category: targets), so category-scoped freeze
+			// windows match what the operator sees.
+			cat := rawCat[id]
+			if ov, ok := s.cfg.CategoryOverride(id); ok {
+				cat = ov
 			}
 			if w, ok := s.cfg.activeFreezeWindow(id, cat, nowFreeze); ok {
 				out.FreezeActive = true
@@ -457,7 +479,7 @@ func (s *Server) fireScheduledPlaybook(pb Playbook) {
 	if s.cfg != nil {
 		now := time.Now().Unix()
 		for _, h := range hosts {
-			if w, ok := s.cfg.activeFreezeWindow(h.ID, h.Category, now); ok {
+			if w, ok := s.freezeWindowForHost(h.ID, now); ok {
 				s.playbooks.clearSchedBusy(pb.ID)
 				name := strings.TrimSpace(w.Name)
 				if name == "" {
@@ -544,6 +566,12 @@ func (s *Server) handleApprovePlaybookExecution(w http.ResponseWriter, r *http.R
 	// Mirror handleExecutePlaybook: never launch change modules on hosts outside
 	// the caller's AllowedHostIDs / folder scope.
 	hosts := s.filterHostsForUser(r, s.onlinePlaybookTargets(pb))
+	// Atomic pending_approval → running: two approvers (or approve racing
+	// reject/cancel) must not both pass and launch two runners.
+	if !s.playbooks.CompareAndSetStatus(id, "pending_approval", "running", false) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "该执行已被其他人处理（批准/拒绝/停止）"})
+		return
+	}
 	if len(hosts) == 0 {
 		s.playbooks.FinishExecution(id, "failed")
 		s.persistPlaybookExecution(id)
@@ -552,10 +580,23 @@ func (s *Server) handleApprovePlaybookExecution(w http.ResponseWriter, r *http.R
 		return
 	}
 	actor := s.actorName(r)
-	s.playbooks.SetExecutionStatus(id, "running", false)
 	// Refresh host results for currently online targets.
+	current := make(map[string]bool, len(hosts))
 	for _, h := range hosts {
+		current[h.ID] = true
 		s.playbooks.UpdateHostResult(id, h.ID, HostExecResult{Hostname: h.Hostname, Status: "pending"})
+	}
+	// Hosts recorded at schedule time that are offline / no longer targeted now
+	// will never run: mark them skipped instead of leaving them pending forever
+	// (pending hosts used to be counted as failures in the final status).
+	for hid, hr := range exec.HostResults {
+		if current[hid] {
+			continue
+		}
+		s.playbooks.UpdateHostResult(id, hid, HostExecResult{
+			Hostname: hr.Hostname, Status: "skipped", Reason: "not_online_at_approval",
+			Steps: []StepResult{{Name: "（未执行）", Status: "skipped", Output: "批准时主机不在线或已不在剧本目标内，已跳过"}},
+		})
 	}
 	s.persistPlaybookExecution(id)
 	s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: actor, IP: s.clientIP(r),
@@ -586,7 +627,10 @@ func (s *Server) handleRejectPlaybookExecution(w http.ResponseWriter, r *http.Re
 	if !s.requirePlaybookExecutionHostAccess(w, r, exec) {
 		return
 	}
-	s.playbooks.FinishExecution(id, "rejected")
+	if !s.playbooks.CompareAndSetStatus(id, "pending_approval", "rejected", true) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "该执行已被其他人处理（批准/拒绝/停止）"})
+		return
+	}
 	s.persistPlaybookExecution(id)
 	s.playbooks.clearSchedBusy(exec.PlaybookID)
 	s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: s.actorName(r), IP: s.clientIP(r),
@@ -613,19 +657,68 @@ const (
 	playbookMaxParallel = 30
 )
 
+// playbookStepTargetSets resolves, for every step, which of the execution's hosts
+// that step targets. The execution host list is the union over all steps
+// (onlinePlaybookTargets) or one explicitly chosen host (remediation / AI
+// diagnostics); a step must still only run on the hosts its own selector picks.
+func (s *Server) playbookStepTargetSets(steps []PlaybookStep, hosts []*Host) []map[string]bool {
+	out := make([]map[string]bool, len(steps))
+	for i, st := range steps {
+		set := map[string]bool{}
+		for _, h := range s.playbooks.ResolveTargets(st.Target, hosts) {
+			if h != nil {
+				set[h.ID] = true
+			}
+		}
+		out[i] = set
+	}
+	return out
+}
+
+// playbookTargetsHost reports whether at least one step of pb targets host.
+func (s *Server) playbookTargetsHost(pb Playbook, host *Host) bool {
+	if s == nil || s.playbooks == nil || host == nil {
+		return false
+	}
+	one := []*Host{host}
+	for _, st := range pb.Steps {
+		if len(s.playbooks.ResolveTargets(st.Target, one)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // runPlaybookExecution runs playbook steps on all target hosts in parallel
 // (bounded by playbookMaxParallel). Each host gets a one-shot terminal session
 // per step; infrastructure-class failures are retried automatically.
-func (s *Server) runPlaybookExecution(pb Playbook, exec *PlaybookExecution, hosts []*Host) {
+//
+// It returns the final execution status and how many hosts succeeded, so callers
+// (remediation, AI diagnostics) do not have to re-read the soft-capped ring,
+// where the execution may already have been evicted.
+func (s *Server) runPlaybookExecution(pb Playbook, exec *PlaybookExecution, hosts []*Host) (string, int) {
 	// Defense in depth: re-check command policy at execution time (Upsert already validates).
 	if err := validatePlaybookCommands(pb.Steps, s.cfg.CmdPolicy()); err != nil {
 		s.playbooks.FinishExecution(exec.ID, "failed")
 		s.persistPlaybookExecution(exec.ID)
 		slog.Warn("playbook blocked by cmd policy", "exec", exec.ID, "err", err)
-		return
+		return "failed", 0
 	}
-	ctx := s.registerPlaybookRun(exec.ID)
-	defer s.unregisterPlaybookRun(exec.ID)
+	ctx, release, claimed := s.claimPlaybookRun(exec.ID)
+	if !claimed {
+		// Another runner already owns this execution (double approve / retry).
+		slog.Warn("playbook execution already has a live runner; refusing duplicate", "exec", exec.ID)
+		st, _ := s.playbooks.executionStatus(exec.ID)
+		return st, 0
+	}
+	defer release()
+	// Cancelled (or otherwise finalized) before this runner registered: the
+	// cancel handler marks the execution terminal before signalling, so this
+	// check closes the window between approve and runner start-up.
+	if st, ok := s.playbooks.executionStatus(exec.ID); ok && playbookTerminalStatus(st) {
+		return st, 0
+	}
+	stepTargets := s.playbookStepTargetSets(pb.Steps, hosts)
 
 	var wg sync.WaitGroup
 	maxParallel := pb.Strategy.MaxParallel
@@ -683,7 +776,8 @@ func (s *Server) runPlaybookExecution(pb Playbook, exec *PlaybookExecution, host
 				s.playbooks.UpdateHostResult(exec.ID, h.ID, result)
 				s.persistPlaybookExecutionDebounced(exec.ID, false)
 			}
-			for _, step := range pb.Steps {
+			targetedSteps := 0
+			for si, step := range pb.Steps {
 				if ctx.Err() != nil {
 					result.Status = "cancelled"
 					result.Reason = "cancelled"
@@ -693,6 +787,17 @@ func (s *Server) runPlaybookExecution(pb Playbook, exec *PlaybookExecution, host
 					pushProgress()
 					break
 				}
+				// Per-step target selector: a step only runs on the hosts its own
+				// target picks, even though the execution spans the union of all
+				// steps' targets (step A → category:web must not run on db hosts).
+				if !stepTargets[si][h.ID] {
+					result.Steps = append(result.Steps, StepResult{
+						Name: step.Name, Status: "skipped", Output: "（本主机不在该步骤目标范围内，已跳过）",
+					})
+					pushProgress()
+					continue
+				}
+				targetedSteps++
 				sr := StepResult{Name: step.Name, Status: "running"}
 				start := time.Now()
 				// when 条件：不满足则跳过本步
@@ -880,9 +985,18 @@ func (s *Server) runPlaybookExecution(pb Playbook, exec *PlaybookExecution, host
 			}
 			if result.Status != "failed" && result.Status != "cancelled" {
 				result.Status = "success"
+				if targetedSteps == 0 {
+					// No step targets this host: nothing ran here, which is neither
+					// a success nor a failure.
+					result.Status = "skipped"
+					result.Reason = "not_targeted"
+				}
 			}
 			s.playbooks.UpdateHostResult(exec.ID, h.ID, result)
-			s.persistPlaybookExecutionDebounced(exec.ID, true)
+			// Debounced, not forced: a forced full-execution upsert per host is
+			// O(hosts²) JSON written to PG on large fleets. The forced write after
+			// wg.Wait() below persists the final state of every host.
+			s.persistPlaybookExecutionDebounced(exec.ID, false)
 		}(h)
 	}
 	wg.Wait()
@@ -897,13 +1011,17 @@ func (s *Server) runPlaybookExecution(pb Playbook, exec *PlaybookExecution, host
 		s.playbooks.FinishExecution(exec.ID, "cancelled")
 		s.persistPlaybookExecutionDebounced(exec.ID, true)
 		s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: exec.Operator, Message: Tz("log.playbook_done", pb.Name, "cancelled")})
-		return
+		return "cancelled", 0
 	}
 	okN, failN := 0, 0
 	for _, r := range fresh.HostResults {
-		if r.Status == "success" {
+		switch r.Status {
+		case "success":
 			okN++
-		} else {
+		case "skipped":
+			// Not targeted by any step, or no longer online/targeted when a
+			// scheduled run was approved — not a failure.
+		default:
 			failN++
 		}
 	}
@@ -914,11 +1032,17 @@ func (s *Server) runPlaybookExecution(pb Playbook, exec *PlaybookExecution, host
 		status = "failed"
 	}
 	s.playbooks.FinishExecution(exec.ID, status)
+	// A concurrent cancel may have finalized the execution first (terminal
+	// statuses are sticky): report what is actually stored.
+	if st, ok := s.playbooks.executionStatus(exec.ID); ok && playbookTerminalStatus(st) {
+		status = st
+	}
 	s.persistPlaybookExecutionDebounced(exec.ID, true)
 	s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: exec.Operator, Message: Tz("log.playbook_done", pb.Name, status)})
 	// 学习闭环 B：把执行结果沉淀为经验记忆，全成功则强化——让后续「AI 生成剧本 / 事件诊断」
 	// 复用被现实验证有效的自动化做法。异步、尽力而为。
 	s.rememberPlaybookOutcome(pb, &fresh, status)
+	return status, okN
 }
 
 func execKindReason(k execKind) string {

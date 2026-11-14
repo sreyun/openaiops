@@ -2710,8 +2710,11 @@ func (s *Server) bindPG(ps *pgStore) {
 	if raw, _ := ps.loadKV("remediation_runs"); raw != nil {
 		var runs []RemediationRun
 		if json.Unmarshal(raw, &runs) == nil {
-			s.remediation.Import(runs)
+			corrected := s.remediation.Import(runs)
 			for _, run := range runs {
+				ps.upsertRemediationRun(run)
+			}
+			for _, run := range corrected {
 				ps.upsertRemediationRun(run)
 			}
 		}
@@ -2734,18 +2737,30 @@ func (s *Server) bindPG(ps *pgStore) {
 	if raw, _ := ps.loadKV("playbook_executions"); raw != nil {
 		var execs []PlaybookExecution
 		if json.Unmarshal(raw, &execs) == nil {
-			s.playbooks.importExecutions(execs)
+			corrected := s.playbooks.importExecutions(execs)
 			// Migrate KV blob into dedicated table (idempotent upsert).
 			for _, e := range execs {
+				ps.upsertPlaybookExecution(e)
+			}
+			// Then write back the orphan running/pending_approval → cancelled fixes.
+			for _, e := range corrected {
 				ps.upsertPlaybookExecution(e)
 			}
 		}
 	}
 	if list := ps.listPlaybookExecutions(500); len(list) > 0 {
-		s.playbooks.importExecutions(list)
+		// Persist the orphan corrections so the PG-backed list / by-id views do not
+		// show a dead run as running or awaiting approval forever.
+		for _, e := range s.playbooks.importExecutions(list) {
+			ps.upsertPlaybookExecution(e)
+		}
 	}
 	if list := ps.listRemediationRuns(1000); len(list) > 0 {
-		s.remediation.Import(list)
+		// Orphaned running runs are marked failed in memory; write that back so
+		// the PG-backed runs list agrees.
+		for _, run := range s.remediation.Import(list) {
+			ps.upsertRemediationRun(run)
+		}
 	}
 	// Schedule / cooldown clocks survive restart (禁止临时存储).
 	if raw, _ := ps.loadKV("playbook_last_run"); raw != nil {

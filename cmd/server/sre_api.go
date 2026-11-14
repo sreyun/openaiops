@@ -31,6 +31,7 @@ func (s *Server) wireSRE() {
 	s.remediation.resolveHost = s.hostByID
 	s.remediation.category = s.effectiveCategory
 	s.remediation.trigger = s.triggerPlaybookOnHost
+	s.remediation.inTargets = s.playbookTargetsHost
 	s.remediation.onIncident = s.incidents.AddEvent
 	// 闭环的「观察」半边：剧本跑完之后回看告警是否真的消失（见 scheduleVerify）。
 	s.remediation.alertActive = s.notifier.AlertActive
@@ -507,11 +508,13 @@ func (s *Server) triggerPlaybookOnHost(pb Playbook, host *Host, operator string,
 	// 剧本执行会调到模块、远程 exec、AI 判定等一大片代码；裸 goroutine 里的 panic
 	// 会**把整个服务端带走**。safeGo 把它隔离成一条错误日志 + 平台自身故障记录。
 	safeGo("playbook-exec", func() {
-		s.runPlaybookExecution(pb, exec, hosts)
-		ok := false
-		if e, found := s.playbooks.GetExecution(exec.ID); found {
-			ok = e.Status == "completed"
-		}
+		// Take the outcome from the runner itself: re-reading the soft-capped ring
+		// could miss an execution evicted meanwhile and report a successful
+		// remediation as failed (which then triggers its rollback playbook).
+		// okN > 0 also guarantees a step actually ran on this host — a playbook
+		// whose steps all skip the host is not a successful remediation.
+		status, okN := s.runPlaybookExecution(pb, exec, hosts)
+		ok := status == "completed" && okN > 0
 		if onDone != nil {
 			onDone(ok)
 		}
@@ -810,6 +813,17 @@ func (s *Server) handleUpsertRemediationRule(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// Host-scoped operators: the rule's playbooks decide where commands run when
+	// any matching alert fires, so they must target only in-scope hosts — for
+	// the new rule and for the rule being replaced.
+	if !s.requireRemediationRuleAccess(w, r, rule) {
+		return
+	}
+	if id := strings.TrimSpace(rule.ID); id != "" {
+		if prev, ok := s.findRemediationRule(id); ok && !s.requireRemediationRuleAccess(w, r, prev) {
+			return
+		}
+	}
 	saved, err := s.cfg.UpsertRemediationRule(rule)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -820,8 +834,51 @@ func (s *Server) handleUpsertRemediationRule(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleDeleteRemediationRule(w http.ResponseWriter, r *http.Request) {
-	_ = s.cfg.DeleteRemediationRule(r.PathValue("id"))
+	id := r.PathValue("id")
+	if prev, ok := s.findRemediationRule(id); ok && !s.requireRemediationRuleAccess(w, r, prev) {
+		return
+	}
+	_ = s.cfg.DeleteRemediationRule(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// findRemediationRule looks up a stored rule by ID.
+func (s *Server) findRemediationRule(id string) (RemediationRule, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" || s.cfg == nil {
+		return RemediationRule{}, false
+	}
+	for _, rr := range s.cfg.RemediationRules() {
+		if rr.ID == id {
+			return rr, true
+		}
+	}
+	return RemediationRule{}, false
+}
+
+// requireRemediationRuleAccess gates remediation rule writes for host-scoped
+// operators. A rule matches alerts on ANY host, and the remediation runs its
+// playbook (and rollback playbook) wherever those playbooks target — so both must
+// target only hosts inside the caller's scope (no "all", no foreign hosts).
+// Unrestricted users and admins pass; a missing playbook cannot run anything.
+func (s *Server) requireRemediationRuleAccess(w http.ResponseWriter, r *http.Request, rule RemediationRule) bool {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return false
+	}
+	if !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+		return true
+	}
+	for _, pid := range []string{rule.PlaybookID, rule.RollbackPlaybookID} {
+		if strings.TrimSpace(pid) == "" {
+			continue
+		}
+		if pb, found := s.playbooks.Get(pid); found && !s.requirePlaybookTargetsAccess(w, r, pb) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleListRemediationRuns(w http.ResponseWriter, r *http.Request) {
@@ -843,14 +900,41 @@ func (s *Server) handleApproveRemediation(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_id")})
 		return
 	}
-	if _, ok := s.requireRemediationRunAccess(w, r, id); !ok {
+	run, ok := s.requireRemediationRunAccess(w, r, id)
+	if !ok {
 		return
 	}
-	if err := s.remediation.Approve(id, s.actorName(r)); err != nil {
+	// A pending run visible in PG may have fallen out of the in-memory ring
+	// (restart / burst of skipped runs): re-hydrate it so it stays approvable.
+	s.remediation.ensureRun(run)
+	actor := s.actorName(r)
+	breakGlass := s.remediationBreakGlass(r)
+	if err := s.remediation.ApproveSoD(id, actor, breakGlass); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	s.auditRemediationBreakGlass(r, run, actor, breakGlass)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// remediationBreakGlass reports an explicit admin break-glass request
+// (?break_glass=1 or X-Break-Glass: 1), mirroring change approvals.
+func (s *Server) remediationBreakGlass(r *http.Request) bool {
+	return s.actorIsAdmin(r) && (r.URL.Query().Get("break_glass") == "1" || r.Header.Get("X-Break-Glass") == "1")
+}
+
+// auditRemediationBreakGlass records an admin self-approval of their own proposal.
+func (s *Server) auditRemediationBreakGlass(r *http.Request, run RemediationRun, actor string, breakGlass bool) {
+	if !breakGlass || s.store == nil {
+		return
+	}
+	if p := run.runProposer(); p == "" || !strings.EqualFold(p, actor) {
+		return
+	}
+	s.store.AddLog(LogEntry{
+		Kind: KindOperation, Level: "warning", Actor: actor, IP: s.clientIP(r),
+		Message: fmt.Sprintf("修复提案 SoD break-glass：自批修复运行 #%d（剧本 %s）", run.ID, run.PlaybookName),
+	})
 }
 
 func (s *Server) handleRejectRemediation(w http.ResponseWriter, r *http.Request) {
@@ -859,9 +943,11 @@ func (s *Server) handleRejectRemediation(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_id")})
 		return
 	}
-	if _, ok := s.requireRemediationRunAccess(w, r, id); !ok {
+	run, ok := s.requireRemediationRunAccess(w, r, id)
+	if !ok {
 		return
 	}
+	s.remediation.ensureRun(run)
 	if err := s.remediation.Reject(id, s.actorName(r)); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -912,6 +998,12 @@ func (s *Server) handleProposeRemediation(w http.ResponseWriter, r *http.Request
 		pb, okPB = s.playbooks.Get(pbID)
 		if !okPB {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "指定剧本不存在"})
+			return
+		}
+		// The proposal runs on the incident host; an existing playbook must
+		// target it (approval would otherwise be refused as out of scope).
+		if host := s.hostByID(inc.HostID); host == nil || !s.playbookTargetsHost(pb, host) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "指定剧本的目标范围不包含该事件主机"})
 			return
 		}
 	} else {

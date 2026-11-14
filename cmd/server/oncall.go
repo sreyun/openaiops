@@ -42,6 +42,11 @@ type EscalationTarget struct {
 	Users      []string `json:"users,omitempty"`
 }
 
+// EscalationStep is one rung of an escalation policy. AfterSec is the delay
+// before THIS step fires, measured from when the previous step fired. Step 0 is
+// always notified immediately when the page opens (its AfterSec is ignored for
+// timing); after the last step the page is declared exhausted once the last
+// step's own AfterSec has elapsed without an ack.
 type EscalationStep struct {
 	AfterSec int              `json:"after_sec"` // delay from previous step (0 = immediate)
 	Target   EscalationTarget `json:"target"`
@@ -148,21 +153,34 @@ func (m *onCallManager) Start(inc Incident, policy EscalationPolicy, scheduleID 
 	defer m.mu.Unlock()
 	now := time.Now().Unix()
 	m.nextID++
-	delay := 0
-	if len(policy.Steps) > 0 {
-		delay = policy.Steps[0].AfterSec
-	}
 	p := OnCallPage{
 		ID: m.nextID, IncidentID: inc.ID, PolicyID: policy.ID, ScheduleID: scheduleID,
 		Step: 0, Status: "pending", Notified: append([]string(nil), firstUsers...),
-		CreatedAt: now, NextEscalateAt: now + int64(delay),
-	}
-	if delay == 0 && len(policy.Steps) > 1 {
-		p.NextEscalateAt = now + int64(policy.Steps[1].AfterSec)
-		p.Step = 0
+		CreatedAt: now, NextEscalateAt: escalationNextAt(policy.Steps, 0, now),
 	}
 	m.pages = append(m.pages, p)
 	return p
+}
+
+// escalationNextAt returns when the page currently at step `cur` should next be
+// processed: the moment step cur+1 fires (its AfterSec after now), or — when cur
+// is the last step — the moment the page is declared exhausted (the last step's
+// own AfterSec as a grace period for its responders). Used by both Start and the
+// escalation tick so the two agree on what AfterSec means; Start used the current
+// step's delay in one case and the next step's in another, and the tick used the
+// current step's delay, so later rungs were paged before their window expired.
+func escalationNextAt(steps []EscalationStep, cur int, now int64) int64 {
+	delay := 0
+	switch {
+	case cur+1 < len(steps):
+		delay = steps[cur+1].AfterSec
+	case cur >= 0 && cur < len(steps):
+		delay = steps[cur].AfterSec
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	return now + int64(delay)
 }
 
 func (m *onCallManager) DuePages(now int64) []OnCallPage {
@@ -212,33 +230,82 @@ func resolveOnCallUser(sch OnCallSchedule, at time.Time) string {
 		return ""
 	}
 	layer := sch.Layers[0]
-	loc := time.Local
-	if sch.Timezone != "" {
-		if l, err := time.LoadLocation(sch.Timezone); err == nil {
-			loc = l
-		}
+	loc := onCallLocation(sch)
+	handoff := onCallHandoffMinute(layer, loc)
+	day := onCallShiftDay(at, loc, handoff)
+	// Anchor: the shift that contains StartAt (persisted when the schedule is
+	// saved). Legacy schedules without one rotate from a fixed Monday epoch —
+	// the old fallback "now − 7 days" moved with the clock, so rotation never
+	// advanced and every lookup returned the same member.
+	anchor := onCallEpochDay
+	if layer.StartAt > 0 {
+		anchor = onCallShiftDay(time.Unix(layer.StartAt, 0), loc, handoff)
 	}
-	local := at.In(loc)
-	anchor := layer.StartAt
-	if anchor <= 0 {
-		anchor = local.Unix() - 7*86400
+	diff := day - anchor
+	if diff < 0 {
+		diff = 0
 	}
-	var idx int
-	switch strings.ToLower(layer.Rotation) {
-	case "daily":
-		days := int((local.Unix() - anchor) / 86400)
-		if days < 0 {
-			days = 0
-		}
-		idx = days % len(layer.Members)
-	default: // weekly
-		weeks := int((local.Unix() - anchor) / (7 * 86400))
-		if weeks < 0 {
-			weeks = 0
-		}
-		idx = weeks % len(layer.Members)
+	period := int64(7)
+	if strings.EqualFold(layer.Rotation, "daily") {
+		period = 1
 	}
+	idx := (diff / period) % int64(len(layer.Members))
 	return layer.Members[idx]
+}
+
+// onCallEpochDay is a fixed Monday (2024-01-01) used as the rotation anchor for
+// layers that carry no start_at.
+var onCallEpochDay = time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC).Unix() / 86400
+
+// onCallLocation resolves the schedule timezone (server local time if unset or
+// unknown).
+func onCallLocation(sch OnCallSchedule) *time.Location {
+	if tz := strings.TrimSpace(sch.Timezone); tz != "" {
+		if l, err := time.LoadLocation(tz); err == nil {
+			return l
+		}
+	}
+	return time.Local
+}
+
+// onCallHandoffMinute is the local minute-of-day at which shifts change: the
+// layer's handoff_at, else the wall-clock time of start_at (keeps legacy API
+// schedules that only set start_at rotating at the same moment), else midnight.
+func onCallHandoffMinute(layer OnCallLayer, loc *time.Location) int {
+	if m := parseHM(layer.HandoffAt); m >= 0 {
+		return m
+	}
+	if layer.StartAt > 0 {
+		t := time.Unix(layer.StartAt, 0).In(loc)
+		return t.Hour()*60 + t.Minute()
+	}
+	return 0
+}
+
+// onCallShiftDay numbers the shift containing t: the local calendar day, minus
+// one when t is before that day's handoff. Calendar-day arithmetic (not raw
+// seconds / 86400) keeps rotation boundaries on the configured wall-clock time
+// across DST changes.
+func onCallShiftDay(t time.Time, loc *time.Location, handoffMin int) int64 {
+	lt := t.In(loc)
+	y, mo, d := lt.Date()
+	day := time.Date(y, mo, d, 12, 0, 0, 0, time.UTC).Unix() / 86400
+	if lt.Hour()*60+lt.Minute() < handoffMin {
+		day--
+	}
+	return day
+}
+
+// onCallCurrentShiftStart returns the start of the shift containing now (the most
+// recent handoff boundary), used as a new layer's rotation anchor.
+func onCallCurrentShiftStart(layer OnCallLayer, loc *time.Location, now time.Time) int64 {
+	hm := onCallHandoffMinute(layer, loc)
+	lt := now.In(loc)
+	b := time.Date(lt.Year(), lt.Month(), lt.Day(), hm/60, hm%60, 0, 0, loc)
+	if b.After(now) {
+		b = b.AddDate(0, 0, -1)
+	}
+	return b.Unix()
 }
 
 func resolveLayerUsers(sch OnCallSchedule, layerIdx int, at time.Time) []string {
@@ -282,8 +349,36 @@ func (cs *ConfigStore) UpsertOnCallSchedule(s OnCallSchedule) (OnCallSchedule, e
 	if s.Timezone == "" {
 		s.Timezone = "Asia/Shanghai"
 	}
-	s.UpdatedAt = time.Now().Unix()
+	now := time.Now()
+	s.UpdatedAt = now.Unix()
 	cs.mu.Lock()
+	// Rotation anchor: the UI never sends start_at (it rebuilds layers on every
+	// save), so keep the stored anchor of the same layer, or anchor a new layer
+	// at the current shift (its first member is on call now). Without a stable
+	// anchor the rotation never advanced.
+	var prevLayers []OnCallLayer
+	if s.ID != "" {
+		for _, old := range cs.cfg.OnCallSchedules {
+			if old.ID == s.ID {
+				prevLayers = old.Layers
+				break
+			}
+		}
+	}
+	loc := onCallLocation(s)
+	layers := make([]OnCallLayer, len(s.Layers))
+	copy(layers, s.Layers)
+	for i := range layers {
+		if layers[i].StartAt > 0 {
+			continue
+		}
+		if i < len(prevLayers) && prevLayers[i].StartAt > 0 {
+			layers[i].StartAt = prevLayers[i].StartAt
+			continue
+		}
+		layers[i].StartAt = onCallCurrentShiftStart(layers[i], loc, now)
+	}
+	s.Layers = layers
 	if s.ID == "" {
 		s.ID = genToken()[:8]
 		cs.cfg.OnCallSchedules = append(cs.cfg.OnCallSchedules, s)

@@ -57,7 +57,10 @@ func TestAbortSessionsByExecID(t *testing.T) {
 
 func TestRegisterPlaybookRunCancel(t *testing.T) {
 	s := &Server{term: newTermManager(), playbooks: newPlaybookManager(nil)}
-	ctx := s.registerPlaybookRun(11)
+	ctx, release, ok := s.claimPlaybookRun(11)
+	if !ok {
+		t.Fatal("claim failed")
+	}
 	s.term.createExecWithExecID("h1", "n1", "sleep 1", 11)
 	signalled, n := s.signalPlaybookCancel(11)
 	if !signalled || n != 1 {
@@ -68,5 +71,5 @@ func TestRegisterPlaybookRunCancel(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("context not cancelled")
 	}
-	s.unregisterPlaybookRun(11)
+	release()
 }

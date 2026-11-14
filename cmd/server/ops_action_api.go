@@ -38,6 +38,10 @@ type opsActionRes struct {
 	ClientSide bool   `json:"client_side,omitempty"`
 	SQL        string `json:"sql,omitempty"`
 	Output     any    `json:"output,omitempty"`
+	// Mode tells the client how a server-side action was carried out when it
+	// differs from the action type, e.g. "change_request" for sql_ddl on a
+	// production connection (a ticket was filed instead of executing).
+	Mode string `json:"mode,omitempty"`
 }
 
 func (s *Server) handleOpsActionsValidate(w http.ResponseWriter, r *http.Request) {
@@ -261,17 +265,33 @@ func (s *Server) executeOpsAction(parent *http.Request, a OpsAction, allowDDL bo
 		return s.executeHostPlaybookAction(parent, a)
 
 	case "sql_ddl":
+		conn := strMap(tgt, "connection_id")
+		// Production connections never take direct DDL (exec-ddl answers 403):
+		// file a SQL change request for review/approval instead, as the former
+		// client-side path did. Filing a request executes nothing, so it does not
+		// need the direct-execution DDL confirmation.
+		if c, ok := s.cfg.GetMySQLConnection(conn); ok && sqlConnectionEnv(c) == "prod" {
+			reason := strMap(params, "reason")
+			if reason == "" {
+				reason = "AI SQL 优化建议"
+			}
+			body, _ := json.Marshal(map[string]any{
+				"connection_id": conn, "sql": strMap(params, "sql"), "reason": reason,
+			})
+			out := s.invokeOpsHandler(a.Type, parent, http.MethodPost, "/api/v1/sql/change-requests",
+				body, nil, s.handleCreateSQLChangeRequest)
+			out.Mode = "change_request"
+			return out
+		}
 		if !allowDDL {
 			res.Error = "DDL not confirmed"
 			return res
 		}
-		conn := strMap(tgt, "connection_id")
 		body, _ := json.Marshal(map[string]any{
 			"sql": strMap(params, "sql"), "allow_exec": true,
 			"timeout_sec": params["timeout_sec"], "verify_sql": strMap(params, "verify_sql"),
 			"reason": strMap(params, "reason"),
 		})
-		// Prefer change-request path when handler exists; otherwise exec-ddl.
 		return s.invokeOpsHandler(a.Type, parent, http.MethodPost,
 			fmt.Sprintf("/api/v1/sql/connections/%s/exec-ddl", conn),
 			body, map[string]string{"id": conn}, s.handleMySQLExecDDL)
@@ -319,9 +339,9 @@ func (s *Server) executeHostPlaybookAction(parent *http.Request, a OpsAction) op
 		id = fmt.Sprint(pb["id"])
 	}
 	req, _ := http.NewRequest(http.MethodPost, "/api/v1/playbooks/"+id+"/execute", nil)
+	inheritOpsParent(req, parent)
 	if parent != nil {
 		req = req.WithContext(parent.Context())
-		req.Header = parent.Header.Clone()
 	}
 	req.Header.Set("X-AIOps-Risk-Accepted", "true")
 	req.SetPathValue("id", id)
@@ -332,6 +352,19 @@ func (s *Server) executeHostPlaybookAction(parent *http.Request, a OpsAction) op
 
 type opsHandlerFunc func(http.ResponseWriter, *http.Request)
 
+// inheritOpsParent copies the caller identity from the /ops/actions/apply request
+// onto a synthetic sub-request: headers (session cookie, CSRF, proxy headers),
+// RemoteAddr and Host. Without RemoteAddr, clientIP() fell back to "" and the
+// audit entries of container/k8s exec, DDL and playbook runs lost the client IP.
+func inheritOpsParent(req, parent *http.Request) {
+	if req == nil || parent == nil {
+		return
+	}
+	req.Header = parent.Header.Clone()
+	req.RemoteAddr = parent.RemoteAddr
+	req.Host = parent.Host
+}
+
 func (s *Server) invokeOpsHandler(typ string, parent *http.Request, method, path string, body []byte, pathVals map[string]string, h opsHandlerFunc) opsActionRes {
 	var rdr io.Reader
 	if body != nil {
@@ -341,9 +374,9 @@ func (s *Server) invokeOpsHandler(typ string, parent *http.Request, method, path
 	if err != nil {
 		return opsActionRes{Type: typ, OK: false, Error: err.Error()}
 	}
+	inheritOpsParent(req, parent)
 	if parent != nil {
 		req = req.WithContext(parent.Context())
-		req.Header = parent.Header.Clone()
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
