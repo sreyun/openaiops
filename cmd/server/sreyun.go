@@ -785,7 +785,7 @@ func (h *SreyunCore) execDiagnostic(args map[string]any) (string, error) {
 	}
 	hostID = host.ID
 	// 安全校验：命令最终在被控端经 shell 执行，前缀白名单不足以防注入。详见 diagCommandAllowed。
-	if ok, reason := diagCommandAllowed(command); !ok {
+	if ok, reason := diagCommandAllowedOnHost(command, host.OS); !ok {
 		return reason, nil
 	}
 	// Run via playbook executor (one-shot command)

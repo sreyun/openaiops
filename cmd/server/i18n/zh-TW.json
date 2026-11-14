@@ -266,6 +266,7 @@
   "playbook.sched_bad_kind": "未知的定時類型",
   "playbook.uncategorized": "未分類",
   "incident.not_found": "事件不存在",
+  "incident.topology_rca_scoped": "拓撲 RCA 摘要涉及授權範圍外的主機，已隱藏；請開啟事件詳情或「拓撲 RCA」面板檢視授權範圍內的結果。",
   "incident.title_required": "事件標題不能為空",
   "incident.comment_required": "留言內容不能為空",
   "remediation.actor": "自動修復",

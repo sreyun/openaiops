@@ -556,7 +556,7 @@ func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {
 	if !s.requireIncidentAccess(w, r, inc.HostID) {
 		return
 	}
-	writeJSON(w, http.StatusOK, inc)
+	writeJSON(w, http.StatusOK, s.scopeIncidentForViewer(r, inc))
 }
 
 func (s *Server) handleCreateIncident(w http.ResponseWriter, r *http.Request) {

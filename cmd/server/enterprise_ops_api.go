@@ -227,13 +227,27 @@ func (s *Server) handleListOnCallPages(w http.ResponseWriter, r *http.Request) {
 // --- Changes HTTP ---
 
 func (s *Server) handleListChangeWindows(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.cfg.ChangeWindows())
+	writeJSON(w, http.StatusOK, s.filterChangeWindowsForUser(r, s.cfg.ChangeWindows()))
 }
 func (s *Server) handleUpsertChangeWindow(w http.ResponseWriter, r *http.Request) {
 	var in ChangeWindow
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
+	}
+	// 带 id 的 upsert 会**整条替换**已有窗口：先按删除的同一把尺子校验旧窗口，
+	// 否则受限账号可以复用管理员全局冻结窗的 id，把它改成只冻结自己的一台主机，
+	// 等于给范围外主机解冻（自动修复与 remoteGateCheck 高危闸门随之放开）。
+	in.ID = strings.TrimSpace(in.ID)
+	if in.ID != "" {
+		for _, prev := range s.cfg.ChangeWindows() {
+			if prev.ID == in.ID {
+				if !s.requireChangeWindowHosts(w, r, prev.HostIDs, prev.Categories) {
+					return
+				}
+				break
+			}
+		}
 	}
 	if !s.requireChangeWindowHosts(w, r, in.HostIDs, in.Categories) {
 		return

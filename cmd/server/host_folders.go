@@ -458,6 +458,12 @@ func (cs *ConfigStore) setHostFoldersTree(folders []HostFolderNode) error {
 		cs.cfg.Categories = map[string]string{}
 	}
 	for hid, fid := range cs.cfg.HostFolderAssign {
+		if fid == HostFolderUngroupedID {
+			// 显式「未分组」哨兵不是树里的节点（validateFolderTree 也不允许它出现在树里），
+			// 但它是有意义的归属：删掉它，下一次 ensureHostFoldersMigrated 就会按 Agent
+			// 自报分类把主机重新归档——正是哨兵要防的「弹回去」。
+			continue
+		}
 		if _, ok := valid[fid]; !ok {
 			delete(cs.cfg.HostFolderAssign, hid)
 			delete(cs.cfg.Categories, hid)
@@ -496,42 +502,57 @@ func (cs *ConfigStore) addHostFolder(parentID, name string) (HostFolderNode, err
 	return child, nil
 }
 
-func (cs *ConfigStore) renameHostFolder(id, name string) error {
-	name = sanitizeFolderName(name)
-	if name == "" {
-		return fmt.Errorf("empty folder name")
-	}
-	if id == "" || id == HostFolderUngroupedID {
-		return fmt.Errorf("cannot rename this folder")
-	}
-	cs.mu.Lock()
-	out, ok := renameFolderNode(cs.cfg.HostFolders, id, name)
-	if !ok {
-		cs.mu.Unlock()
-		return fmt.Errorf("folder not found")
-	}
-	cs.cfg.HostFolders = out
-	if cs.cfg.Categories == nil {
-		cs.cfg.Categories = map[string]string{}
-	}
-	for hid, fid := range cs.cfg.HostFolderAssign {
-		if fid == id {
-			cs.cfg.Categories[hid] = name
-		}
-	}
-	cs.mu.Unlock()
-	return cs.save()
-}
-
 // moveHostFolder 改变分组的上级（层级调整）。名字不变，里面的主机跟着走。
 func (cs *ConfigStore) moveHostFolder(id, newParentID string) error {
-	cs.mu.Lock()
-	out, err := moveFolderNode(cs.cfg.HostFolders, id, newParentID)
-	if err != nil {
-		cs.mu.Unlock()
-		return err
+	return cs.updateHostFolder(id, nil, &newParentID)
+}
+
+// updateHostFolder 在一把锁、一份副本上同时完成改名与改上级（任一为 nil 表示不改）。
+//
+// 原来 PATCH 先 renameHostFolder 落盘、再 moveHostFolder：改上级失败（挂到自己子树下、
+// 父级不存在、超深度）时返回 400，但名字已经改掉并写进了配置——请求失败却生效了一半。
+// 现在两步都在副本上做，全部通过才替换并保存一次。
+func (cs *ConfigStore) updateHostFolder(id string, name, newParentID *string) error {
+	newName := ""
+	if name != nil {
+		newName = sanitizeFolderName(*name)
+		if newName == "" {
+			return fmt.Errorf("empty folder name")
+		}
+		if id == "" || id == HostFolderUngroupedID {
+			return fmt.Errorf("cannot rename this folder")
+		}
 	}
-	cs.cfg.HostFolders = out
+	cs.mu.Lock()
+	// 副本上改：hostFoldersSnapshot 只浅拷贝顶层，就地改名会与并发读者共享 Children。
+	work := cloneFolderTree(cs.cfg.HostFolders)
+	if name != nil {
+		out, ok := renameFolderNode(work, id, newName)
+		if !ok {
+			cs.mu.Unlock()
+			return fmt.Errorf("folder not found")
+		}
+		work = out
+	}
+	if newParentID != nil {
+		out, err := moveFolderNode(work, id, *newParentID)
+		if err != nil {
+			cs.mu.Unlock()
+			return err
+		}
+		work = out
+	}
+	cs.cfg.HostFolders = work
+	if name != nil {
+		if cs.cfg.Categories == nil {
+			cs.cfg.Categories = map[string]string{}
+		}
+		for hid, fid := range cs.cfg.HostFolderAssign {
+			if fid == id {
+				cs.cfg.Categories[hid] = newName
+			}
+		}
+	}
 	cs.mu.Unlock()
 	return cs.save()
 }
@@ -750,10 +771,22 @@ type folderCountView struct {
 
 func (s *Server) handleGetHostFolders(w http.ResponseWriter, r *http.Request) {
 	hosts := s.store.ListHosts()
+	// 迁移必须看全量主机（5bde01b）；返回给受限账号的归属表与计数只覆盖其可见主机——
+	// 否则 assign 的键就是全网主机 ID 清单，counts 是每个分组的全网台数/在线数。
 	if s.cfg.ensureHostFoldersMigrated(hosts) {
 		_ = s.cfg.save()
 	}
 	folders, assign := s.cfg.hostFoldersSnapshot()
+	if u, ok := s.currentUser(r); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
+		hosts = s.filterHostsForUser(r, hosts)
+		scoped := make(map[string]string, len(hosts))
+		for _, h := range hosts {
+			if fid, ok := assign[h.ID]; ok {
+				scoped[h.ID] = fid
+			}
+		}
+		assign = scoped
+	}
 	paths := folderPathMap(folders)
 	offlineAfter := int64(s.cfg.Thresholds().OfflineAfter.Seconds())
 	now := time.Now().Unix()
@@ -825,10 +858,10 @@ func (s *Server) handlePutHostFolders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// setHostFoldersTree drops HostFolderAssign/Categories for any host whose
-	// folder id is missing from the new tree. A scoped operator PUTting
-	// {"folders":[]} (or omitting folders that hold foreign hosts) would wipe
-	// fleet-wide assignments and defeat AllowedFolderIDs. Refuse when any
-	// out-of-scope host would lose its folder.
+	// folder id is missing from the new tree, and a re-parented tree moves whole
+	// subtrees (with their hosts) under other folders. Either way a scoped operator
+	// could wipe or capture fleet-wide assignments; whole-tree writes are refused
+	// for host-scoped accounts.
 	if !s.requireFolderTreePutAccess(w, r, req.Folders) {
 		return
 	}
@@ -840,9 +873,14 @@ func (s *Server) handlePutHostFolders(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
-// requireFolderTreePutAccess ensures a host-scoped caller cannot drop folder
-// assignments for hosts outside their scope via PUT /host-folders.
-func (s *Server) requireFolderTreePutAccess(w http.ResponseWriter, r *http.Request, folders []HostFolderNode) bool {
+// requireFolderTreePutAccess keeps host-scoped callers away from PUT /host-folders.
+//
+// 整棵树替换能改动的不止"哪些分组被删"：把范围外的分组整个挂到自己的授权分组下面，
+// 所有 id 都还在，原来的"只检查被删分组里有没有别人的主机"照样放行——而 hostAccessFor
+// 每次请求都重新展开授权分组子树，挂过来的那一整批主机立刻进了自己的终端 / 桌面 /
+// 剧本范围；改名也会改掉别人主机的有效分类。控制台只用 POST/PATCH/DELETE 逐个调整
+// 分组，整树写入留给未受限账号。
+func (s *Server) requireFolderTreePutAccess(w http.ResponseWriter, r *http.Request, _ []HostFolderNode) bool {
 	u, ok := s.currentUser(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
@@ -851,27 +889,64 @@ func (s *Server) requireFolderTreePutAccess(w http.ResponseWriter, r *http.Reque
 	if !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return true
 	}
-	valid := map[string]struct{}{}
-	var mark func([]HostFolderNode)
-	mark = func(list []HostFolderNode) {
-		for _, n := range list {
-			valid[n.ID] = struct{}{}
-			mark(n.Children)
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": "主机范围授权账号不能整体替换分组树，请逐个调整分组"})
+	return false
+}
+
+// requireFolderMutateAccess gates PATCH /host-folders/{id} (rename and/or move) for
+// host-scoped callers. newParentID is nil for a rename-only request.
+//
+// 改上级 = 把一整棵子树连同里面的主机挂到别处。hostAccessFor 按授权分组**子树**放行，
+// 所以受限账号只要把范围外的分组挂到自己的授权分组下面，就能立刻拿到那一批主机的
+// 终端 / 桌面 / 转发 / 剧本 / 指标权限；改名则会改掉子树里主机的有效分类（category:
+// 剧本目标、分类冻结窗、标签授权都按它匹配）。规则：
+//   - 只有按分组授权的账号能调整分组，且被调整的分组必须已在其授权分组子树内；
+//   - 子树里的每一台主机都必须在授权范围内；
+//   - 改上级时，新父级也必须在授权分组子树内（不能挂到根 / 未分组）。
+func (s *Server) requireFolderMutateAccess(w http.ResponseWriter, r *http.Request, folderID string, newParentID *string) bool {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return false
+	}
+	if !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+		return true
+	}
+	deny := func(msg string) bool {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": msg})
+		return false
+	}
+	allowed := s.userAllowedFolderSet(u)
+	if len(allowed) == 0 {
+		return deny("主机范围授权账号（按主机/标签授权）不能调整分组结构")
+	}
+	folders, assign := s.cfg.hostFoldersSnapshot()
+	n := findFolderNode(folders, folderID)
+	if n == nil {
+		// 交给 updateHostFolder 返回同样的 "folder not found"。
+		return true
+	}
+	if !allowed[folderID] {
+		return deny("无权调整授权范围外的分组")
+	}
+	subtree := map[string]struct{}{}
+	for _, sid := range folderSubtreeIDs(*n) {
+		subtree[sid] = struct{}{}
+	}
+	can := s.hostAccessFor(u)
+	for hid, fid := range assign {
+		if _, hit := subtree[fid]; !hit {
+			continue
+		}
+		// 已删除主机遗留的归属记录不算"范围外主机"，不能让它把整棵子树锁死。
+		if _, exists := s.store.GetHost(hid); exists && !can(hid) {
+			return deny("无权访问该主机（主机组/标签授权）")
 		}
 	}
-	mark(folders)
-	can := s.hostAccessFor(u)
-	_, assign := s.cfg.hostFoldersSnapshot()
-	for hid, fid := range assign {
-		if fid == "" || fid == HostFolderUngroupedID {
-			continue
-		}
-		if _, ok := valid[fid]; ok {
-			continue
-		}
-		if !can(hid) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权访问该主机（主机组/标签授权）"})
-			return false
+	if newParentID != nil {
+		p := sanitizeFolderID(*newParentID)
+		if p == "" || p == HostFolderUngroupedID || !allowed[p] {
+			return deny("只能把分组移动到授权范围内的分组下")
 		}
 	}
 	return true
@@ -911,20 +986,23 @@ func (s *Server) handlePatchHostFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
-	if strings.TrimSpace(req.Name) != "" {
-		if err := s.cfg.renameHostFolder(id, req.Name); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-	}
-	if req.ParentID != nil {
-		if err := s.cfg.moveHostFolder(id, sanitizeFolderID(*req.ParentID)); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-	}
 	if strings.TrimSpace(req.Name) == "" && req.ParentID == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name or parent_id required"})
+		return
+	}
+	if !s.requireFolderMutateAccess(w, r, id, req.ParentID) {
+		return
+	}
+	var namePtr, parentPtr *string
+	if strings.TrimSpace(req.Name) != "" {
+		namePtr = &req.Name
+	}
+	if req.ParentID != nil {
+		p := sanitizeFolderID(*req.ParentID)
+		parentPtr = &p
+	}
+	if err := s.cfg.updateHostFolder(id, namePtr, parentPtr); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	msg := "rename host folder: " + id
@@ -1127,16 +1205,28 @@ func (s *Server) handleSetHostFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
-	if err := s.cfg.assignHostFolder(id, req.FolderID); err != nil {
+	// 与批量接口同一把尺子：不给不存在的主机写归属（未受限账号对未知 id 也能通过
+	// requireHostAccess，写下的 HostFolderAssign / Categories 永远不会被回收）；
+	// folder_id 走 sanitizeFolderID，非法字符串不能被当成"未分组"悄悄执行。
+	if _, exists := s.store.GetHost(id); !exists {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "common.host_not_found")})
+		return
+	}
+	folderID := sanitizeFolderID(req.FolderID)
+	if strings.TrimSpace(req.FolderID) != "" && folderID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "folder not found"})
+		return
+	}
+	if err := s.cfg.assignHostFolder(id, folderID); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	label := s.hostLabelForID(id)
 	folderName := "未分组"
-	if req.FolderID != "" {
+	if folderID != "" && folderID != HostFolderUngroupedID {
 		folders, _ := s.cfg.hostFoldersSnapshot()
 		paths := folderPathMap(folders)
-		if p := paths[req.FolderID]; p != "" {
+		if p := paths[folderID]; p != "" {
 			folderName = p
 		} else {
 			folderName = "未知分组"
@@ -1144,7 +1234,7 @@ func (s *Server) handleSetHostFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "info", Host: label,
 		Message: Tz("log.set_category", label, folderName)})
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "host_id": id, "folder_id": req.FolderID})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "host_id": id, "folder_id": folderID})
 }
 
 // hostFolderPathMap 一次快照出「主机 → 完整分组路径」。告警要带分组时用它，避免每条告警
@@ -1189,7 +1279,12 @@ func (cs *ConfigStore) decorateAlertGroups(alerts []Alert) []Alert {
 }
 
 // hostFoldersSettled 在读锁下判断 ensureHostFoldersMigrated 是否已无事可做：三张表都已
-// 初始化，且每台主机都有非空的文件夹归属（含显式的 __ungrouped__）。
+// 初始化，且增量循环对每台主机都不会再写任何东西。
+//
+// 判据必须与增量循环逐条一致。原来要求"每台主机都有非空归属"，可增量循环对
+// "没有覆盖、Agent 也没报分类"的主机直接 continue、从不写归属——而这正是默认安装的
+// 常态。于是快路径永远不成立，GET /hosts 与 GET /host-folders 每次轮询都拿配置写锁
+// 遍历全部主机，把上报路径上的 Thresholds()/Checks()/VMConfig() 读锁全排在后面。
 func (cs *ConfigStore) hostFoldersSettled(hosts []*Host) bool {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
@@ -1200,9 +1295,21 @@ func (cs *ConfigStore) hostFoldersSettled(hosts []*Host) bool {
 		if h == nil {
 			continue
 		}
-		if fid, ok := cs.cfg.HostFolderAssign[h.ID]; !ok || fid == "" {
-			return false
+		if fid, ok := cs.cfg.HostFolderAssign[h.ID]; ok && fid != "" {
+			continue
 		}
+		ov, hasOv := cs.cfg.Categories[h.ID]
+		if hasOv && strings.TrimSpace(ov) == "" {
+			return false // 循环会写显式未分组哨兵
+		}
+		cat := h.Category
+		if hasOv {
+			cat = ov
+		}
+		if sanitizeFolderName(cat) != "" {
+			return false // 循环会按分类归档
+		}
+		// 无覆盖且无分类：循环什么也不做，视为已就绪。
 	}
 	return true
 }

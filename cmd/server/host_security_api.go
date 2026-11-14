@@ -35,13 +35,17 @@ func (s *Server) handleHostSecurityScan(w http.ResponseWriter, r *http.Request) 
 	}
 	out := make([]row, 0, len(req.HostIDs))
 	ids := make([]string, 0, len(req.HostIDs))
+	can := func(string) bool { return true }
+	if u, ok := s.currentUser(r); ok {
+		can = s.hostAccessFor(u)
+	}
 	for _, id := range req.HostIDs {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			out = append(out, row{Error: "empty host_id"})
 			continue
 		}
-		if u, ok := s.currentUser(r); ok && !s.userCanAccessHost(u, id) {
+		if !can(id) {
 			out = append(out, row{HostID: id, Error: "无权访问该主机（主机组/标签授权）"})
 			continue
 		}
@@ -72,15 +76,13 @@ func (s *Server) handleHostSecurityScans(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	list := s.hostSec.list(limit)
+	var list []*HostScanResult
 	if u, ok := s.currentUser(r); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
-		filtered := make([]*HostScanResult, 0, len(list))
-		for _, sc := range list {
-			if sc != nil && s.userCanAccessHost(u, sc.HostID) {
-				filtered = append(filtered, sc)
-			}
-		}
-		list = filtered
+		// 先按授权过滤再截断：原来先取全网最新 limit 条再丢掉范围外的，忙碌的集群里
+		// 受限账号常常一条自己的扫描都看不到（历史里其实存着最多 200 条）。
+		list = s.hostSec.listFiltered(limit, s.hostAccessFor(u))
+	} else {
+		list = s.hostSec.list(limit)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"scans": list})
 }
@@ -107,10 +109,11 @@ func (s *Server) handleHostSecurityScanGet(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleHostSecuritySummary(w http.ResponseWriter, r *http.Request) {
 	hosts := s.hostSec.summary()
 	if u, ok := s.currentUser(r); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
+		can := s.hostAccessFor(u)
 		filtered := make([]map[string]any, 0, len(hosts))
 		for _, h := range hosts {
 			hid, _ := h["host_id"].(string)
-			if hid != "" && s.userCanAccessHost(u, hid) {
+			if hid != "" && can(hid) {
 				filtered = append(filtered, h)
 			}
 		}

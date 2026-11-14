@@ -155,7 +155,10 @@ func (s *Server) handleCleanupDuplicates(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	can := s.hostAccessFor(u)
-	groups := s.findDuplicateHosts()
+	// 受限账号按它在列表里**看到的**分组清理：filterDupGroupsForUser 会隐藏可见成员不足
+	// 两台的分组（比如当前身份在范围外、只有旧记录在范围内），原来这里却照删不误——
+	// 不可逆的批量删除删掉了列表与 stale_total 都没告诉用户的记录。
+	groups := s.filterDupGroupsForUser(r, s.findDuplicateHosts())
 	var deleted []string
 	for _, g := range groups {
 		for _, h := range g.Hosts {
@@ -166,6 +169,7 @@ func (s *Server) handleCleanupDuplicates(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 			if s.store.DeleteHost(h.ID) {
+				lastHistoryFallbackReason.Delete(h.ID) // 与 DELETE /hosts/{id} 一致
 				_ = s.cfg.forgetHost(h.ID)
 				s.removeHyperVForHost(h.ID)
 				deleted = append(deleted, h.ID)

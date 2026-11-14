@@ -268,6 +268,7 @@
   "playbook.sched_bad_kind": "未知的定时类型",
   "playbook.uncategorized": "未分类",
   "incident.not_found": "事件不存在",
+  "incident.topology_rca_scoped": "拓扑 RCA 摘要涉及授权范围外的主机，已隐藏；请打开事件详情或「拓扑 RCA」面板查看授权范围内的结果。",
   "incident.title_required": "事件标题不能为空",
   "incident.comment_required": "评论内容不能为空",
   "remediation.actor": "自动修复",
