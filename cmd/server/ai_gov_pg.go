@@ -58,11 +58,6 @@ WHERE ai_write_approvals.used = FALSE`,
 	return n > 0, nil
 }
 
-func (p *pgStore) consumeWriteApprovalPG(ctx context.Context, id, tool, argsHash string) bool {
-	_, ok := p.consumeWriteApprovalPGEx(ctx, id, tool, argsHash)
-	return ok
-}
-
 // consumeWriteApprovalPGEx consumes a durable approval and returns it (issuer included).
 func (p *pgStore) consumeWriteApprovalPGEx(ctx context.Context, id, tool, argsHash string) (writeApproval, bool) {
 	if p == nil || p.db == nil || id == "" {

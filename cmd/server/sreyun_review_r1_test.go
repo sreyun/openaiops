@@ -707,7 +707,7 @@ func TestToolJSONStreamFilter(t *testing.T) {
 	if f.sawToolJSON() {
 		t.Fatal("ordinary code must not be treated as tool JSON")
 	}
-	shown, f = feed("```json\n{\"panels\":[1]}\n```")
+	shown, _ = feed("```json\n{\"panels\":[1]}\n```")
 	if !strings.Contains(shown, "panels") {
 		t.Fatalf("non-tool JSON should stream: %q", shown)
 	}

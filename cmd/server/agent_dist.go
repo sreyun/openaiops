@@ -372,13 +372,6 @@ func agentVerSansBuild(v string) string {
 	return v
 }
 
-// agentVerPreRelease returns the semver pre-release tail ("rc1" for 1.2.3-rc1),
-// or "" for a plain release. Build metadata is not a pre-release.
-func agentVerPreRelease(v string) string {
-	_, pre := splitAgentVer(v)
-	return pre
-}
-
 // compareVerIdent orders two dot-separated pre-release identifiers. Numeric
 // identifiers compare numerically and rank below alphanumeric ones (semver §11).
 // Alphanumeric identifiers compare "naturally": digit runs numerically, the rest
