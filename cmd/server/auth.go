@@ -121,6 +121,16 @@ func validatePasswordStrength(pw string) bool {
 	return up && lo && dg && sp
 }
 
+// dashboardReadOnlyPOST 是仪表盘中「用 POST 传参、但只读」的查询端点（viewer+ 可用）。
+var dashboardReadOnlyPOST = map[string]bool{
+	"/api/v1/dashboards/query":          true,
+	"/api/v1/dashboards/query-instant":  true,
+	"/api/v1/dashboards/query-forecast": true,
+	"/api/v1/dashboards/query-logs":     true,
+	"/api/v1/dashboards/query-sql":      true,
+	"/api/v1/dashboards/var-values":     true,
+}
+
 // routeAllowed enforces RBAC: any logged-in role may manage its own account;
 // viewer is otherwise read-only; the remote terminal needs operator+; user
 // management, admin ops, alert/AI settings writes need admin; every other write needs operator+.
@@ -143,6 +153,13 @@ func (s *Server) routeAllowed(r *http.Request, role string) bool {
 	if strings.HasPrefix(p, "/api/v1/users") || p == "/api/v1/mfa/global" || strings.HasPrefix(p, "/api/v1/admin/") ||
 		p == "/api/v1/security/secret-rotate" || p == "/api/v1/security/rewrap-secrets" || p == "/api/v1/security/key-status" { // user mgmt + admin ops: admin only
 		return rank >= roleRank(RoleAdmin)
+	}
+	// 仪表盘只读查询：面板取数与变量候选值都是 POST（请求体携带表达式/变量），但不改任何状态。
+	// 默认的「非 GET → operator+」会让 viewer 打开任何看板都是满屏 403、变量下拉全空。
+	// 与 SQL 工作台只读 /query 对 viewer 放行同理；主机范围由 dashScopeFor 在处理器内强制
+	// （受限账号仅内置 VM + extra_filters），放宽角色不会放宽数据范围。
+	if r.Method == http.MethodPost && dashboardReadOnlyPOST[p] {
+		return rank >= roleRank(RoleViewer)
 	}
 	// Content audit / AI tool audit / audit export: high-sensitivity security data.
 	if strings.HasPrefix(p, "/api/v1/content-audit") || p == "/api/v1/ai/tool-audit" {

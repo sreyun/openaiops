@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"regexp"
 	"sort"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ============================================================================
@@ -113,8 +116,15 @@ func unwrapDashboardJSON(js string) string {
 	return js
 }
 
+// maxAIDashSpecBytes 是可解析的 AI 看板回复上限。模型单次输出最多约 16k token（≈64 KiB），
+// 512 KiB 留足余量；ai-apply 的 json 字段由客户端提交，原先只受全局 100 MiB 请求体上限约束。
+const maxAIDashSpecBytes = 512 << 10
+
 // decodeAIDashSpec 从 AI 回复原文解析看板规格：抽 JSON → 解外层 dashboard → LLM 脏数据修复 → 反序列化。
 func decodeAIDashSpec(raw string) (aiDashSpec, bool) {
+	if len(raw) > maxAIDashSpecBytes {
+		return aiDashSpec{}, false
+	}
 	js := extractJSONObject(raw)
 	if js == "" {
 		return aiDashSpec{}, false
@@ -416,10 +426,15 @@ func extractMarkdownJSONBlocks(s string) []string {
 	return out
 }
 
+// extractObjectKeyMaxTries 限制 extractObjectContainingKey 尝试的键出现次数。每次尝试都要
+// 向前回溯 + 向后做括号平衡扫描（各 O(n)），不设上限时形如 {"panels":{"panels":… 的输入
+// 是 O(n·k) 的：400 KB 即约 23 秒 CPU。真实回复里 "panels" 出现寥寥几次，8 次足够。
+const extractObjectKeyMaxTries = 8
+
 // extractObjectContainingKey 定位含指定键的最外层 JSON 对象（括号平衡）。
 func extractObjectContainingKey(s, key string) string {
 	idx := strings.Index(s, key)
-	for idx >= 0 {
+	for tries := 0; idx >= 0 && tries < extractObjectKeyMaxTries; tries++ {
 		start := -1
 		depth := 0
 		inStr := false
@@ -695,12 +710,92 @@ func repairTruncatedDashJSON(js string) string {
 }
 
 // sanitizeAIDash 把 AI 产出的宽松结构校验/规整为内部 Dashboard（类型白名单、栏宽钳制、网格布局、丢空查询）。
+// 等价于 sanitizeAIDashFor(spec, name, source, "", nil)：面板未指定数据源时按内置 VM 处理。
 func sanitizeAIDash(spec aiDashSpec, name, source string) (Dashboard, []string) {
+	return sanitizeAIDashFor(spec, name, source, "", nil)
+}
+
+// clampRunes 把 s 截到最多 n 个 rune。
+func clampRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n || utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:n])
+}
+
+// truncateUTF8Bytes 把 s 截到最多 n 字节且不切断多字节字符。
+func truncateUTF8Bytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// coerceDashVarName 把 normalizeDashVarName 之后仍不满足 dashVarNameValid 的名字（数字开头、
+// 超过 64 字符）就地修正，而不是让 normalizeDashboard 因一个变量名拒绝整张看板。
+func coerceDashVarName(n string) string {
+	if dashVarNameValid.MatchString(n) {
+		return n
+	}
+	if n == "" {
+		return "instance"
+	}
+	if n[0] >= '0' && n[0] <= '9' {
+		n = "_" + n
+	}
+	if len(n) > 64 {
+		n = n[:64]
+	}
+	if dashVarNameValid.MatchString(n) {
+		return n
+	}
+	return "instance"
+}
+
+// softenAIDashSort 把 LLM 的排序别名收敛到 desc|asc|none；无法识别的置空（normalizeDashPanelOptions
+// 对非法排序是硬错误，会让整次生成/应用失败）。
+func softenAIDashSort(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return ""
+	case "none", "off", "false":
+		return "none"
+	case "desc", "descending", "down", "降序":
+		return "desc"
+	case "asc", "ascending", "up", "升序":
+		return "asc"
+	}
+	return ""
+}
+
+// validFloatPtr 丢弃 NaN/±Inf。
+func validFloatPtr(p *float64) *float64 {
+	if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) {
+		return nil
+	}
+	return p
+}
+
+// sanitizeAIDashFor 同 sanitizeAIDash，但知道看板级默认数据源与数据源解析器：
+// node_* → aiops_* 纠偏与无界选择器改写只对**内置 VM** 上的面板生效（与 healPanelQueryExpr 一致）；
+// SQL / 外部 Prometheus / Loki 面板的查询原样保留。
+//
+// 同时把 normalizeDashboard 会**硬拒绝**的字段就地钳制并给出提示（最小值≥最大值、非法变量名、
+// 超长标题/图例/文本、超量候选值/查询/面板），避免一个坏字段让几分钟的生成或整次应用失败。
+func sanitizeAIDashFor(spec aiDashSpec, name, source, defaultDS string, dsType func(string) string) (Dashboard, []string) {
 	var warns []string
 	d := Dashboard{Source: source}
-	d.Name = strings.TrimSpace(name)
+	d.Name = clampRunes(strings.TrimSpace(name), 120)
 	if d.Name == "" {
-		d.Name = spec.specName()
+		d.Name = clampRunes(spec.specName(), 120)
 	}
 	if d.Name == "" {
 		d.Name = "AI 生成看板"
@@ -715,12 +810,17 @@ func sanitizeAIDash(spec aiDashSpec, name, source string) (Dashboard, []string) 
 			continue
 		}
 		nameASCII, label := normalizeDashVarName(raw, v.Label)
+		nameASCII = coerceDashVarName(nameASCII)
 		if nameASCII != raw {
 			varRename[raw] = nameASCII
 			warns = append(warns, "模板变量「"+raw+"」已规范为 "+nameASCII)
 		}
 		if seenVar[nameASCII] {
 			continue // 主机/实例/节点 都归一成 instance 时去重，避免下拉出现两个「实例」
+		}
+		if len(d.Vars) >= maxDashboardVars-1 { // 预留 1 个给自动补充的 instance
+			warns = append(warns, fmt.Sprintf("模板变量超过 %d 个，其余已忽略", maxDashboardVars-1))
+			break
 		}
 		seenVar[nameASCII] = true
 		typ := v.Type
@@ -730,19 +830,44 @@ func sanitizeAIDash(spec aiDashSpec, name, source string) (Dashboard, []string) 
 			typ = "query"
 		}
 		query := healDashVarQuery(v.Query, nameASCII)
+		if len(query) > maxDashboardExpr {
+			warns = append(warns, "模板变量「"+nameASCII+"」的查询过长，已清空")
+			query = ""
+		}
+		var opts []string
+		for _, o := range v.Options {
+			if len(o) > 4096 {
+				continue
+			}
+			if len(opts) >= 500 {
+				warns = append(warns, "模板变量「"+nameASCII+"」候选值超过 500 个，已截断")
+				break
+			}
+			opts = append(opts, o)
+		}
 		includeAll := typ == "query" || typ == "custom"
-		d.Vars = append(d.Vars, DashVar{Name: nameASCII, Label: label, Type: typ, Query: query, Options: v.Options, IncludeAll: includeAll})
+		d.Vars = append(d.Vars, DashVar{Name: nameASCII, Label: clampRunes(label, 80), Type: typ, Query: query, Options: opts, IncludeAll: includeAll})
 	}
 	// 表达式里若用了 $instance 但未声明变量，自动补一个，避免应用后趋势图空数据。
 	needInstance := false
 	id := 1
 	for _, p := range spec.Panels {
+		if len(d.Panels) >= maxDashboardPanels {
+			warns = append(warns, fmt.Sprintf("面板超过 %d 个，其余已忽略", maxDashboardPanels))
+			break
+		}
 		typ := normalizeAIPanelType(p.Type)
 		panel := DashPanel{
-			ID: id, Title: strings.TrimSpace(p.Title), Type: typ,
-			Unit: healAIDashUnit(p.Unit), Text: p.Text,
-			Min: p.Min, Max: p.Max, Options: p.Options,
+			ID: id, Title: clampRunes(strings.TrimSpace(p.Title), 160), Type: typ,
+			Unit: healAIDashUnit(p.Unit), Text: truncateUTF8Bytes(p.Text, maxDashboardText),
+			Min: validFloatPtr(p.Min), Max: validFloatPtr(p.Max), Options: p.Options,
 			DataSource: coerceDashDataSourceRef(p.DataSource),
+		}
+		if len(panel.Unit) > 64 {
+			panel.Unit = ""
+		}
+		if len(panel.DataSource) > 128 {
+			panel.DataSource = ""
 		}
 		if p.Decimals != nil {
 			panel.Decimals = *p.Decimals
@@ -757,16 +882,24 @@ func sanitizeAIDash(spec aiDashSpec, name, source string) (Dashboard, []string) 
 			if json.Unmarshal(p.FieldConfig, &fc) == nil {
 				mapped := mapGrafanaFieldDefaults(fc.Defaults)
 				panel.Options = mergeAIDashOptions(panel.Options, mapped)
-				if panel.Unit == "" && fc.Defaults.Unit != "" {
+				if panel.Unit == "" && fc.Defaults.Unit != "" && len(fc.Defaults.Unit) <= 64 {
 					panel.Unit = healAIDashUnit(fc.Defaults.Unit)
 				}
 				if panel.Min == nil {
-					panel.Min = fc.Defaults.Min
+					panel.Min = validFloatPtr(fc.Defaults.Min)
 				}
 				if panel.Max == nil {
-					panel.Max = fc.Defaults.Max
+					panel.Max = validFloatPtr(fc.Defaults.Max)
 				}
 			}
+		}
+		if panel.Min != nil && panel.Max != nil && *panel.Min >= *panel.Max {
+			warns = append(warns, "面板「"+panel.Title+"」的最小值不小于最大值，已改为自动量程")
+			panel.Min, panel.Max = nil, nil
+		}
+		panel.Options.Sort = softenAIDashSort(panel.Options.Sort)
+		for k := range panel.Options.Overrides {
+			panel.Options.Overrides[k].Options.Sort = softenAIDashSort(panel.Options.Overrides[k].Options.Sort)
 		}
 		w, h := p.W, p.H
 		if w == 0 {
@@ -777,17 +910,31 @@ func sanitizeAIDash(spec aiDashSpec, name, source string) (Dashboard, []string) 
 		}
 		panel.Grid = DashGrid{W: aiPanelWidth(typ, w), H: aiPanelHeight(typ, h)}
 		isLogs := typ == "logs"
+		ref := panel.DataSource
+		if ref == "" {
+			ref = strings.TrimSpace(defaultDS)
+		}
+		// 只有内置 VM 上才有 aiops_*：外部 Prometheus 可能真有 node_exporter，SQL 面板更不是 PromQL。
+		healable := !isLogs && dashRefIsBuiltinVM(ref, dsType)
 		for _, t := range p.Targets {
 			expr := t.targetExpr()
 			if expr == "" {
 				continue
 			}
+			if len(panel.Targets) >= maxDashboardTargets {
+				warns = append(warns, fmt.Sprintf("面板「%s」查询超过 %d 条，其余已忽略", panel.Title, maxDashboardTargets))
+				break
+			}
 			expr = rewriteDashVarRefs(expr, varRename)
-			if !isLogs {
+			if healable && !looksLikeSQLQuery(expr) {
 				if rewriteUnboundedAIOpsNameSelector(expr) != expr {
 					warns = append(warns, "面板「"+panel.Title+"」已去掉无界 {__name__=~\"aiops_.*\"}")
 				}
 				expr = healAIDashExprWithTitle(panel.Title, expr)
+			}
+			if len(expr) > maxDashboardExpr {
+				warns = append(warns, "面板「"+panel.Title+"」有查询超过 16 KiB，已忽略")
+				continue
 			}
 			if strings.Contains(expr, "$instance") || strings.Contains(expr, "${instance}") {
 				needInstance = true
@@ -796,7 +943,7 @@ func sanitizeAIDash(spec aiDashSpec, name, source string) (Dashboard, []string) 
 			for old, neu := range varRename {
 				legend = strings.ReplaceAll(legend, "{{"+old+"}}", "{{"+neu+"}}")
 			}
-			legend = healAIDashLegendFor(typ, legend)
+			legend = clampRunes(healAIDashLegendFor(typ, legend), 256)
 			panel.Targets = append(panel.Targets, DashTarget{Expr: expr, Legend: legend})
 		}
 		if isLogs && strings.TrimSpace(panel.DataSource) == "" {
@@ -1021,17 +1168,18 @@ func healAIDashExprWithTitle(title, expr string) string {
 	}
 
 	// 5) rate(aiops_水位/负载/…) → 直接取水位（允许中间带标签选择器）
-	gaugeRate := regexp.MustCompile(`(?i)\b(?:rate|irate)\s*\(\s*(aiops_(?:cpu|mem|disk|swap)(?:_vol)?_percent|aiops_load(?:1|5|15)|aiops_disk_io_util_percent|aiops_uptime_seconds|aiops_net_(?:sent|recv)_rate|aiops_disk_(?:read|write)_(?:rate|iops)|aiops_net_conns)(\s*\{[^}]*\})?\s*\[[^\]]+\]\s*\)`)
-	out = gaugeRate.ReplaceAllString(out, "$1$2")
+	out = aiopsGaugeRateRe.ReplaceAllString(out, "$1$2")
 
 	// 6) instance="$instance" 等 → =~ ，兼容「全部」变成 .*
 	out = promoteTemplateVarEq(out, nil)
 	return out
 }
 
-// rewriteNodeExporterRates 把 rate/irate(node_*_bytes_total[…]) 改成平台速率指标，保留 {labels}。
-func rewriteNodeExporterRates(expr string) string {
-	rules := []struct {
+// 以下正则均为常量模式：提到包级只编译一次。它们在每次 GET 看板（AI 看板逐个 target）、
+// 每次 AI 生成/应用时都会跑，原来每次调用现编译十余个正则。
+var (
+	aiopsGaugeRateRe      = regexp.MustCompile(`(?i)\b(?:rate|irate)\s*\(\s*(aiops_(?:cpu|mem|disk|swap)(?:_vol)?_percent|aiops_load(?:1|5|15)|aiops_disk_io_util_percent|aiops_uptime_seconds|aiops_net_(?:sent|recv)_rate|aiops_disk_(?:read|write)_(?:rate|iops)|aiops_net_conns)(\s*\{[^}]*\})?\s*\[[^\]]+\]\s*\)`)
+	nodeExporterRateRules = []struct {
 		re   *regexp.Regexp
 		repl string
 	}{
@@ -1042,8 +1190,18 @@ func rewriteNodeExporterRates(expr string) string {
 		{regexp.MustCompile(`(?i)\b(?:rate|irate)\s*\(\s*node_disk_reads_completed_total(\s*\{[^}]*\})?\s*\[[^\]]+\]\s*\)`), "aiops_disk_read_iops$1"},
 		{regexp.MustCompile(`(?i)\b(?:rate|irate)\s*\(\s*node_disk_writes_completed_total(\s*\{[^}]*\})?\s*\[[^\]]+\]\s*\)`), "aiops_disk_write_iops$1"},
 	}
+	dashNodeMetricRe    = regexp.MustCompile(`(?i)\bnode_[a-z0-9_]+`)
+	legendHostTokenRe   = regexp.MustCompile(`\{\{\s*host\s*\}\}`)
+	legendInstTokenRe   = regexp.MustCompile(`\{\{\s*instance\s*\}\}`)
+	legendCatTokenRe    = regexp.MustCompile(`\{\{\s*category\s*\}\}`)
+	legendHostWithSepRe = regexp.MustCompile(`\s*[-–—·|/:]?\s*\{\{\s*host\s*\}\}\s*[-–—·|/:]?\s*`)
+	legendDupDotSepRe   = regexp.MustCompile(`(\s*·\s*)+`)
+)
+
+// rewriteNodeExporterRates 把 rate/irate(node_*_bytes_total[…]) 改成平台速率指标，保留 {labels}。
+func rewriteNodeExporterRates(expr string) string {
 	out := expr
-	for _, r := range rules {
+	for _, r := range nodeExporterRateRules {
 		out = r.re.ReplaceAllString(out, r.repl)
 	}
 	return out
@@ -1054,7 +1212,7 @@ func dashExprHasInstanceVar(expr string) bool {
 }
 
 func dashExprHasNodeMetric(expr string) bool {
-	return regexp.MustCompile(`(?i)\bnode_[a-z0-9_]+`).MatchString(expr)
+	return dashNodeMetricRe.MatchString(expr)
 }
 
 func aiopsMetricWithInstance(metric, original string) string {
@@ -1128,19 +1286,18 @@ func healAIDashLegendFor(typ, legend string) string {
 			return "{{instance}}"
 		}
 	}
-	hasHost := regexp.MustCompile(`\{\{\s*host\s*\}\}`).MatchString(leg)
+	hasHost := legendHostTokenRe.MatchString(leg)
 	if !hasHost {
 		return leg
 	}
-	hasInst := regexp.MustCompile(`\{\{\s*instance\s*\}\}`).MatchString(leg)
-	hasCat := regexp.MustCompile(`\{\{\s*category\s*\}\}`).MatchString(leg)
+	hasInst := legendInstTokenRe.MatchString(leg)
+	hasCat := legendCatTokenRe.MatchString(leg)
 	if !hasInst && !hasCat {
 		return "{{instance}}"
 	}
 	// 去掉 {{host}} 及其两侧分隔符
-	reHost := regexp.MustCompile(`\s*[-–—·|/:]?\s*\{\{\s*host\s*\}\}\s*[-–—·|/:]?\s*`)
-	leg = reHost.ReplaceAllString(leg, " · ")
-	leg = regexp.MustCompile(`(\s*·\s*)+`).ReplaceAllString(leg, " · ")
+	leg = legendHostWithSepRe.ReplaceAllString(leg, " · ")
+	leg = legendDupDotSepRe.ReplaceAllString(leg, " · ")
 	leg = strings.Trim(leg, " ·\t\r\n")
 	if leg == "" {
 		if hasCat && hasInst {
@@ -1693,7 +1850,7 @@ func (s *Server) generateDashboardViaAI(userNeed, seedCtx, source, preferredName
 		}
 		return Dashboard{}, nil, fmt.Errorf("AI 未返回可解析的看板 JSON（%s）", hint)
 	}
-	d, sw := sanitizeAIDash(spec, preferredName, source)
+	d, sw := sanitizeAIDashFor(spec, preferredName, source, "", s.dashDSType)
 	warns = append(warns, sw...)
 	s.resolveAIDashPanelSources(&d, &warns)
 	if len(d.Panels) == 0 {
@@ -1919,7 +2076,14 @@ func tokenize(s string) []string {
 }
 
 // buildDashboardDigest 汇总看板各面板的当前值（即时查询），作为「AI 解读/优化/工单」的数据上下文。
+// 不附加主机范围过滤；HTTP 端点请用 buildDashboardDigestScoped(d, s.dashScopeFor(r))。
 func (s *Server) buildDashboardDigest(d Dashboard) string {
+	return s.buildDashboardDigestScoped(d, dashQueryScope{})
+}
+
+// buildDashboardDigestScoped 同 buildDashboardDigest，但按调用者的主机范围约束查询：受限账号
+// 的内置 VM 查询附加 extra_filters，外部 Prometheus / Loki 面板一律标为不可用。
+func (s *Server) buildDashboardDigestScoped(d Dashboard, sc dashQueryScope) string {
 	var b strings.Builder
 	b.WriteString("看板：" + d.Name + "\n")
 	vars := dashVarMap(d.Vars)
@@ -1945,7 +2109,7 @@ func (s *Server) buildDashboardDigest(d Dashboard) string {
 			if len(p.Targets) == 0 {
 				continue
 			}
-			if s.cfg == nil {
+			if s.cfg == nil || sc.restricted {
 				b.WriteString("- " + title + "：日志数据源不可用\n")
 				n++
 				continue
@@ -1971,7 +2135,11 @@ func (s *Server) buildDashboardDigest(d Dashboard) string {
 			continue
 		}
 		expr := substituteVars(p.Targets[0].Expr, vars, stepSec, rangeSec)
-		vec, ok := s.dashVectorAt(dsID, expr, evalAt)
+		var vec []promSeries
+		ok := false
+		if !s.dashScopeDeniesDS(sc, dsID) {
+			vec, ok = s.dashVectorAt(dsID, expr, evalAt, sc.filters()...)
+		}
 		if title == "" {
 			title = p.Targets[0].Expr
 		}
@@ -2065,6 +2233,12 @@ var dashboardAIJobStore = struct {
 
 // 限制并发 AI 看板生成，避免 operator 连点打爆 LLM 配额。
 var dashboardAIJobSem = make(chan struct{}, 3)
+
+// dashboardAIIncidentInflight 记录正在同步生成分析看板的事件 ID（ai-from-incident 去重）。
+var dashboardAIIncidentInflight = struct {
+	sync.Mutex
+	ids map[int64]bool
+}{ids: map[int64]bool{}}
 
 func putDashboardAIJob(job dashboardAIJob) {
 	dashboardAIJobStore.Lock()
@@ -2191,6 +2365,10 @@ func (s *Server) handleAICreateDashboard(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "queued": true, "job_id": jobID})
 }
 
+// dashApplyDryRunMaxPanels 限制「应用优化」干跑的即时查询数（与 buildDashboardDigest 的 40 一致）：
+// 干跑只是提示，不能让一次请求对 VM 打出成百上千条查询。
+const dashApplyDryRunMaxPanels = 40
+
 // handleApplyDashOptimize 把 AI 优化产出的看板 JSON 应用到现有看板（保留 id / 数据源）。
 func (s *Server) handleApplyDashOptimize(w http.ResponseWriter, r *http.Request) {
 	cur, ok := s.cfg.DashboardByID(r.PathValue("id"))
@@ -2203,8 +2381,17 @@ func (s *Server) handleApplyDashOptimize(w http.ResponseWriter, r *http.Request)
 		PreviewOnly      bool   `json:"preview_only"`
 		ExpectedRevision int64  `json:"expected_revision"`
 	}
+	// 请求体本身也按 AI 回复上限收紧（留出 JSON 转义膨胀余量），不再吃满全局 100 MiB。
+	r.Body = http.MaxBytesReader(w, r.Body, 8*maxAIDashSpecBytes)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
+		return
+	}
+	// 先挡超大载荷：JSON 抽取 / 修复 / 逐面板纠偏与干跑都在这之后，原先只受 100 MiB 全局上限约束。
+	if len(req.JSON) > maxAIDashSpecBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "error": fmt.Sprintf("AI 回复过长（上限 %d KiB），请缩小优化范围后重新生成", maxAIDashSpecBytes>>10),
+		})
 		return
 	}
 	spec, ok := decodeAIDashSpec(req.JSON)
@@ -2215,13 +2402,14 @@ func (s *Server) handleApplyDashOptimize(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
-	d, warns := sanitizeAIDash(spec, cur.Name, cur.Source)
+	d, warns := sanitizeAIDashFor(spec, cur.Name, cur.Source, cur.DataSource, s.dashDSType)
 	s.resolveAIDashPanelSources(&d, &warns)
 	if len(d.Panels) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "AI 未给出有效面板，未应用。请重新生成（确保 ```json 内 panels 非空且查询为真实 aiops_* 指标）"})
 		return
 	}
 	// AI 输出永远不直接继承或选择新的高权限数据源；沿用当前看板元信息与外观。
+	// cur 是 DashboardByID 返回的深拷贝，normalizeDashboard 原地整理 d.Tags 不会改到存储里的那份。
 	d.ID = cur.ID
 	d.DataSource = cur.DataSource
 	d.Description = cur.Description
@@ -2230,10 +2418,19 @@ func (s *Server) handleApplyDashOptimize(w http.ResponseWriter, r *http.Request)
 	if spec.specName() == "" {
 		d.Name = cur.Name
 	}
+	// 先校验再干跑：预览与确认共用同一 normalize 路径（软清理的枚举不会到确认时才「变脸」），
+	// 也保证干跑只针对通过上限校验的面板。
+	if err := normalizeDashboard(&d); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "看板校验失败：" + err.Error(), "warnings": warns})
+		return
+	}
 	// 干跑：即时查询仅作提示，不再硬阻断——否则缺数据/变量未选时「应用」永远失败。
+	// 按调用者主机范围执行：否则「哪个面板有数据」本身就是范围外主机指标的判定预言机。
+	sc := s.dashScopeFor(r)
 	vars := dashVarMap(d.Vars)
 	var emptyTitles []string
 	metricN := 0
+	skipped := 0
 	evalAt, stepSec, rangeSec := instantQueryWindow(0, 0)
 	for _, p := range d.Panels {
 		if p.Type == "text" || p.Type == "alertlist" || p.Type == "unsupported" || len(p.Targets) == 0 {
@@ -2242,9 +2439,6 @@ func (s *Server) handleApplyDashOptimize(w http.ResponseWriter, r *http.Request)
 		dsID := p.DataSource
 		if dsID == "" {
 			dsID = d.DataSource
-		}
-		if dsID == "" {
-			dsID = cur.DataSource
 		}
 		if p.Type == "logs" {
 			if s.cfg == nil {
@@ -2257,9 +2451,17 @@ func (s *Server) handleApplyDashOptimize(w http.ResponseWriter, r *http.Request)
 			}
 			continue
 		}
+		if metricN >= dashApplyDryRunMaxPanels {
+			skipped++
+			continue
+		}
 		metricN++
 		expr := substituteVars(p.Targets[0].Expr, vars, stepSec, rangeSec)
-		vec, ok := s.dashVectorAt(dsID, expr, evalAt)
+		var vec []promSeries
+		ok := false
+		if !s.dashScopeDeniesDS(sc, dsID) {
+			vec, ok = s.dashVectorAt(dsID, expr, evalAt, sc.filters()...)
+		}
 		if !ok || len(vec) == 0 {
 			title := p.Title
 			if title == "" {
@@ -2277,13 +2479,10 @@ func (s *Server) handleApplyDashOptimize(w http.ResponseWriter, r *http.Request)
 		}
 		warns = append(warns, fmt.Sprintf("干跑：%d 个面板即时无数据（%s）", len(emptyTitles), strings.Join(preview, "、")))
 	}
-	diff := diffDashboards(cur, d)
-	// Preview and confirm share the same normalize path so invalid options fail early
-	// (and soft-cleared enums don't surprise users only at confirm time).
-	if err := normalizeDashboard(&d); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "看板校验失败：" + err.Error(), "warnings": warns})
-		return
+	if skipped > 0 {
+		warns = append(warns, fmt.Sprintf("干跑：仅检查前 %d 个指标面板，其余 %d 个未检查", dashApplyDryRunMaxPanels, skipped))
 	}
+	diff := diffDashboards(cur, d)
 	if req.PreviewOnly {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "preview": true, "id": cur.ID, "panels": len(d.Panels),
@@ -2302,10 +2501,15 @@ func (s *Server) handleApplyDashOptimize(w http.ResponseWriter, r *http.Request)
 			})
 			return
 		}
+		if errors.Is(err, errDashboardGone) {
+			// 预览与确认之间看板被删除：不再悄悄重建（资产目录已随删除清理）。
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "看板在预览后已被删除，未应用优化"})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "保存失败：" + err.Error(), "warnings": warns})
 		return
 	}
-	s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: s.clientIP(r), Message: "应用 AI 看板优化：" + saved.Name})
+	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "info", Message: "应用 AI 看板优化：" + saved.Name})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "id": saved.ID, "panels": len(saved.Panels), "warnings": warns,
 		"dry_run_empty": emptyTitles, "revision": saved.Revision, "diff": diff,
@@ -2381,14 +2585,44 @@ func (s *Server) handleAIDashboardFromIncident(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
-	inc := s.incidents.find(req.IncidentID)
-	if inc == nil {
+	// 必须用加锁拷贝的 Get：find 要求调用方持有 m.mu，而事件历史到上限后每次 raise 都会
+	// trimLocked 原地平移切片（或 append 扩容），无锁拿到的指针在授权检查与读取字段之间
+	// 可能已指向另一条事件——受限账号可借此把范围外主机的事件标题/主机名带进生成的看板。
+	inc, found := s.incidents.Get(req.IncidentID)
+	if !found {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "事件不存在"})
 		return
 	}
 	if !s.requireIncidentAccess(w, r, inc.HostID) {
 		return
 	}
+	if cfg := s.cfg.AIConfig(); !cfg.Enabled || cfg.Endpoint == "" || cfg.Model == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "AI 未配置或未启用，请先在「AI 设置」填写并保存"})
+		return
+	}
+	// 与 ai-create 共用并发上限（生成一次可达 240s + 180s 重试、两次 16k token），同一事件
+	// 生成中重复点击直接拒绝，避免连点打爆 LLM 配额并产出重复看板。
+	dashboardAIIncidentInflight.Lock()
+	if dashboardAIIncidentInflight.ids[req.IncidentID] {
+		dashboardAIIncidentInflight.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "该事件的分析看板正在生成，请稍候"})
+		return
+	}
+	select {
+	case dashboardAIJobSem <- struct{}{}:
+	default:
+		dashboardAIIncidentInflight.Unlock()
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "当前 AI 看板生成任务较多，请稍后再试"})
+		return
+	}
+	dashboardAIIncidentInflight.ids[req.IncidentID] = true
+	dashboardAIIncidentInflight.Unlock()
+	defer func() {
+		<-dashboardAIJobSem
+		dashboardAIIncidentInflight.Lock()
+		delete(dashboardAIIncidentInflight.ids, req.IncidentID)
+		dashboardAIIncidentInflight.Unlock()
+	}()
 	title, hostname, hostID, typ, sev := inc.Title, inc.Hostname, inc.HostID, inc.Type, inc.Severity
 	need := "为一个正在排障的运维事件生成【分析看板】，聚焦定位该事件根因所需的关键指标（黄金信号：饱和度/错误/延迟/流量，以及相关资源使用率）。"
 	seed := "事件标题：" + title + "\n严重级别：" + sev
@@ -2410,7 +2644,7 @@ func (s *Server) handleAIDashboardFromIncident(w http.ResponseWriter, r *http.Re
 	}
 	s.incidents.AddEvent(req.IncidentID, "note", "AI", "已生成分析看板「"+d.Name+"」用于排障")
 	s.store.MarkDirty()
-	s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: s.actorName(r), Message: "AI 按事件生成分析看板：" + d.Name})
+	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "info", Message: "AI 按事件生成分析看板：" + d.Name})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": d.ID, "name": d.Name, "panels": len(d.Panels), "warnings": warns})
 }
 
@@ -2422,7 +2656,7 @@ func (s *Server) handleDashboardDigest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "仪表盘不存在"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"digest": s.buildDashboardDigest(d), "structure": dashStructureText(d)})
+	writeJSON(w, http.StatusOK, map[string]any{"digest": s.buildDashboardDigestScoped(d, s.dashScopeFor(r)), "structure": dashStructureText(d)})
 }
 
 // dashStructureText 把看板结构（面板/类型/查询/单位）转成文本，供「AI 优化」审阅。
@@ -2479,7 +2713,7 @@ func (s *Server) handleDashboardAITicket(w http.ResponseWriter, r *http.Request)
 	// 前端已带真实选中变量值的数据摘要优先（服务端摘要因 d.Vars.Current 为空、变量替换成空而查不到数据）。
 	digest := strings.TrimSpace(req.Digest)
 	if digest == "" {
-		digest = s.buildDashboardDigest(d)
+		digest = s.buildDashboardDigestScoped(d, s.dashScopeFor(r))
 	}
 	var draft struct {
 		Needed   bool   `json:"needed"`
@@ -2535,6 +2769,7 @@ func (s *Server) handleDashboardAITicket(w http.ResponseWriter, r *http.Request)
 	}
 	tk = s.finalizeNewTicket(tk)
 	s.store.MarkDirty()
+	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "info", Message: "看板研判建单：" + tk.Title + "（看板 " + d.Name + "，工单 #" + itoa64(tk.ID) + "）"})
 	s.messages.push("ticket", "info", "AI 看板研判建单："+tk.Title, "优先级 "+tk.Priority, "sre", itoa64(tk.ID))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needed": true, "ticket_id": tk.ID, "title": tk.Title, "priority": tk.Priority})
 }
