@@ -322,25 +322,31 @@ func (s *Server) computeTopologyRCA(hostID string, lookbackDays int) TopologyRCA
 		}
 	}
 
-	finalizeTopologyRCA(&out, len(edges) > 0)
+	out.Summary = formatTopologyRCASummary(out)
+	out.Hints = topologyRCAHints(out, len(edges) > 0)
 	return out
 }
 
-// finalizeTopologyRCA (re)builds Summary and Hints from the RCA lists. It runs at
-// the end of computeTopologyRCA and again after per-user scope filtering, so the
-// short text never describes rows the viewer was not given.
-func finalizeTopologyRCA(r *TopologyRCA, edgesConfigured bool) {
-	r.Hints = []string{}
-	r.Summary = formatTopologyRCASummary(*r)
+const (
+	topoHintNoEdges   = "尚未配置服务依赖边：可在 SRE「依赖拓扑」页添加 host/cat/svc 边，以增强 RCA。"
+	topoHintChanges   = "关联主机近期有硬件/固件变更，优先核对变更与故障时间是否吻合。"
+	topoHintIncidents = "拓扑关联主机上存在多起未决事件，可能为同源故障或连锁影响。"
+)
+
+// topologyRCAHints derives the hints of an RCA result from its lists (also used
+// to re-derive them after the lists were narrowed to the caller's host scope).
+func topologyRCAHints(r TopologyRCA, edgesConfigured bool) []string {
+	hints := []string{}
 	if !edgesConfigured {
-		r.Hints = append(r.Hints, "尚未配置服务依赖边：可在 SRE「依赖拓扑」页添加 host/cat/svc 边，以增强 RCA。")
+		hints = append(hints, topoHintNoEdges)
 	}
 	if len(r.RecentChanges) > 0 {
-		r.Hints = append(r.Hints, "关联主机近期有硬件/固件变更，优先核对变更与故障时间是否吻合。")
+		hints = append(hints, topoHintChanges)
 	}
 	if len(r.OpenIncidents) > 1 {
-		r.Hints = append(r.Hints, "拓扑关联主机上存在多起未决事件，可能为同源故障或连锁影响。")
+		hints = append(hints, topoHintIncidents)
 	}
+	return hints
 }
 
 // hostCategorySnapshot 一次性取全部主机的有效分类（人工覆盖优先）。

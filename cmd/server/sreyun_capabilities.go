@@ -541,11 +541,10 @@ func (h *SreyunCore) execDiagnoseIncident(args map[string]any) (string, error) {
 	if !cfg.Enabled || cfg.Endpoint == "" || cfg.Model == "" {
 		return capabilityJSON(capabilityResult{OK: false, Error: "AI 未配置或未启用"}), nil
 	}
-	sys := h.s.buildIncidentDiagnosisPrompt(inc)
-	var canHost func(string) bool
-	if actor := scopeActorFromArgs(args); actor != "" {
-		canHost = func(hostID string) bool { return h.actorCanAccessHost(actor, hostID) }
-	}
+	// The topology RCA section and the live evidence both name related hosts:
+	// render them in the actor's scope (nil = unrestricted / system-initiated).
+	canHost := h.actorHostScope(scopeActorFromArgs(args))
+	sys := h.s.buildIncidentDiagnosisPromptScoped(canHost, inc)
 	liveExtra, _ := h.s.gatherLiveDiagnoseEvidence(inc, canHost)
 	sys += liveExtra
 	ragQuery := strings.TrimSpace(inc.Title + " " + inc.Type + " " + inc.Hostname)

@@ -255,6 +255,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/hosts/duplicates", s.handleHostDuplicates)
 	mux.HandleFunc("POST /api/v1/hosts/duplicates/cleanup", s.handleCleanupDuplicates)
 	mux.HandleFunc("GET /api/v1/alerts", s.handleAlerts)
+	mux.HandleFunc("GET /api/v1/alerts/summary", s.handleAlertsSummary) // 计数不拉行（alerts_page.go 分页契约）
 	mux.HandleFunc("GET /api/v1/alerts/history", s.handleAlertHistory)
 	mux.HandleFunc("POST /api/v1/alerts/ack", s.handleAlertAck)
 	mux.HandleFunc("POST /api/v1/alerts/silence", s.handleAlertSilence)

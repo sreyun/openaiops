@@ -325,7 +325,7 @@ func TestTopologyRCAFilterRecomputesSummary(t *testing.T) {
 	inc := s.incidents.CreateManual("own", "warning", "host-a", "alpha", "admin")
 	s.incidents.AddEvent(inc.ID, "topology_rca", "system", "拓扑 RCA · alpha\n关联主机 1 台：beta(upstream)")
 	got, _ := s.incidents.Get(inc.ID)
-	scopedInc := s.scopeIncidentForViewer(reviewReq(tok, http.MethodGet, "/", ""), got)
+	scopedInc := s.scopeIncidentForUser(reviewReq(tok, http.MethodGet, "/", ""), got)
 	for _, ev := range scopedInc.Timeline {
 		if ev.Kind == "topology_rca" && strings.Contains(ev.Text, "beta") {
 			t.Errorf("timeline topology_rca still names a foreign host: %q", ev.Text)

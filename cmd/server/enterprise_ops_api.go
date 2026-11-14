@@ -524,6 +524,11 @@ func (s *Server) handleAssignIncident(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_id")})
 		return
 	}
+	// Same host-scope gate as ack / resolve / comment: the response is the full
+	// incident (timeline included) and the assignee drives on-call escalation.
+	if _, ok := s.requireIncidentByID(w, r, id); !ok {
+		return
+	}
 	var in struct {
 		Assignee string `json:"assignee"`
 	}
@@ -537,5 +542,5 @@ func (s *Server) handleAssignIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.MarkDirty()
-	writeJSON(w, http.StatusOK, inc)
+	writeJSON(w, http.StatusOK, s.scopeIncidentBriefForUser(r, inc))
 }

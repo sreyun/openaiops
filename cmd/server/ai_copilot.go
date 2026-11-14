@@ -14,16 +14,12 @@ import (
 func (s *Server) handleAICopilotContext(w http.ResponseWriter, r *http.Request) {
 	// 这段上下文会原样显示并直接进 AI 对话（genCopilotBrief）：态势原文、未决事件、待审批修复
 	// 三块必须按**同一个**主机范围裁剪，否则就是把范围外主机的事件标题、主机名、修复剧本
-	// 喂给只该看到自己那几台机器的人。此前只裁了未决事件列表，态势原文与待审批修复是全局的。
-	can := s.requestHostScope(r)
-	inScope := func(hostID string) bool {
-		return can == nil || strings.TrimSpace(hostID) == "" || can(hostID)
-	}
-	duty, notable := s.buildDutyReportContextScoped(can)
+	// 喂给只该看到自己那几台机器的人。
+	duty, notable := s.buildDutyReportContextFor(r)
 
 	var open []map[string]any
-	for _, inc := range s.incidents.List() {
-		if inc.Status == "resolved" || !inScope(inc.HostID) {
+	for _, inc := range s.filterIncidentsForUser(r, s.incidents.List()) {
+		if inc.Status == "resolved" {
 			continue
 		}
 		open = append(open, map[string]any{
@@ -37,8 +33,8 @@ func (s *Server) handleAICopilotContext(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var pendingRem []map[string]any
-	for _, run := range s.remediation.Runs() {
-		if run.Status != "pending_approval" || !inScope(run.HostID) {
+	for _, run := range s.filterRemediationRunsForUser(r, s.remediation.Runs()) {
+		if run.Status != "pending_approval" {
 			continue
 		}
 		pendingRem = append(pendingRem, map[string]any{
