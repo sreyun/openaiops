@@ -39,6 +39,9 @@ type Notifier struct {
 	// 已触发的告警需连续消失 alertClearTicks 次才判恢复。避免阈值边界反复抖动造成"触发/恢复"刷屏。
 	pending map[string]int // 候选告警连续出现计数（未达确认阈值前不通知）
 	missing map[string]int // 已触发告警连续消失计数（未达清除阈值前不恢复）
+	// repush：配置保存后（ResetState）下一轮把仍在告警的条目重新推送一遍通知，
+	// 只推送、不重复记录告警历史 / 不重开事件 / 不重跑自愈。
+	repush bool
 	// SRE hooks (set during server wiring; nil-safe).
 	incidents   *incidentManager
 	remediation *remediationManager
@@ -118,15 +121,22 @@ func (n *Notifier) Run(interval time.Duration) {
 	}
 }
 
-// ResetState clears the fire/resolve memory so the next evaluation re-pushes
-// every currently-active alert. Called after the alert config changes, so a
-// freshly configured webhook receives the outstanding alerts instead of them
-// being silently swallowed as "already seen".
+// ResetState makes the next evaluation re-push every currently-active alert.
+// Called after the alert config changes, so a freshly configured webhook
+// receives the outstanding alerts instead of them being silently swallowed as
+// "already seen".
+//
+// The firing set itself is kept: it used to be cleared here, which dropped the
+// resolve bookkeeping of every alert. An alert that no longer fired under the
+// new thresholds (raising a threshold to quiet a noisy alert is the common
+// case) then never produced a resolve — its incident and alert record stayed
+// open forever — while alerts that kept firing were "fired" again, writing a
+// duplicate alert record and re-running auto-remediation. Now only the
+// notification is repeated; recovery follows the normal debounce.
 func (n *Notifier) ResetState() {
 	n.mu.Lock()
-	n.active = map[string]Alert{}
+	n.repush = true
 	n.pending = map[string]int{}
-	n.missing = map[string]int{}
 	n.mu.Unlock()
 }
 
@@ -226,21 +236,31 @@ func (n *Notifier) tick() {
 	type transition struct {
 		a      Alert
 		firing bool
+		push   bool
 	}
 	var todo []transition
 	fires, resolves := n.reconcile(cur)
-	// 状态始终维护（即便告警关闭），re-enable 不会重放；仅在启用时才真正派发通知。
+	// 状态始终维护（即便告警关闭），re-enable 不会重放；触发只在启用时派发。
+	// 恢复的记账（告警历史收口、事件恢复）则始终执行：告警关闭期间恢复的告警，其在
+	// 启用期间打开的事件与告警记录否则会永远停在「告警中」（值班升级也一直在跑）。
+	// 恢复通知仍只在启用时推送。
 	if cfg.AlertsEnabled {
 		for _, a := range fires {
-			todo = append(todo, transition{a, true})
+			todo = append(todo, transition{a, true, true})
 		}
-		for _, a := range resolves {
-			todo = append(todo, transition{a, false})
+	}
+	for _, a := range resolves {
+		todo = append(todo, transition{a, false, cfg.AlertsEnabled})
+	}
+	// 配置保存后（ResetState）：仍在告警的条目只重推通知，不重复记账。
+	if repush := n.takeRepush(fires); cfg.AlertsEnabled {
+		for _, a := range repush {
+			n.enqueuePush(cfg, a, true)
 		}
 	}
 
 	for _, t := range todo {
-		n.dispatch(cfg, t.a, t.firing)
+		n.dispatch(cfg, t.a, t.firing, t.push)
 		// SRE closed loop: open/resolve an incident, and on a firing alert run any
 		// matching auto-remediation rule (scoped to the affected host).
 		if n.incidents != nil {
@@ -323,6 +343,29 @@ func (n *Notifier) reconcile(cur map[string]Alert) (fires, resolves []Alert) {
 	return fires, resolves
 }
 
+// takeRepush consumes a pending ResetState request and returns the alerts that
+// are still firing and were not just fired in this round (those already go out
+// through dispatch).
+func (n *Notifier) takeRepush(justFired []Alert) []Alert {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.repush {
+		return nil
+	}
+	n.repush = false
+	skip := make(map[string]bool, len(justFired))
+	for _, a := range justFired {
+		skip[alertKey(a)] = true
+	}
+	out := make([]Alert, 0, len(n.active))
+	for k, a := range n.active {
+		if !skip[k] {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // enqueuePush 把「往外发」交给一条固定的投递协程，评估循环不再等网络。
 //
 // 为什么必须拆开：tick() 每 10 秒跑一轮，之前在同一个 goroutine 里**串行**地把
@@ -359,7 +402,9 @@ func (n *Notifier) enqueuePush(cfg ServerConfig, a Alert, firing bool) {
 	}
 }
 
-func (n *Notifier) dispatch(cfg ServerConfig, a Alert, firing bool) {
+// dispatch records one fire / resolve transition (activity log + alert history)
+// and, when push is set, queues the notification.
+func (n *Notifier) dispatch(cfg ServerConfig, a Alert, firing, push bool) {
 	// activity log: the machine-detected threshold transition (intervention)
 	verb, tlvl := Tz("notify.alert_fired"), a.Level
 	if !firing {
@@ -368,7 +413,14 @@ func (n *Notifier) dispatch(cfg ServerConfig, a Alert, firing bool) {
 	n.store.AddLog(LogEntry{Kind: KindSystem, Level: tlvl, Actor: Tz("notify.alert_engine"), Host: a.Hostname, Message: verb + "：" + a.Message})
 	// Persist alert lifecycle event: write on fire, resolve on recover.
 	key := alertKey(a)
-	if firing {
+	n.mu.Lock()
+	_, open := n.recordIDs[key]
+	n.mu.Unlock()
+	switch {
+	case firing && open:
+		// This key already has an unresolved record: a second one would never be
+		// closed (ResolveAlert only closes the newest firing record per key).
+	case firing:
 		id := n.store.AddAlertRecord(AlertRecord{
 			Key:      key,
 			HostID:   a.HostID,
@@ -384,13 +436,15 @@ func (n *Notifier) dispatch(cfg ServerConfig, a Alert, firing bool) {
 		n.mu.Lock()
 		n.recordIDs[key] = id
 		n.mu.Unlock()
-	} else {
+	default:
 		n.store.ResolveAlert(key, time.Now().Unix())
 		n.mu.Lock()
 		delete(n.recordIDs, key)
 		n.mu.Unlock()
 	}
-	n.enqueuePush(cfg, a, firing)
+	if push {
+		n.enqueuePush(cfg, a, firing)
+	}
 }
 
 // pushChannels sends the alert text to every enabled bot channel and logs the
@@ -419,6 +473,12 @@ func (n *Notifier) pushChannels(cfg ServerConfig, a Alert, firing bool) {
 	// 通知路由：命中路由则仅发其指定渠道；无任何路由命中=默认全部启用渠道（向后兼容）。
 	routeSel, routed := govRouteChannels(cfg.Governance, a)
 	send := func(ch string) bool { return !routed || routeSel[ch] }
+	if routed && !govRouteChannelsUsable(cfg, routeSel) {
+		// 路由命中但选中的渠道一个都没配置/启用：本条通知不会发往任何地方。
+		// 此前这里无声无息（「已推送」日志只在有渠道发出时才写）。
+		n.store.AddLog(LogEntry{Kind: KindSystem, Level: "warning", Actor: Tz("notify.notification"), Host: a.Hostname,
+			Message: "通知路由命中但未选中任何已启用的渠道，本条告警通知未发送：" + a.Message})
+	}
 
 	// noteChannelFailure：告警发不出去是**所有自身故障里后果最重**的一种——它让全部
 	// 告警同时形同虚设，而且没有任何人会来告诉你，因为本该来告诉你的正是坏掉的那条
@@ -484,6 +544,7 @@ func (n *Notifier) pushChannels(cfg ServerConfig, a Alert, firing bool) {
 	if send("sms") && cfg.SMS.Enabled && cfg.SMS.AccessKey != "" {
 		if err := n.sendSMS(cfg.SMS, smsText); err != nil {
 			slog.Error("sms send failed", "err", err)
+			noteChannelFailure("sms", err)
 			n.store.AddLog(LogEntry{Kind: KindSystem, Level: "warning", Actor: Tz("notify.notification"), Host: a.Hostname, Message: "短信发送失败: " + err.Error()})
 		} else {
 			sent = append(sent, "短信")
@@ -493,6 +554,7 @@ func (n *Notifier) pushChannels(cfg ServerConfig, a Alert, firing bool) {
 	if send("voicecall") && cfg.VoiceCall.Enabled && cfg.VoiceCall.AccessKey != "" {
 		if err := n.sendVoiceCall(cfg.VoiceCall, smsText); err != nil {
 			slog.Error("voice call send failed", "err", err)
+			noteChannelFailure("voicecall", err)
 			n.store.AddLog(LogEntry{Kind: KindSystem, Level: "warning", Actor: Tz("notify.notification"), Host: a.Hostname, Message: "电话通知失败: " + err.Error()})
 		} else {
 			sent = append(sent, "电话")
@@ -941,18 +1003,75 @@ func (n *Notifier) sendAliyunSMS(cfg SMSConfig, text string) error {
 	return nil
 }
 
-// sendVoiceCall sends an alert via cloud voice call (TTS) API.
+// voiceCallMaxCallees bounds how many numbers one alert dials: the calls run
+// one after another on the single delivery goroutine (8 s timeout each).
+const voiceCallMaxCallees = 10
+
+// voiceCallNumbers returns the distinct, non-empty callee numbers (an entry may
+// itself hold a comma/space separated list), capped at voiceCallMaxCallees.
+func voiceCallNumbers(in []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range in {
+		for _, num := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == '，' || r == ';' || r == ' ' || r == '\t' || r == '\n'
+		}) {
+			if num = strings.TrimSpace(num); num != "" && !seen[num] {
+				seen[num] = true
+				out = append(out, num)
+			}
+		}
+	}
+	if len(out) > voiceCallMaxCallees {
+		out = out[:voiceCallMaxCallees]
+	}
+	return out
+}
+
+// sendVoiceCall sends an alert via cloud voice call (TTS) API to every
+// configured callee.
+//
+// Every provider API (Aliyun SingleCallByTts, Huawei voice/tts, Tencent SendTts)
+// takes one callee per request, and the settings page asks for "多个号码逗号分隔" —
+// but only CalledNumbers[0] used to be dialled, so critical-alert phone
+// escalation never reached the second on-call person. Each number now gets its
+// own call; the result is an error only when no call went through (a partial
+// failure is logged, not treated as a dead channel).
 func (n *Notifier) sendVoiceCall(cfg VoiceCallConfig, text string) error {
+	var call func(VoiceCallConfig, string) error
 	switch cfg.Provider {
 	case "", "aliyun":
-		return n.sendAliyunVoiceCall(cfg, text)
+		call = n.sendAliyunVoiceCall
 	case "huawei":
-		return n.sendHuaweiVoiceCall(cfg, text)
+		call = n.sendHuaweiVoiceCall
 	case "tencent":
-		return n.sendTencentVoiceCall(cfg, text)
+		call = n.sendTencentVoiceCall
 	default:
 		return fmt.Errorf("voice call provider %s not yet implemented", cfg.Provider)
 	}
+	numbers := voiceCallNumbers(cfg.CalledNumbers)
+	if len(numbers) == 0 {
+		return fmt.Errorf("no called numbers configured")
+	}
+	var failed []string
+	okN := 0
+	for _, num := range numbers {
+		one := cfg
+		one.CalledNumbers = []string{num}
+		if err := call(one, text); err != nil {
+			failed = append(failed, maskPhone(num)+": "+err.Error())
+			continue
+		}
+		okN++
+	}
+	if okN == 0 {
+		return fmt.Errorf("%s", strings.Join(failed, "; "))
+	}
+	if len(failed) > 0 && n.store != nil {
+		n.store.AddLog(LogEntry{Kind: KindSystem, Level: "warning", Actor: Tz("notify.notification"),
+			Message: fmt.Sprintf("电话通知部分失败（%d/%d 个号码）：%s", len(failed), len(numbers), strings.Join(failed, "; "))})
+	}
+	return nil
 }
 
 // sendAliyunVoiceCall 使用阿里云 API 签名 V3（ACS3-HMAC-SHA256）发送语音通知。
@@ -1428,46 +1547,12 @@ func sendCustomWebhook(cfg CustomWebhookConfig, text string, a Alert, firing boo
 	if contentType == "" {
 		contentType = "application/json"
 	}
-
-	// Build body: use template if provided, otherwise default JSON
-	var body []byte
-	if cfg.BodyTemplate != "" {
-		tmpl, err := webhookTemplate(cfg.BodyTemplate)
-		if err != nil {
-			return fmt.Errorf("template parse error: %w", err)
-		}
-		data := map[string]any{
-			"Level":     a.Level,
-			"Type":      a.Type,
-			"Hostname":  a.Hostname,
-			"HostID":    a.HostID,
-			"IP":        a.IP,
-			"Message":   a.Message,
-			"Value":     a.Value,
-			"Timestamp": a.Timestamp,
-			"Firing":    firing,
-			"Text":      text,
-		}
-		var buf bytes.Buffer
-		if err := tmpl.Execute(&buf, data); err != nil {
-			return fmt.Errorf("template exec error: %w", err)
-		}
-		body = buf.Bytes()
-	} else {
-		body, _ = json.Marshal(map[string]any{
-			"text":      text,
-			"level":     a.Level,
-			"type":      a.Type,
-			"hostname":  a.Hostname,
-			"message":   a.Message,
-			"value":     a.Value,
-			"timestamp": a.Timestamp,
-			"firing":    firing,
-		})
+	body, err := customWebhookBody(cfg.BodyTemplate, contentType, text, a, firing)
+	if err != nil {
+		return err
 	}
 
 	var req *http.Request
-	var err error
 	if method == "GET" {
 		req, err = http.NewRequest("GET", cfg.URL, nil)
 	} else {
@@ -1501,6 +1586,56 @@ func sendCustomWebhook(cfg CustomWebhookConfig, text string, a Alert, firing boo
 	return nil
 }
 
+// customWebhookBody renders the custom webhook body: the user template when one
+// is configured, otherwise the default JSON document.
+func customWebhookBody(bodyTemplate, contentType, text string, a Alert, firing bool) ([]byte, error) {
+	var body []byte
+	if bodyTemplate != "" {
+		tmpl, err := webhookTemplate(bodyTemplate)
+		if err != nil {
+			return nil, fmt.Errorf("template parse error: %w", err)
+		}
+		// JSON bodies: string fields are pre-escaped so the documented template
+		// {"message":"{{.Message}}","host":"{{.Hostname}}"} stays valid JSON
+		// whatever the agent-reported hostname, check name or PromQL label holds
+		// (a quote used to break the payload or inject extra fields; {{.Text}}
+		// always has newlines). {{json .X}} renders a complete JSON value.
+		str := func(v string) any { return v }
+		if strings.Contains(strings.ToLower(contentType), "json") {
+			str = func(v string) any { return webhookJSONEscaped(jsonStringFragment(v)) }
+		}
+		data := map[string]any{
+			"Level":     str(a.Level),
+			"Type":      str(a.Type),
+			"Hostname":  str(a.Hostname),
+			"HostID":    str(a.HostID),
+			"IP":        str(a.IP),
+			"Message":   str(a.Message),
+			"Value":     a.Value,
+			"Timestamp": a.Timestamp,
+			"Firing":    firing,
+			"Text":      str(text),
+		}
+		var buf bytes.Buffer
+		if err := tmpl.Execute(&buf, data); err != nil {
+			return nil, fmt.Errorf("template exec error: %w", err)
+		}
+		body = buf.Bytes()
+	} else {
+		body, _ = json.Marshal(map[string]any{
+			"text":      text,
+			"level":     a.Level,
+			"type":      a.Type,
+			"hostname":  a.Hostname,
+			"message":   a.Message,
+			"value":     a.Value,
+			"timestamp": a.Timestamp,
+			"firing":    firing,
+		})
+	}
+	return body, nil
+}
+
 // notifyTplVarRe 匹配短信/语音模板参数里的 ${var} 占位。原来在每次发送时
 // regexp.MustCompile 一遍——告警风暴里就是每条通知编译一次正则。
 var notifyTplVarRe = regexp.MustCompile(`\$\{[^}]*\}`)
@@ -1513,10 +1648,42 @@ func webhookTemplate(text string) (*template.Template, error) {
 	if t, ok := webhookTemplateCache.Load(text); ok {
 		return t.(*template.Template), nil
 	}
-	t, err := template.New("webhook").Parse(text)
+	t, err := template.New("webhook").Funcs(template.FuncMap{"json": webhookJSONValue}).Parse(text)
 	if err != nil {
 		return nil, err
 	}
 	webhookTemplateCache.Store(text, t)
 	return t, nil
+}
+
+// webhookJSONEscaped is a string field already escaped for use inside a JSON
+// string literal (no surrounding quotes).
+type webhookJSONEscaped string
+
+// jsonStringFragment returns s escaped for a JSON string literal, without the
+// surrounding quotes (HTML characters are left as-is).
+func jsonStringFragment(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	out := strings.TrimSuffix(buf.String(), "\n")
+	if len(out) >= 2 {
+		out = out[1 : len(out)-1]
+	}
+	return out
+}
+
+// webhookJSONValue is the template function {{json .X}}: a complete JSON value.
+func webhookJSONValue(v any) (string, error) {
+	if s, ok := v.(webhookJSONEscaped); ok {
+		return `"` + string(s) + `"`, nil
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
 }

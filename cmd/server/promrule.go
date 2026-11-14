@@ -87,6 +87,7 @@ type ruleInstance struct {
 	fired     bool
 	labels    map[string]string
 	value     float64
+	name      string // rule name at fire time (the rule may be deleted before recovery)
 }
 
 type promRuleManager struct {
@@ -146,7 +147,7 @@ func (m *promRuleManager) evaluate() {
 				inst = &ruleInstance{firstSeen: now}
 				m.active[key] = inst
 			}
-			inst.labels, inst.value = s.Labels, s.Value
+			inst.labels, inst.value, inst.name = s.Labels, s.Value, r.Name
 			shouldFire := !inst.fired && now-inst.firstSeen >= int64(r.ForSec)
 			if shouldFire {
 				inst.fired = true
@@ -157,23 +158,46 @@ func (m *promRuleManager) evaluate() {
 			}
 		}
 	}
-	// 恢复：本轮已成功查询该规则、但某标签集不再出现 → 恢复并清理
+	m.reap(current, queried, byID, cfg)
+}
+
+// reap resolves and forgets rule instances that stopped firing.
+//
+// An instance is reaped when its rule was queried successfully this round and
+// its label set is gone, or when its rule was deleted / disabled / emptied — such
+// a rule is never queried again, so its instances used to be skipped forever:
+// their incidents stayed open, no recovery was sent and m.active leaked. Rules
+// whose query failed this round are left alone so a VM hiccup cannot fake a
+// recovery.
+func (m *promRuleManager) reap(current, queried map[string]bool, byID map[string]PromRule, cfg ServerConfig) {
+	type reaped struct {
+		rule   PromRule
+		labels map[string]string
+	}
+	var out []reaped
 	m.mu.Lock()
 	for key, inst := range m.active {
 		ruleID := key[:strings.IndexByte(key, 0)]
-		if current[key] || !queried[ruleID] {
+		if current[key] {
 			continue
 		}
-		wasFired := inst.fired
-		lbls := inst.labels
-		delete(m.active, key)
-		m.mu.Unlock()
-		if wasFired {
-			m.resolve(byID[ruleID], lbls, cfg)
+		r, exists := byID[ruleID]
+		gone := !exists || !r.Enabled || strings.TrimSpace(r.Expr) == ""
+		if !gone && !queried[ruleID] {
+			continue
 		}
-		m.mu.Lock()
+		if !exists {
+			r = PromRule{ID: ruleID, Name: inst.name}
+		}
+		if inst.fired {
+			out = append(out, reaped{rule: r, labels: inst.labels})
+		}
+		delete(m.active, key)
 	}
 	m.mu.Unlock()
+	for _, x := range out {
+		m.resolve(x.rule, x.labels, cfg)
+	}
 }
 
 func (m *promRuleManager) fire(r PromRule, s promSeries, cfg ServerConfig) {
@@ -208,10 +232,11 @@ func (m *promRuleManager) resolve(r PromRule, labels map[string]string, cfg Serv
 	m.store.AddLog(LogEntry{Kind: KindSystem, Level: "info", Actor: "指标告警", Host: host, Message: a.Message})
 	if cfg.AlertsEnabled {
 		m.notifier.enqueuePush(cfg, a, false)
-		// 闭环：按同一 alertKey 恢复对应 Incident（fire/resolve 的 HostID/Type/Scope 一致）。
-		if m.notifier.incidents != nil {
-			m.notifier.incidents.OnAlertTransition(a, alertKey(a), false)
-		}
+	}
+	// 闭环：按同一 alertKey 恢复对应 Incident（fire/resolve 的 HostID/Type/Scope 一致）。
+	// 恢复始终收口（即便告警通知已关闭），否则启用期间打开的事件会永远停在未决。
+	if m.notifier != nil && m.notifier.incidents != nil {
+		m.notifier.incidents.OnAlertTransition(a, alertKey(a), false)
 	}
 }
 

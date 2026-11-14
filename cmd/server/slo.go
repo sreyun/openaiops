@@ -427,7 +427,9 @@ func (m *sloManager) EvaluateAndAlert() {
 		return
 	}
 	now := time.Now().Unix()
-	for _, s := range m.cfg.SLOs() {
+	slos := m.cfg.SLOs()
+	m.retireInactiveSLOs(slos)
+	for _, s := range slos {
 		if !s.Enabled {
 			continue
 		}
@@ -467,7 +469,159 @@ func (m *sloManager) EvaluateAndAlert() {
 	}
 }
 
+// retireInactiveSLOs closes what a disabled or deleted SLO left behind.
+//
+// EvaluateAndAlert only visits enabled SLOs, so an SLO that was switched off (or
+// deleted) while burning kept its slo/ and slo-burn/ incidents open forever, its
+// burning flag kept being persisted, and its freeze window lingered until the TTL
+// ran out. Every burning flag or open incident key that still points at an SLO
+// which is no longer enabled is retired here.
+func (m *sloManager) retireInactiveSLOs(slos []SLO) {
+	if m == nil || m.incidents == nil {
+		return
+	}
+	names := make(map[string]string, len(slos))
+	active := make(map[string]bool, len(slos))
+	for _, s := range slos {
+		names[s.ID] = s.Name
+		if s.Enabled {
+			active[s.ID] = true
+		}
+	}
+	retire := map[string]bool{}
+	m.mu.Lock()
+	for id := range m.burning {
+		if !active[id] {
+			retire[id] = true
+		}
+	}
+	m.mu.Unlock()
+	for _, key := range m.incidents.openKeysWithPrefix("slo/", "slo-burn/") {
+		id := strings.TrimPrefix(strings.TrimPrefix(key, "slo-burn/"), "slo/")
+		if id != "" && !active[id] {
+			retire[id] = true
+		}
+	}
+	if m.cfg != nil {
+		for _, w := range m.cfg.ChangeWindows() {
+			if id := strings.TrimPrefix(w.ID, "slo-freeze-"); id != w.ID && id != "" && !active[id] {
+				retire[id] = true
+			}
+		}
+	}
+	for id := range retire {
+		name := names[id]
+		if name == "" {
+			name = id
+		}
+		m.forget(id, name)
+	}
+}
+
+// forget resolves an SLO's incidents, drops its burning state and removes the
+// freeze window it created. Used when the SLO is disabled or deleted.
+func (m *sloManager) forget(id, name string) {
+	id = strings.TrimSpace(id)
+	if m == nil || id == "" {
+		return
+	}
+	if name == "" {
+		name = id
+	}
+	m.mu.Lock()
+	delete(m.burning, id)
+	m.mu.Unlock()
+	if m.incidents != nil {
+		m.incidents.resolveByKey("slo/"+id, Tz("slo.incident_recovered", name))
+		m.incidents.resolveByKey("slo-burn/"+id, Tz("slo.burn_recovered", name))
+	}
+	if m.cfg != nil {
+		wid := "slo-freeze-" + id
+		for _, w := range m.cfg.ChangeWindows() {
+			if w.ID == wid {
+				_ = m.cfg.DeleteChangeWindow(wid)
+				break
+			}
+		}
+	}
+}
+
+// openKeysWithPrefix returns the dedup keys of open incidents that start with
+// any of the prefixes.
+func (m *incidentManager) openKeysWithPrefix(prefixes ...string) []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for key := range m.openByKey {
+		for _, p := range prefixes {
+			if strings.HasPrefix(key, p) {
+				out = append(out, key)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// sloScopeHostIDs returns the hosts an SLO measures: the metric host, the hosts
+// of the business system that owns the API endpoint, or the host of a process
+// check. Nil means the SLO is not bound to any host (platform level).
+func sloScopeHostIDs(cfg *ConfigStore, s SLO) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	switch s.SourceType {
+	case "metric":
+		add(s.HostID)
+	case "api":
+		if cfg == nil || strings.TrimSpace(s.APIID) == "" {
+			break
+		}
+		for _, sys := range cfg.APISystems() {
+			for _, ep := range sys.Endpoints {
+				if ep.ID == s.APIID {
+					for _, h := range sys.HostIDs {
+						add(h)
+					}
+				}
+			}
+		}
+	case "check":
+		if cfg == nil || strings.TrimSpace(s.CheckID) == "" {
+			break
+		}
+		for _, c := range cfg.Checks() {
+			// process 拨测的 target 是 "hostID/进程名"。
+			if c.ID == s.CheckID && c.Type == "process" {
+				if i := strings.IndexByte(c.Target, '/'); i > 0 {
+					add(c.Target[:i])
+				}
+			}
+		}
+	}
+	return out
+}
+
 // ensureSLOFreezeWindow upserts a temporary freeze ChangeWindow tied to the SLO.
+//
+// The window is scoped to the hosts the SLO measures (sloScopeHostIDs). It used
+// to carry no host and no category, which activeFreezeWindow treats as global:
+// one breaching host-bound SLO froze every host's remote high-risk operations,
+// playbooks and remediations, plus SQL change execution. Only SLOs that are not
+// bound to any host still produce a global freeze.
+//
+// While the SLO keeps breaching this runs on every evaluation tick; an unexpired
+// window with the same scope is left alone until it enters the last half of its
+// TTL, so the config is not rewritten (and saved) every minute.
 func (m *sloManager) ensureSLOFreezeWindow(s SLO, st SLOStatus) {
 	if m == nil || m.cfg == nil {
 		return
@@ -480,13 +634,43 @@ func (m *sloManager) ensureSLOFreezeWindow(s SLO, st SLOStatus) {
 	}
 	now := time.Now().Unix()
 	id := "slo-freeze-" + s.ID
+	hosts := sloScopeHostIDs(m.cfg, s)
+	for _, cur := range m.cfg.ChangeWindows() {
+		if cur.ID == id && cur.Freeze && cur.Recur == "" && len(cur.Categories) == 0 &&
+			sameNonEmptyStringSet(cur.HostIDs, hosts) && cur.End-now > ttlSec/2 {
+			return
+		}
+	}
 	w := ChangeWindow{
 		ID: id, Name: "SLO 错误预算冻结：" + s.Name,
-		Start: now, End: now + ttlSec, Freeze: true,
+		Start: now, End: now + ttlSec, Freeze: true, HostIDs: hosts,
 		Note:   fmt.Sprintf("自动创建：SLI=%.3f target=%.3f budget=%.2f%%", st.SLI, s.Target, st.ErrorBudget),
 		SLOIDs: []string{s.ID}, UpdatedAt: now,
 	}
 	_, _ = m.cfg.UpsertChangeWindow(w)
+}
+
+// sameNonEmptyStringSet reports whether a and b hold the same distinct non-empty values.
+func sameNonEmptyStringSet(a, b []string) bool {
+	set := func(list []string) map[string]bool {
+		out := map[string]bool{}
+		for _, v := range list {
+			if v = strings.TrimSpace(v); v != "" {
+				out[v] = true
+			}
+		}
+		return out
+	}
+	sa, sb := set(a), set(b)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for k := range sa {
+		if !sb[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // exportBurning / importBurning bridge the SLO burning state to PostgreSQL.

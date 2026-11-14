@@ -119,29 +119,39 @@ func atoiSafe(s string) (int, bool) {
 }
 
 // activeNow 判断静默规则的生效时段/星期此刻是否命中。
+//
+// 星期指的是**时段开始的那一天**：「周五 22:00-08:00」覆盖周五 22:00 到周六 08:00。
+// 跨天时段的凌晨段（cur < 结束时刻）属于前一天开始的那一段，要按前一天判定星期——
+// 原来一律按当天判定，结果静默了周五凌晨（本不该静默），却漏掉了周六凌晨。
 func (r SilenceRule) activeNow(now time.Time) bool {
-	if len(r.Weekdays) > 0 {
-		wd := int(now.Weekday()) // 0=Sunday
-		hit := false
-		for _, d := range r.Weekdays {
-			if d == wd {
-				hit = true
-				break
+	wd := int(now.Weekday()) // 0=Sunday
+	dayOK := func(d int) bool {
+		if len(r.Weekdays) == 0 {
+			return true
+		}
+		for _, x := range r.Weekdays {
+			if x == d {
+				return true
 			}
 		}
-		if !hit {
-			return false
-		}
+		return false
 	}
 	s, e := govHHMM(r.TimeStart), govHHMM(r.TimeEnd)
 	if s < 0 || e < 0 {
-		return true // 无有效时段=全天生效
+		return dayOK(wd) // 无有效时段=全天生效
 	}
 	cur := now.Hour()*60 + now.Minute()
 	if s <= e {
-		return cur >= s && cur < e
+		return dayOK(wd) && cur >= s && cur < e
 	}
-	return cur >= s || cur < e // 跨天，如 22:00-08:00
+	// 跨天，如 22:00-08:00
+	if cur >= s {
+		return dayOK(wd)
+	}
+	if cur < e {
+		return dayOK((wd + 6) % 7)
+	}
+	return false
 }
 
 // govSilenced 判断告警是否被某条静默规则命中（含生效时段）。返回命中的规则名。
@@ -184,13 +194,54 @@ func govRouteChannels(g AlertGovernance, a Alert) (sel map[string]bool, routed b
 		}
 		routed = true
 		for _, ch := range r.Channels {
-			sel[strings.ToLower(strings.TrimSpace(ch))] = true
+			sel[govChannelName(ch)] = true
 		}
 		if !r.Continue {
 			break
 		}
 	}
 	return sel, routed
+}
+
+// govKnownChannels are the channel names pushChannels delivers to.
+var govKnownChannels = map[string]bool{
+	"feishu": true, "dingtalk": true, "email": true, "webhook": true, "sms": true, "voicecall": true,
+}
+
+// govChannelName normalises a route channel name; "smtp" (the name the route
+// comment used to document) is an alias of "email".
+func govChannelName(ch string) string {
+	ch = strings.ToLower(strings.TrimSpace(ch))
+	if ch == "smtp" {
+		return "email"
+	}
+	return ch
+}
+
+// normalizeGovChannels keeps the known channel names of a route, normalised and
+// de-duplicated, in their original order.
+func normalizeGovChannels(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, ch := range in {
+		ch = govChannelName(ch)
+		if govKnownChannels[ch] && !seen[ch] {
+			seen[ch] = true
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+// govRouteChannelsUsable reports whether any channel a matching route selected
+// is actually configured — the same conditions pushChannels checks per channel.
+func govRouteChannelsUsable(cfg ServerConfig, sel map[string]bool) bool {
+	return (sel["feishu"] && cfg.Feishu.Enabled && cfg.Feishu.Webhook != "") ||
+		(sel["dingtalk"] && cfg.Dingtalk.Enabled && cfg.Dingtalk.Webhook != "") ||
+		(sel["email"] && cfg.SMTP.Enabled && cfg.SMTP.Host != "") ||
+		(sel["webhook"] && cfg.CustomWebhook.Enabled && cfg.CustomWebhook.URL != "") ||
+		(sel["sms"] && cfg.SMS.Enabled && cfg.SMS.AccessKey != "") ||
+		(sel["voicecall"] && cfg.VoiceCall.Enabled && cfg.VoiceCall.AccessKey != "")
 }
 
 // ---- ConfigStore 存取 ----

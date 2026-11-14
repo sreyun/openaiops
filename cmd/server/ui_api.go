@@ -181,7 +181,7 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	label := s.hostLabelForID(id)
 	ok := s.store.DeleteHost(id)
 	lastHistoryFallbackReason.Delete(id) // 主机没了，它的降级留痕也该走
-	_ = s.cfg.SetCategory(id, "") // drop override + folder assign for the removed host
+	_ = s.cfg.SetCategory(id, "")        // drop override + folder assign for the removed host
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "common.host_not_found")})
 		return
@@ -192,63 +192,17 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "host_id": id})
 }
 
+// handleAlerts: GET /api/v1/alerts — active alerts (real-time evaluation) plus
+// recently resolved history, filtered by the caller's host scope (collectAlerts).
+// Without ?limit the whole array is returned exactly as before; with ?limit the
+// server-side filter / sort / page contract of alerts_page.go applies (body is
+// still an array, counts travel in X-Total-Count / X-Alert-* headers).
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
-	// Active alerts from real-time evaluation (snapshot of current metric state)
-	hosts := s.filterHostsForUser(r, s.store.ListHosts())
-	alerts := Evaluate(hosts, s.cfg.Thresholds())
-	// Hyper-V 虚拟机告警并入实时列表（与 CPU/磁盘等一致地带上 Since/Status）
-	alerts = append(alerts, EvaluateHyperV(s.hv)...)
-	// SNMP 网络设备 + NetFlow 流量异常并入实时列表
-	alerts = append(alerts, EvaluateSNMP(s.snmp, s.cfg.Thresholds())...)
-	alerts = append(alerts, EvaluateNetFlow(s.nf, s.cfg.Thresholds())...)
-	since := s.notifier.ActiveSince()
-	states := s.store.AlertStates()
-	for i := range alerts {
-		if t, ok := since[alertKey(alerts[i])]; ok {
-			alerts[i].Since = t
-		}
-		alerts[i].Status = states[alertKey(alerts[i])]
+	alerts := s.collectAlerts(r)
+	if q, ok := parseAlertPageQuery(r); ok {
+		writeAlertPage(w, alerts, q)
+		return
 	}
-	alerts = append(alerts, s.checks.DownAlerts()...)
-	for i := range alerts {
-		if alerts[i].Status == "" {
-			if st, ok := states[alertKey(alerts[i])]; ok {
-				alerts[i].Status = st
-			}
-		}
-	}
-	if alerts == nil {
-		alerts = []Alert{}
-	}
-	// Append resolved alerts from persistent history so the alerts page shows
-	// both currently-firing and recently-recovered records.
-	showHistory := r.URL.Query().Get("history") == "true"
-	sevenDaysAgo := time.Now().Unix() - 7*86400
-	history := s.filterAlertRecordsForUser(r, s.store.AlertHistory(200, false))
-	for _, rec := range history {
-		// Skip records that are still active (already covered by Evaluate result)
-		if rec.ResolvedAt == 0 {
-			continue
-		}
-		// Without ?history=true, only include records resolved within the last 7 days
-		if !showHistory && rec.ResolvedAt < sevenDaysAgo {
-			continue
-		}
-		alerts = append(alerts, Alert{
-			HostID:    rec.HostID,
-			Hostname:  rec.Hostname,
-			IP:        rec.IP,
-			Level:     rec.Level,
-			Type:      rec.Type,
-			Scope:     rec.Scope,
-			Since:     rec.FiredAt,
-			Message:   rec.Message,
-			Value:     rec.Value,
-			Timestamp: rec.ResolvedAt,
-			Status:    "resolved",
-		})
-	}
-	alerts = s.filterAlertsForUser(r, alerts)
 	writeJSON(w, http.StatusOK, alerts)
 }
 

@@ -499,6 +499,8 @@ func (p *pgStore) migrateBootstrap() error {
 			created_at  TIMESTAMPTZ DEFAULT NOW(),
 			updated_at  TIMESTAMPTZ DEFAULT NOW()
 		);
+		-- 会话所有者（发起对话的账号）；旧会话为 NULL，仅管理员可见
+		ALTER TABLE hermes_sessions ADD COLUMN IF NOT EXISTS owner TEXT;
 		-- 告警历史持久化记录（触发时写入，恢复时更新 resolved_at）
 		CREATE TABLE IF NOT EXISTS alert_history (
 			id          BIGSERIAL PRIMARY KEY,
@@ -2569,8 +2571,16 @@ func (p *pgStore) saveSreyunSession(id int64, messages []byte, incidentID int64)
 	return newID, err
 }
 
-func (p *pgStore) listSreyunSessions(limit int) ([]map[string]any, error) {
-	rows, err := p.db.Query(`SELECT id,incident_id,status,created_at,updated_at,messages FROM hermes_sessions ORDER BY updated_at DESC LIMIT $1`, limit)
+// listSreyunSessionsFor lists recent sessions; a non-empty owner keeps only that
+// account's sessions (case-insensitive), empty lists every session (admins).
+func (p *pgStore) listSreyunSessionsFor(owner string, limit int) ([]map[string]any, error) {
+	var rows *sql.Rows
+	var err error
+	if owner = strings.TrimSpace(owner); owner != "" {
+		rows, err = p.db.Query(`SELECT id,incident_id,status,created_at,updated_at,messages FROM hermes_sessions WHERE lower(COALESCE(owner,''))=lower($2) ORDER BY updated_at DESC LIMIT $1`, limit, owner)
+	} else {
+		rows, err = p.db.Query(`SELECT id,incident_id,status,created_at,updated_at,messages FROM hermes_sessions ORDER BY updated_at DESC LIMIT $1`, limit)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -22,13 +22,29 @@ const dutyReportSystemPrompt = "你是 SRE 值班主管，正在给运维团队�
 
 // buildDutyReportContext 汇总当前运维态势为可读文本。notable=false 表示一切平静
 // （无未决事件 / 无 SLO 超标 / 无待审批修复 / 巡检无风险），定时任务据此跳过推送。
+// 这是全局口径（服务端每日定时任务用）；面向请求者的接口用 buildDutyReportContextFor。
 func (s *Server) buildDutyReportContext() (string, bool) {
+	return s.buildDutyReportContextFor(nil)
+}
+
+// buildDutyReportContextFor 按请求者的主机范围汇总态势（r 为 nil 时为全局口径）：
+// 受主机组/标签限制的账号只看到授权范围内的未决事件、SLO 与待审批修复，且不带
+// 全局 AI 巡检结论——那是全量主机的摘要。
+func (s *Server) buildDutyReportContextFor(r *http.Request) (string, bool) {
 	var b strings.Builder
 	notable := false
+	var can func(string) bool
+	if r != nil {
+		can = s.requestHostScope(r)
+	}
 
 	// 未决事件（open + acknowledged）
+	incs := s.incidents.List()
+	if r != nil {
+		incs = s.filterIncidentsForUser(r, incs)
+	}
 	var openIncs []Incident
-	for _, inc := range s.incidents.List() {
+	for _, inc := range incs {
 		if inc.Status != "resolved" {
 			openIncs = append(openIncs, inc)
 		}
@@ -51,7 +67,7 @@ func (s *Server) buildDutyReportContext() (string, bool) {
 	// SLO 燃尽
 	var breaching []SLOStatus
 	for _, st := range s.slos.Evaluate() {
-		if st.Enabled && st.Breaching {
+		if st.Enabled && st.Breaching && (can == nil || s.sloVisibleWith(can, st.SLO)) {
 			breaching = append(breaching, st)
 		}
 	}
@@ -66,7 +82,11 @@ func (s *Server) buildDutyReportContext() (string, bool) {
 
 	// 待审批自动修复
 	var pending []RemediationRun
-	for _, run := range s.remediation.Runs() {
+	runs := s.remediation.Runs()
+	if r != nil {
+		runs = s.filterRemediationRunsForUser(r, runs)
+	}
+	for _, run := range runs {
 		if run.Status == "pending_approval" {
 			pending = append(pending, run)
 		}
@@ -83,8 +103,8 @@ func (s *Server) buildDutyReportContext() (string, bool) {
 		}
 	}
 
-	// 最新 AI 巡检结论（Reports() 为最新在前）
-	if reports := s.ai.Reports(); len(reports) > 0 {
+	// 最新 AI 巡检结论（Reports() 为最新在前）；全量主机摘要，受限账号不带。
+	if reports := s.ai.Reports(); len(reports) > 0 && can == nil {
 		last := reports[0]
 		crit, warn := 0, 0
 		for _, f := range last.Findings {
@@ -162,38 +182,52 @@ func durationUntilNext(hh, mm int) time.Duration {
 func (s *Server) runDutyReportLoop() {
 	for {
 		time.Sleep(durationUntilNext(8, 0))
-		if c := s.cfg.AIConfig(); !c.Enabled {
-			continue
-		}
+		s.dutyReportTick(time.Now())
+	}
+}
+
+// dutyReportTick 是每日 08:00 的一轮：值班晨报（需 AI，态势平静或 AI 失败时不推送），
+// 以及每周一的 SRE 效果周报与黄金集评测。
+//
+// 周报不依赖 AI，评测只依赖 AI 已启用；两者此前排在晨报的「平静/失败即 continue」之后，
+// 于是平静的周一、AI 一次瞬时报错或 AI 未启用都会让整周的周报与评测悄悄缺席，
+// 「验证通过率」的历史就此断档。现在三者各自独立判定。
+func (s *Server) dutyReportTick(now time.Time) {
+	aiEnabled := s.cfg.AIConfig().Enabled
+	if aiEnabled {
 		report, notable, err := s.generateDutyReport()
-		if err != nil || !notable || strings.TrimSpace(report) == "" {
-			continue // 平静或失败：不推送
+		if err == nil && notable && strings.TrimSpace(report) != "" {
+			s.messages.push("ai", "info", "☕ 值班早报", trimLine(report, 400), "sre", "")
+			if s.shouldRememberUnverifiedAIOutput() {
+				go s.rememberAI("duty_report", "duty:daily", report)
+			}
 		}
-		s.messages.push("ai", "info", "☕ 值班早报", trimLine(report, 400), "sre", "")
+	}
+	if now.Weekday() != time.Monday {
+		return
+	}
+	// 每周一追加一份 SRE 效果周报，量化“AI 闭环 / 采纳 / 验证”等可证明价值。
+	if weekly, ok := s.buildWeeklyEffectReport(); ok {
+		s.messages.push("ai", "info", "📊 本周 SRE 效果周报", trimLine(weekly, 400), "sre", "")
 		if s.shouldRememberUnverifiedAIOutput() {
-			go s.rememberAI("duty_report", "duty:daily", report)
+			go s.rememberAI("weekly_effect", "effect:weekly", weekly)
 		}
-		// 每周一追加一份 SRE 效果周报，量化“AI 闭环 / 采纳 / 验证”等可证明价值。
-		if time.Now().Weekday() == time.Monday {
-			if weekly, ok := s.buildWeeklyEffectReport(); ok {
-				s.messages.push("ai", "info", "📊 本周 SRE 效果周报", trimLine(weekly, 400), "sre", "")
-				if s.shouldRememberUnverifiedAIOutput() {
-					go s.rememberAI("weekly_effect", "effect:weekly", weekly)
-				}
-			}
-			// 周一同步跑一次在线评测黄金集，把「验证通过率」从自证变成对照 ground truth 的他证。
-			if evalSum, err := s.runWeeklyEval(); err != nil {
-				slog.Warn("ai.eval weekly failed", "err", err)
-			} else if evalSum.CaseCount > 0 {
-				slog.Info("ai.eval weekly", "run", evalSum.RunID, "pass_rate", evalSum.PassRate, "cases", evalSum.CaseCount)
-			}
-		}
+	}
+	// 周一同步跑一次在线评测黄金集，把「验证通过率」从自证变成对照 ground truth 的他证。
+	if !aiEnabled {
+		return
+	}
+	if evalSum, err := s.runWeeklyEval(); err != nil {
+		slog.Warn("ai.eval weekly failed", "err", err)
+	} else if evalSum.CaseCount > 0 {
+		slog.Info("ai.eval weekly", "run", evalSum.RunID, "pass_rate", evalSum.PassRate, "cases", evalSum.CaseCount)
 	}
 }
 
 // handleDutyContext 返回当前运维态势汇总，供前端「生成值班晨报」按钮走 /ai/assist 流式生成。
+// 按请求者的主机范围汇总（受限账号看不到范围外的事件 / 待审批修复 / 全局巡检结论）。
 // GET /api/v1/ai/duty-context
 func (s *Server) handleDutyContext(w http.ResponseWriter, r *http.Request) {
-	ctx, notable := s.buildDutyReportContext()
+	ctx, notable := s.buildDutyReportContextFor(r)
 	writeJSON(w, http.StatusOK, map[string]any{"context": ctx, "notable": notable})
 }

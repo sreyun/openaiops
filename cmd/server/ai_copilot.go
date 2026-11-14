@@ -12,7 +12,7 @@ import (
 // On-call Copilot workspace (Wave 3 minimal surface).
 // GET /api/v1/ai/copilot/context
 func (s *Server) handleAICopilotContext(w http.ResponseWriter, r *http.Request) {
-	duty, notable := s.buildDutyReportContext()
+	duty, notable := s.buildDutyReportContextFor(r)
 
 	var open []map[string]any
 	// 这段上下文会直接进 AI 对话：不过滤就等于把范围外主机的事件标题、主机名喂给
@@ -32,7 +32,7 @@ func (s *Server) handleAICopilotContext(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var pendingRem []map[string]any
-	for _, run := range s.remediation.Runs() {
+	for _, run := range s.filterRemediationRunsForUser(r, s.remediation.Runs()) {
 		if run.Status != "pending_approval" {
 			continue
 		}
