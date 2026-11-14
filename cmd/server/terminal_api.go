@@ -19,6 +19,10 @@ func (s *Server) handleTerminalReplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sid := r.PathValue("id")
+	if !validSessionID(sid) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "terminal.session_not_found")})
+		return
+	}
 	hostID, ok := s.term.sessionHostID(sid)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "terminal.session_not_found")})
@@ -57,6 +61,9 @@ func (s *Server) handleTerminalObserve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.requireHostAccess(w, r, live.hostID) {
+		return
+	}
+	if !s.wsOriginAllowed(w, r) {
 		return
 	}
 	obs, ok := s.term.addObserver(sid)

@@ -12,17 +12,58 @@ import (
 type sensRule struct {
 	label string
 	re    *regexp.Regexp
+	// valid 可选：对每个正则命中再做一次校验（Go regexp 没有 lookahead，
+	// "至少含一个数字"之类的约束只能放在这里）。
+	valid func(match string) bool
+}
+
+// llmKeyPrefixRE 去掉 OpenAI/Anthropic 等密钥的已知前缀，剩下的才是随机密钥体。
+var llmKeyPrefixRE = regexp.MustCompile(`^sk-(?:proj-|ant-(?:api\d+-|admin\d+-)?|svcacct-|admin-)?`)
+
+// looksLikeLLMKey 校验 "sk-…" 命中确实像随机密钥：密钥体 ≥20 位且同时含字母与数字。
+// 真实密钥是 base62 随机串，几十位里不含数字的概率可以忽略；而 "task-scheduler-…"、
+// "risk-assessment-…" 这类连字符单词恰恰全是字母。
+func looksLikeLLMKey(m string) bool {
+	body := llmKeyPrefixRE.ReplaceAllString(m, "")
+	if len(body) < 20 {
+		return false
+	}
+	hasDigit, hasLetter := false, false
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasLetter = true
+		}
+	}
+	return hasDigit && hasLetter
 }
 
 // sensitiveRules 内置敏感数据正则（保守，尽量少误报）。Go regexp 无 lookaround，用 \b 定边界。
 var sensitiveRules = []sensRule{
-	{"LLM/OpenAI 密钥", regexp.MustCompile(`sk-[A-Za-z0-9_\-]{20,}`)},
-	{"AWS AccessKey", regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
-	{"私钥", regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)},
-	{"JWT", regexp.MustCompile(`eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}`)},
-	{"身份证号", regexp.MustCompile(`\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx]\b`)},
-	{"手机号", regexp.MustCompile(`\b1[3-9]\d{9}\b`)},
-	{"凭据字段", regexp.MustCompile(`(?i)"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"\s*:\s*"[^"]{3,}"`)},
+	// \b 让 "task-"、"disk-"、"flask-" 里的 "sk-" 不再命中（前面是字母，不构成词边界）。
+	{label: "LLM/OpenAI 密钥", re: regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{20,}`), valid: looksLikeLLMKey},
+	{label: "AWS AccessKey", re: regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
+	{label: "私钥", re: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)},
+	{label: "JWT", re: regexp.MustCompile(`eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}`)},
+	{label: "身份证号", re: regexp.MustCompile(`\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx]\b`)},
+	{label: "手机号", re: regexp.MustCompile(`\b1[3-9]\d{9}\b`)},
+	{label: "凭据字段", re: regexp.MustCompile(`(?i)"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"\s*:\s*"[^"]{3,}"`)},
+}
+
+// sensRuleMatches 报告规则是否命中 text（有 valid 时至少一个命中通过校验）。
+func sensRuleMatches(r sensRule, text string) bool {
+	if r.valid == nil {
+		return r.re.MatchString(text)
+	}
+	for _, m := range r.re.FindAllString(text, -1) {
+		if r.valid(m) {
+			return true
+		}
+	}
+	return false
 }
 
 // scanSensitive 扫描文本，返回命中的敏感类别标签(去重)。keywords 为用户自定义敏感词(大小写不敏感子串)。
@@ -39,7 +80,7 @@ func scanSensitive(text string, keywords []string) []string {
 		}
 	}
 	for _, r := range sensitiveRules {
-		if r.re.MatchString(text) {
+		if sensRuleMatches(r, text) {
 			add(r.label)
 		}
 	}

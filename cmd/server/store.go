@@ -800,7 +800,9 @@ func (s *Store) appendLog(e LogEntry) {
 		go s.pg.appendAudit(e)
 	}
 	if s.onAudit != nil {
-		go s.onAudit(e)
+		// Called inline (under s.mu) so export order matches log order: the hook
+		// (Server.exportAuditEntry) is a non-blocking, lock-free queue push.
+		s.onAudit(e)
 	}
 }
 

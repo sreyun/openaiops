@@ -356,17 +356,19 @@ func TestPasswordPolicy(t *testing.T) {
 }
 
 func TestRecordingPersistence(t *testing.T) {
+	// 真实会话 id 都是 termID() 生成的 24 位十六进制；录像读取只接受这种格式。
+	const recSessID = "0123456789abcdef01234567"
 	dir := t.TempDir()
 	m := newTermManager()
 	m.recDir = dir
 	arch := termArchive{
-		info:      termSessionInfo{ID: "sess1", Hostname: "web-01", Operator: "alice", Frames: 2},
+		info:      termSessionInfo{ID: recSessID, Hostname: "web-01", Operator: "alice", Frames: 2},
 		recording: []termRecordFrame{{Ts: 1, Type: "output", Data: "aGk="}, {Ts: 2, Type: "input", Data: "eA=="}},
 	}
 	m.persistRecording(arch)
 
 	// Read the frames straight back from the file.
-	if got := m.readRecordingFile("sess1"); len(got) != 2 {
+	if got := m.readRecordingFile(recSessID); len(got) != 2 {
 		t.Fatalf("readRecordingFile: expected 2 frames, got %d", len(got))
 	}
 
@@ -375,7 +377,7 @@ func TestRecordingPersistence(t *testing.T) {
 	m2.loadRecordings(dir)
 	var found *termSessionInfo
 	for _, s := range m2.listSessions() {
-		if s.ID == "sess1" {
+		if s.ID == recSessID {
 			cp := s
 			found = &cp
 		}
@@ -387,7 +389,7 @@ func TestRecordingPersistence(t *testing.T) {
 		t.Errorf("restored session info wrong: frames=%d active=%v", found.Frames, found.Active)
 	}
 	// ...and replay reads the frames lazily from the file.
-	if got := m2.getRecording("sess1"); len(got) != 2 {
+	if got := m2.getRecording(recSessID); len(got) != 2 {
 		t.Fatalf("getRecording after restart should read 2 frames from file, got %d", len(got))
 	}
 	// Unknown session → nil (no panic).

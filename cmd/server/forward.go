@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -246,10 +247,26 @@ type forwardManager struct {
 	sessions        map[string]*forwardSession
 	waiters         map[string]chan forwardWaitInfo // hostID -> a waiting agent poll
 	pendingSessions map[string][]forwardWaitInfo    // v5.2.5: queued for agents between polls
+	lastWaitAt      map[string]time.Time            // hostID -> last time the agent entered forward/wait
+	startedAt       time.Time                       // grace baseline for lastWaitAt right after start
 	connCounts      map[string]*fwdCounter          // per-rule / per-http-proxy 活跃+累计连接数
 	stats           forwardStats                    // P3: aggregate metrics
 	cfg             *ConfigStore                    // config reference for port range
+
+	// persistMu orders rule persistence (a full config save, possibly to PG) without
+	// holding mu: forwarding paths (createSession, agent rx/tx lookups) only take mu,
+	// so a slow save must never sit inside it. Lock order is persistMu → mu.
+	persistMu sync.Mutex
 }
+
+// forwardPendingCap bounds the per-host queue of sessions waiting for the agent's
+// next poll. Entries are purged when their session ends; the cap is a backstop.
+const forwardPendingCap = 64
+
+// forwardAgentPollStale: an agent that has not entered forward/wait for this long
+// is not polling (it re-polls every ≤25s), so new sessions fail fast with a
+// diagnosis instead of queueing until the 10s attach watchdog.
+const forwardAgentPollStale = 90 * time.Second
 
 func newForwardManager(cfg *ConfigStore) *forwardManager {
 	fm := &forwardManager{
@@ -257,6 +274,8 @@ func newForwardManager(cfg *ConfigStore) *forwardManager {
 		sessions:        map[string]*forwardSession{},
 		waiters:         map[string]chan forwardWaitInfo{},
 		pendingSessions: map[string][]forwardWaitInfo{},
+		lastWaitAt:      map[string]time.Time{},
+		startedAt:       time.Now(),
 		connCounts:      map[string]*fwdCounter{},
 		cfg:             cfg,
 	}
@@ -499,23 +518,70 @@ func (m *forwardManager) removeSession(id string) {
 			}
 		}
 		m.stats.decActive()
+		// Same as termManager.remove: a recovering agent must never pick up a
+		// session that already ended (it would dial the target for nothing).
+		m.dropPendingLocked(sess.hostID, id)
 	}
 	m.mu.Unlock()
-	_ = sess
+}
+
+// dropPendingLocked removes sessionID from hostID's pending queue. Caller holds m.mu.
+func (m *forwardManager) dropPendingLocked(hostID, sessionID string) {
+	q := m.pendingSessions[hostID]
+	if len(q) == 0 {
+		return
+	}
+	kept := q[:0]
+	for _, info := range q {
+		if info.sessionID != sessionID {
+			kept = append(kept, info)
+		}
+	}
+	if len(kept) == 0 {
+		delete(m.pendingSessions, hostID)
+		return
+	}
+	m.pendingSessions[hostID] = kept
+}
+
+// queuePendingLocked appends info to hostID's pending queue, dropping the oldest
+// entries beyond forwardPendingCap. Caller holds m.mu.
+func (m *forwardManager) queuePendingLocked(hostID string, info forwardWaitInfo) {
+	q := append(m.pendingSessions[hostID], info)
+	if len(q) > forwardPendingCap {
+		q = append([]forwardWaitInfo(nil), q[len(q)-forwardPendingCap:]...)
+	}
+	m.pendingSessions[hostID] = q
+}
+
+// agentPollingLocked reports whether hostID's agent has polled forward/wait
+// recently. Right after server start nobody has polled yet, so startedAt is the
+// baseline (agents reconnect within seconds). Caller holds m.mu.
+func (m *forwardManager) agentPollingLocked(hostID string) bool {
+	last := m.lastWaitAt[hostID]
+	if last.IsZero() {
+		last = m.startedAt
+	}
+	return time.Since(last) < forwardAgentPollStale
 }
 
 // notifyAgent hands a new forward session to the agent currently long-polling
-// for hostID. If no active waiter exists, the notification is queued in
-// pendingSessions so the agent can pick it up on its next poll cycle —
-// eliminating the race where the agent is between polls and the notification
-// is silently dropped (causing 502).
+// for hostID. If no active waiter exists but the agent polled recently, the
+// notification is queued in pendingSessions so the agent picks it up on its next
+// poll cycle — eliminating the race where the agent is between polls and the
+// notification is silently dropped (causing 502). Returns false when the agent
+// is clearly not polling, so callers can report agentOfflineReason right away.
 func (m *forwardManager) notifyAgent(hostID string, info forwardWaitInfo) bool {
 	m.mu.Lock()
 	w := m.waiters[hostID]
 	delete(m.waiters, hostID)
 	if w == nil {
+		if !m.agentPollingLocked(hostID) {
+			m.mu.Unlock()
+			return false
+		}
 		// No active waiter — queue for next poll (same pattern as termManager)
-		m.pendingSessions[hostID] = append(m.pendingSessions[hostID], info)
+		m.queuePendingLocked(hostID, info)
 		m.mu.Unlock()
 		return true
 	}
@@ -526,7 +592,7 @@ func (m *forwardManager) notifyAgent(hostID string, info forwardWaitInfo) bool {
 	default:
 		// Waiter channel full — queue instead of dropping
 		m.mu.Lock()
-		m.pendingSessions[hostID] = append(m.pendingSessions[hostID], info)
+		m.queuePendingLocked(hostID, info)
 		m.mu.Unlock()
 		return true
 	}
@@ -557,8 +623,32 @@ func (m *forwardManager) registerWaiter(hostID string) chan forwardWaitInfo {
 	ch := make(chan forwardWaitInfo, 1)
 	m.mu.Lock()
 	m.waiters[hostID] = ch
+	m.lastWaitAt[hostID] = time.Now()
 	m.mu.Unlock()
 	return ch
+}
+
+// takePending pops the first still-live pending session for hostID, discarding
+// entries whose session already ended. It also counts as a poll (lastWaitAt).
+func (m *forwardManager) takePending(hostID string) (forwardWaitInfo, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastWaitAt[hostID] = time.Now()
+	q := m.pendingSessions[hostID]
+	for len(q) > 0 {
+		info := q[0]
+		q = q[1:]
+		if _, live := m.sessions[info.sessionID]; live {
+			if len(q) == 0 {
+				delete(m.pendingSessions, hostID)
+			} else {
+				m.pendingSessions[hostID] = q
+			}
+			return info, true
+		}
+	}
+	delete(m.pendingSessions, hostID)
+	return forwardWaitInfo{}, false
 }
 
 func (m *forwardManager) unregisterWaiter(hostID string, ch chan forwardWaitInfo) {
@@ -673,9 +763,49 @@ func (m *forwardManager) createRule(hostID, hostname string, targetPort, localPo
 	m.mu.Lock()
 	m.rules[r.id] = r
 	m.mu.Unlock()
-	// Persist to config (PostgreSQL)
-	_ = m.cfg.AddForwardRule(persistedFromRule(r))
+	// Persist to config (PostgreSQL) — outside mu, ordered by persistMu, with the
+	// rule's state as of now (a toggle racing the create is not lost).
+	m.persistMu.Lock()
+	m.mu.Lock()
+	cur, still := m.rules[r.id]
+	var snap PersistedForwardRule
+	if still {
+		snap = persistedFromRule(cur)
+	}
+	m.mu.Unlock()
+	if still {
+		_ = m.cfg.AddForwardRule(snap)
+	}
+	m.persistMu.Unlock()
 	return r, nil
+}
+
+// persistRules writes the current in-memory state of the given rules to config
+// with a single save. It never holds mu during the save (see persistMu); rules
+// removed meanwhile are skipped (removeRule persists the deletion itself).
+func (m *forwardManager) persistRules(ids ...string) {
+	if len(ids) == 0 || m.cfg == nil {
+		return
+	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	m.mu.Lock()
+	snaps := make([]PersistedForwardRule, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if r := m.rules[id]; r != nil {
+			snaps = append(snaps, persistedFromRule(r))
+		}
+	}
+	m.mu.Unlock()
+	if len(snaps) == 0 {
+		return
+	}
+	_ = m.cfg.UpdateForwardRules(snaps)
 }
 
 // serveRule 按协议分发到 TCP 监听循环或 UDP 报文循环。
@@ -703,8 +833,27 @@ func (m *forwardManager) groupRuleIDs(gid string) []string {
 	return ids
 }
 
+// errForwardWhitelistRequired marks a rebind refused by the source-IP whitelist
+// gate (non-loopback listen address without an allowlist). Callers roll back the
+// enable so a rule is never left "enabled" while refused.
+var errForwardWhitelistRequired = errors.New("forward whitelist required")
+
+// forwardGateError carries the human-readable gate message while matching
+// errForwardWhitelistRequired via errors.Is.
+type forwardGateError struct{ msg string }
+
+func (e *forwardGateError) Error() string        { return e.msg }
+func (e *forwardGateError) Is(target error) bool { return target == errForwardWhitelistRequired }
+
 // rebindRuleListener 按协议为一条已停用规则重建监听器并启动 serve（重新启用时用）。
+//
+// 所有重建监听的路径（单条启停 / 整组启停 / 编辑）都经过这里，因此白名单闸门放在这里：
+// 非本机监听地址没有源 IP 白名单时一律拒绝绑定（restoreRules 对这种规则也拒绝恢复），
+// 否则整组启用就能把一条遗留的 0.0.0.0 规则变成无鉴权的裸隧道。
 func (s *Server) rebindRuleListener(rule *forwardRule) error {
+	if err := ruleWhitelistOKForListen(rule); err != nil {
+		return &forwardGateError{msg: err.Error()}
+	}
 	if rule.protocol == "udp" {
 		pc, err := net.ListenPacket("udp", rule.listenAddr)
 		if err != nil {
@@ -727,6 +876,13 @@ func (s *Server) rebindRuleListener(rule *forwardRule) error {
 	return nil
 }
 
+// ruleBound reports whether the rule currently owns a listener / packet conn.
+func (m *forwardManager) ruleBound(r *forwardRule) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return r.listener != nil || r.packetConn != nil
+}
+
 func (m *forwardManager) getRule(id string) *forwardRule {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -747,6 +903,7 @@ func (m *forwardManager) removeRule(id string) bool {
 			sess.closeWith(Tz("log.forward_reason_eof"))
 			delete(m.sessions, sid)
 			m.stats.decActive()
+			m.dropPendingLocked(sess.hostID, sid)
 		}
 	}
 	m.mu.Unlock()
@@ -757,23 +914,38 @@ func (m *forwardManager) removeRule(id string) bool {
 		_ = r.packetConn.Close()
 	}
 	// Persist deletion to config (PostgreSQL)
+	m.persistMu.Lock()
 	_ = m.cfg.DeleteForwardRule(id)
+	m.persistMu.Unlock()
 	return true
 }
 
 // toggleRule enables or disables a forwarding rule.
 // When disabled, the listener is stopped but the rule config is preserved.
 // When enabled with a nil listener, the caller must re-create the listener
-// and call serveForwardListener.
+// (rebindRuleListener). The config save happens after mu is released.
 func (m *forwardManager) toggleRule(id string, enable bool) (*forwardRule, error) {
+	r, changed, err := m.setRuleEnabled(id, enable)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		m.persistRules(id)
+	}
+	return r, nil
+}
+
+// setRuleEnabled is toggleRule without persistence (group operations persist
+// once for the whole batch). Reports whether the state actually changed.
+func (m *forwardManager) setRuleEnabled(id string, enable bool) (*forwardRule, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.rules[id]
 	if !ok {
-		return nil, fmt.Errorf("rule not found")
+		return nil, false, fmt.Errorf("rule not found")
 	}
 	if r.enabled == enable {
-		return r, nil // already in desired state
+		return r, false, nil // already in desired state
 	}
 	r.enabled = enable
 	// v5.4.1: actually stop the listener when disabling, so TCP connections
@@ -794,12 +966,11 @@ func (m *forwardManager) toggleRule(id string, enable bool) (*forwardRule, error
 				sess.closeWith(Tz("log.forward_reason_eof"))
 				delete(m.sessions, sid)
 				m.stats.decActive()
+				m.dropPendingLocked(sess.hostID, sid)
 			}
 		}
 	}
-	// Persist toggle to config (PostgreSQL)
-	_ = m.cfg.ToggleForwardRule(id, enable)
-	return r, nil
+	return r, true, nil
 }
 
 // updateRule modifies host_id, hostname, target_port and local_port of an existing rule.
@@ -811,6 +982,17 @@ func (m *forwardManager) toggleRule(id string, enable bool) (*forwardRule, error
 // reflected in listenAddr. The caller must re-create the listener and restart
 // serveForwardListener.
 func (m *forwardManager) updateRule(id, hostID, hostname string, targetPort, localPort int, remoteTarget string, setRemoteTarget bool) (*forwardRule, error) {
+	r, err := m.updateRuleMem(id, hostID, hostname, targetPort, localPort, remoteTarget, setRemoteTarget)
+	if err != nil {
+		return nil, err
+	}
+	// Persist update to config (PostgreSQL) — after mu is released.
+	m.persistRules(id)
+	return r, nil
+}
+
+// updateRuleMem applies updateRule's changes in memory only (no config save).
+func (m *forwardManager) updateRuleMem(id, hostID, hostname string, targetPort, localPort int, remoteTarget string, setRemoteTarget bool) (*forwardRule, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.rules[id]
@@ -843,8 +1025,6 @@ func (m *forwardManager) updateRule(id, hostID, hostname string, targetPort, loc
 			r.listenAddr = net.JoinHostPort(host, strconv.Itoa(localPort))
 		}
 	}
-	// Persist update to config (PostgreSQL)
-	_ = m.cfg.UpdateForwardRule(id, persistedFromRule(r))
 	return r, nil
 }
 
@@ -880,7 +1060,7 @@ func (m *forwardManager) updateRuleWhitelist(id string, enabled bool, list []str
 	}
 	r.setWhitelist(enabled, list)
 	m.mu.Unlock()
-	_ = m.cfg.UpdateForwardRule(id, persistedFromRule(r))
+	m.persistRules(id)
 	return r, nil
 }
 
@@ -1418,15 +1598,12 @@ func (s *Server) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	// Also skip the original Content-Length header to avoid duplicates.
 	fmt.Fprintf(&reqBuf, "Content-Length: %d\r\n", len(bodyBytes))
 	// P2: copy all headers EXCEPT hop-by-hop, Host, and Content-Length
-	// (v5.2.5: skip Host; v5.2.9: skip Content-Length — we already set it)
-	for k, vs := range r.Header {
-		if hopByHopHeaders[k] || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") {
-			continue
-		}
-		for _, v := range vs {
-			fmt.Fprintf(&reqBuf, "%s: %s\r\n", k, v)
-		}
-	}
+	// (v5.2.5: skip Host; v5.2.9: skip Content-Length — we already set it).
+	// The platform's own session / proxy-token cookies and relay secret are
+	// stripped: the upstream must never see the operator's credentials.
+	writeProxyRequestHeaders(&reqBuf, r.Header, func(k string) bool {
+		return hopByHopHeaders[k] || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length")
+	})
 	// add forwarding headers
 	fmt.Fprintf(&reqBuf, "X-Forwarded-For: %s\r\n", s.clientIP(r))
 	fmt.Fprintf(&reqBuf, "X-Forwarded-Proto: %s\r\n", schemeOf(r))
@@ -1545,16 +1722,11 @@ readResponse:
 				}
 				if canRewrite {
 					decoded = injectBaseTag(decoded, "/proxy/"+hostID+"/"+strconv.Itoa(port)+"/")
-					for k, vs := range resp.Header {
-						// body length changed and it is now uncompressed, so drop
-						// the upstream Content-Length / Content-Encoding.
-						if hopByHopHeaders[k] || k == "Content-Length" || k == "Content-Encoding" {
-							continue
-						}
-						for _, v := range vs {
-							w.Header().Add(k, v)
-						}
-					}
+					// body length changed and it is now uncompressed, so drop
+					// the upstream Content-Length / Content-Encoding.
+					copyProxyResponseHeaders(w.Header(), resp.Header, func(k string) bool {
+						return hopByHopHeaders[k] || k == "Content-Length" || k == "Content-Encoding"
+					})
 					w.Header().Set("Content-Length", strconv.Itoa(len(decoded)))
 					w.WriteHeader(resp.StatusCode)
 					n, _ := w.Write(decoded)
@@ -1565,14 +1737,7 @@ readResponse:
 					return
 				}
 				// Encoding we can't decode (br/deflate): relay verbatim, no rewrite.
-				for k, vs := range resp.Header {
-					if hopByHopHeaders[k] {
-						continue
-					}
-					for _, v := range vs {
-						w.Header().Add(k, v)
-					}
-				}
+				copyProxyResponseHeaders(w.Header(), resp.Header, func(k string) bool { return hopByHopHeaders[k] })
 				w.WriteHeader(resp.StatusCode)
 				n, _ := w.Write(body)
 				s.forward.stats.addBytes(int64(n))
@@ -1584,14 +1749,8 @@ readResponse:
 			// empty/HEAD body or read error: fall through to verbatim relay.
 		}
 
-		for k, vs := range resp.Header {
-			if hopByHopHeaders[k] {
-				continue // P2: strip hop-by-hop from response too
-			}
-			for _, v := range vs {
-				w.Header().Add(k, v)
-			}
-		}
+		// P2: strip hop-by-hop from response too
+		copyProxyResponseHeaders(w.Header(), resp.Header, func(k string) bool { return hopByHopHeaders[k] })
 		w.WriteHeader(resp.StatusCode)
 		n, _ := io.Copy(w, resp.Body)
 		s.forward.stats.addBytes(n)
@@ -1679,12 +1838,9 @@ func (s *Server) handleWSProxy(w http.ResponseWriter, r *http.Request, hostID, h
 	}
 	fmt.Fprintf(&reqBuf, "%s %s HTTP/1.1\r\n", r.Method, path)
 	fmt.Fprintf(&reqBuf, "Host: localhost:%d\r\n", port)
-	for k, vs := range r.Header {
-		// Forward all headers including Upgrade, Connection, Sec-WebSocket-*
-		for _, v := range vs {
-			fmt.Fprintf(&reqBuf, "%s: %s\r\n", k, v)
-		}
-	}
+	// Forward all headers including Upgrade, Connection, Sec-WebSocket-* —
+	// except the platform's own cookies / relay secret.
+	writeProxyRequestHeaders(&reqBuf, r.Header, nil)
 	reqBuf.WriteString("\r\n")
 
 	// Send the upgrade request through the tunnel
@@ -1755,14 +1911,23 @@ func (s *Server) handleWSProxy(w http.ResponseWriter, r *http.Request, hostID, h
 		}
 	}()
 
-	// agent → client
+	// agent → client. The upstream's handshake response head passes through
+	// upstreamHeadFilter so it cannot set the platform's own cookies.
 	go func() {
 		defer func() { done <- struct{}{} }()
+		var head upstreamHeadFilter
 		for {
 			select {
 			case b := <-sess.toUser:
 				sess.touch()
-				if _, err := clientConn.Write(b); err != nil {
+				out, ferr := head.feed(b)
+				if ferr != nil {
+					return
+				}
+				if len(out) == 0 {
+					continue
+				}
+				if _, err := clientConn.Write(out); err != nil {
 					return
 				}
 			case <-sess.done:
@@ -1797,16 +1962,9 @@ func (s *Server) handleAgentForwardWait(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.host_required")})
 		return
 	}
-	// v5.2.5: Check pending sessions first (same pattern as terminal)
-	s.forward.mu.Lock()
-	if pending := s.forward.pendingSessions[host]; len(pending) > 0 {
-		info := pending[0]
-		if len(pending) == 1 {
-			delete(s.forward.pendingSessions, host)
-		} else {
-			s.forward.pendingSessions[host] = pending[1:]
-		}
-		s.forward.mu.Unlock()
+	// v5.2.5: Check pending sessions first (same pattern as terminal). Sessions
+	// that ended while queued are skipped so the agent never dials for nothing.
+	if info, ok := s.forward.takePending(host); ok {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"session":       info.sessionID,
 			"target_port":   info.targetPort,
@@ -1815,12 +1973,15 @@ func (s *Server) handleAgentForwardWait(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	s.forward.mu.Unlock()
 	// No pending — register waiter for long-poll
 	ch := s.forward.registerWaiter(host)
 	defer s.forward.unregisterWaiter(host, ch)
 	select {
 	case info := <-ch:
+		if s.forward.getSession(info.sessionID) == nil {
+			writeJSON(w, http.StatusOK, map[string]string{}) // ended before pickup: agent re-polls
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"session":       info.sessionID,
 			"target_port":   info.targetPort,

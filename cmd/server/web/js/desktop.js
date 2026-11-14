@@ -1720,7 +1720,22 @@ async function playDeskReplay(id) {
   canvas.style.display = "block";
   const ctx = canvas.getContext("2d");
   try {
-    const data = await fetch(`${API}/desktop/sessions/${encodeURIComponent(id)}/replay`, { credentials: "include" }).then(r => r.json());
+    const resp = await fetch(`${API}/desktop/sessions/${encodeURIComponent(id)}/replay`, { credentials: "include" });
+    const data = await resp.json().catch(() => ({}));
+    // 录像回放与实时桌面一样要求终端二次验证：走同一套验证弹窗，验证通过后自动重放。
+    if (resp.status === 403 && data.code === "terminal_verify_required") {
+      canvas.style.display = "none";
+      if (TERM_AUTH_CHECKING) return;
+      TERM_AUTH_PENDING = { id, name: "", action: TERM_PENDING_DESK_REPLAY };
+      TERM_AUTH_VERIFIED = false;
+      checkTerminalAccess();
+      return;
+    }
+    if (!resp.ok) {
+      canvas.style.display = "none";
+      toast(data.error || I18N.t("empty.no_recording"), "err");
+      return;
+    }
     const frames = data.frames || [];
     let i = 0;
     const b64 = (str) => {

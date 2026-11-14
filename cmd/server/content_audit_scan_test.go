@@ -26,6 +26,43 @@ func TestScanSensitive(t *testing.T) {
 	}
 }
 
+// "sk-" 规则曾没有左边界：task-/disk-/risk-/flask- 加一段长连字符单词就被标成
+// "LLM/OpenAI 密钥"，sensitiveSeverity 判 critical，进而开事件、呼值班。
+func TestOpenAIKeyRuleNoHyphenatedWordFalsePositives(t *testing.T) {
+	const label = "LLM/OpenAI 密钥"
+	has := func(hits []string) bool {
+		for _, h := range hits {
+			if h == label {
+				return true
+			}
+		}
+		return false
+	}
+	for _, benign := range []string{
+		`{"name":"task-scheduler-configuration-v2"}`,
+		`kubectl apply -f flask-deployment-production-01.yaml`,
+		`risk-assessment-for-production-rollout`,
+		`/dev/disk-by-uuid-aaaabbbbccccddddeeee`,
+		`kiosk-mode-enabled-for-all-terminals-now`,
+		`see sk-learn-preprocessing-pipeline-docs`, // 全是字母的连字符词，不是随机密钥
+	} {
+		if hits := scanSensitive(benign, nil); has(hits) {
+			t.Errorf("benign text flagged as an LLM key: %q → %v", benign, hits)
+		}
+	}
+	for _, key := range []string{
+		`OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz123456`,
+		`Authorization: Bearer sk-proj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z`,
+		`"key": "sk-ant-api03-AbCdEf0123456789GhIjKlMnOpQrSt-_xyz"`,
+		`sk-svcacct-ZZ9yy8xx7ww6vv5uu4tt3ss2rr1qq0`,
+		`token sk-4f3c2b1a0e9d8c7b6a5f4e3d2c1b0a9f`,
+	} {
+		if hits := scanSensitive(key, nil); !has(hits) {
+			t.Errorf("real key format not detected: %q → %v", key, hits)
+		}
+	}
+}
+
 func TestShouldAlertContent(t *testing.T) {
 	if !shouldAlertContent("kA", 1000) {
 		t.Error("首次应告警")
