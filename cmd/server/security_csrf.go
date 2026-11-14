@@ -20,11 +20,13 @@ func (s *Server) csrfOriginMiddleware(next http.Handler) http.Handler {
 		}
 		p := r.URL.Path
 		// Agent / public bootstrap paths authenticate by token/fingerprint, not cookie.
+		// 注意：不能整段放行 /api/v1/auth/oidc/ —— 公开的 OIDC 登录/回调都是 GET（已在上面按
+		// 方法放行，且在 isPublicPath 里），而 POST /api/v1/auth/oidc/config 是管理员写配置，
+		// 放行它等于允许同站恶意页面带着管理员 Cookie 把 IdP 改成攻击者的。
 		if isPublicPath(r) || strings.HasPrefix(p, "/api/v1/agent/") ||
 			strings.HasPrefix(p, "/proxy/") || strings.HasPrefix(p, "/dl/") ||
 			p == "/api/v1/prom/write" || p == "/api/v1/mcp" ||
-			p == "/api/v1/integrations/content-audit" ||
-			strings.HasPrefix(p, "/api/v1/auth/oidc/") {
+			p == "/api/v1/integrations/content-audit" {
 			next.ServeHTTP(w, r)
 			return
 		}

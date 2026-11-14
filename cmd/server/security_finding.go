@@ -267,7 +267,30 @@ func (s *Server) handleListSecurityFindingStates(w http.ResponseWriter, r *http.
 		return
 	}
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
-	writeJSON(w, http.StatusOK, map[string]any{"states": s.secFindings.list(scope)})
+	states := s.secFindings.list(scope)
+	// 主机组授权受限的账号只能看到自己范围内主机的处置记录：key 里带着主机 ID、
+	// 漏洞编号、备注与处置人，扫描列表/汇总接口已按范围过滤，这里必须同口径。
+	if can := s.listHostAccess(r); can != nil {
+		kept := states[:0]
+		for _, st := range states {
+			if hid, ok := hostIDFromFindingKey(st.Key); ok && !can(hid) {
+				continue
+			}
+			kept = append(kept, st)
+		}
+		states = kept
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"states": states})
+}
+
+// hostIDFromFindingKey extracts the host ID from a "host:{hostID}:…" key.
+// ok is false for non-host keys (web findings carry no host scope).
+func hostIDFromFindingKey(key string) (string, bool) {
+	parts := strings.SplitN(key, ":", 3)
+	if len(parts) < 2 || parts[0] != "host" {
+		return "", false
+	}
+	return parts[1], true
 }
 
 func (s *Server) handleUpdateSecurityFindingState(w http.ResponseWriter, r *http.Request) {
@@ -299,34 +322,54 @@ func (s *Server) handleUpdateSecurityFindingState(w http.ResponseWriter, r *http
 		return
 	}
 	key := strings.TrimSpace(req.Key)
+	scope := strings.TrimSpace(req.Scope)
+	hostID := strings.TrimSpace(req.HostID)
 	if key == "" {
-		switch strings.TrimSpace(req.Scope) {
+		switch scope {
 		case "host":
-			key = hostFindingKey(req.HostID, HostFinding{
+			key = hostFindingKey(hostID, HostFinding{
 				ID: req.Finding.ID, Category: req.Finding.Category,
 				CVE: req.Finding.CVE, Title: req.Finding.Title,
 				Detail: req.Finding.Detail, Package: req.Finding.Package,
 			})
 		case "web":
 			key = webFindingKey(req.TargetID, req.Finding.TemplateID, req.Finding.URL, req.Finding.MatcherName)
+			hostID = "" // web 处置不归属主机，key 中也不含主机 ID
 		default:
 			writeSecErr(w, http.StatusBadRequest, "scope or key required")
+			return
+		}
+	} else {
+		// 显式 key：授权必须以 key 里真正要改的主机为准。若只看请求里的 host_id，
+		// 传一个范围内的 host_id + 范围外主机的 key 即可绕过授权。
+		switch {
+		case strings.HasPrefix(key, "host:"):
+			if hostID != "" {
+				if !strings.HasPrefix(key, "host:"+hostID+":") {
+					writeSecErr(w, http.StatusBadRequest, "host_id does not match key")
+					return
+				}
+			} else {
+				hostID, _ = hostIDFromFindingKey(key)
+			}
+			scope = "host"
+		case strings.HasPrefix(key, "web:"):
+			if hostID != "" {
+				writeSecErr(w, http.StatusBadRequest, "host_id does not match key")
+				return
+			}
+			scope = "web"
+		default:
+			writeSecErr(w, http.StatusBadRequest, "invalid key")
 			return
 		}
 	}
 	// 标记"已忽略/已修复"会改变这台主机的安全结论，属于写操作：
 	// 主机组授权受限的账号不能替范围外的主机下这个结论。
-	// Keys are "host:{hostID}:…" — omitting host_id must not bypass the gate.
-	hostID := strings.TrimSpace(req.HostID)
-	if hostID == "" {
-		if parts := strings.SplitN(key, ":", 3); len(parts) >= 2 && parts[0] == "host" {
-			hostID = parts[1]
-		}
-	}
 	if hostID != "" && !s.requireHostAccess(w, r, hostID) {
 		return
 	}
-	st, err := s.secFindings.upsert(key, req.Scope, req.Status, req.Note, s.actorName(r))
+	st, err := s.secFindings.upsert(key, scope, req.Status, req.Note, s.actorName(r))
 	if err != nil {
 		writeSecErr(w, http.StatusBadRequest, err.Error())
 		return

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -523,7 +524,15 @@ func feedWantFile(src FeedSource, rel string) bool {
 	return false
 }
 
-func feedWriteEntry(dst, rel string, r io.Reader, mode os.FileMode) (int64, error) {
+// errFeedEntryTooLarge marks an archive entry that would push the extracted
+// size past the source's MaxBytes budget.
+var errFeedEntryTooLarge = errors.New("archive entry exceeds the remaining size budget")
+
+// feedWriteEntry copies one entry to disk. limit > 0 caps the bytes written:
+// the copy reads at most limit+1 bytes, so a gzip-bomb entry from a poisoned
+// mirror is cut off instead of being written in full before MaxBytes is
+// checked; the partial file is removed and errFeedEntryTooLarge returned.
+func feedWriteEntry(dst, rel string, r io.Reader, mode os.FileMode, limit int64) (int64, error) {
 	full, ok := feedSafeJoin(dst, rel)
 	if !ok {
 		return 0, nil // silently skip traversal attempts
@@ -539,12 +548,35 @@ func feedWriteEntry(dst, rel string, r io.Reader, mode os.FileMode) (int64, erro
 	if err != nil {
 		return 0, err
 	}
-	n, err := io.Copy(f, r)
+	src := r
+	if limit > 0 {
+		src = io.LimitReader(r, limit+1)
+	}
+	n, err := io.Copy(f, src)
 	cerr := f.Close()
+	if err == nil && limit > 0 && n > limit {
+		_ = os.Remove(full)
+		return n, errFeedEntryTooLarge
+	}
 	if err != nil {
 		return n, err
 	}
 	return n, cerr
+}
+
+// feedRemainingBudget returns how many more bytes src may extract (0 = unlimited).
+func feedRemainingBudget(src FeedSource, used int64) int64 {
+	if src.MaxBytes <= 0 {
+		return 0
+	}
+	if rem := src.MaxBytes - used; rem > 0 {
+		return rem
+	}
+	return 1 // budget already spent: any further non-empty entry trips the cap
+}
+
+func feedTooLargeErr(src FeedSource) error {
+	return fmt.Errorf("解压体积超过上限 %d MB，已停止", src.MaxBytes>>20)
 }
 
 // extractTarGz streams a GitHub tarball into dst, keeping only wanted files.
@@ -574,7 +606,14 @@ func extractTarGz(r io.Reader, dst string, src FeedSource) (extractStats, error)
 		if src.MaxFiles > 0 && st.Files >= src.MaxFiles {
 			return st, fmt.Errorf("文件数超过上限 %d，已停止（源可能非预期）", src.MaxFiles)
 		}
-		n, err := feedWriteEntry(dst, rel, tr, os.FileMode(h.Mode))
+		remaining := feedRemainingBudget(src, st.Bytes)
+		if remaining > 0 && h.Size > remaining {
+			return st, feedTooLargeErr(src) // 先按头部声明的大小拒绝，不落盘
+		}
+		n, err := feedWriteEntry(dst, rel, tr, os.FileMode(h.Mode), remaining)
+		if errors.Is(err, errFeedEntryTooLarge) {
+			return st, feedTooLargeErr(src)
+		}
 		if err != nil {
 			return st, err
 		}
@@ -613,12 +652,19 @@ func extractZip(path string, dst string, src FeedSource) (extractStats, error) {
 		if src.MaxFiles > 0 && st.Files >= src.MaxFiles {
 			return st, fmt.Errorf("文件数超过上限 %d，已停止", src.MaxFiles)
 		}
+		remaining := feedRemainingBudget(src, st.Bytes)
+		if remaining > 0 && f.UncompressedSize64 > uint64(remaining) {
+			return st, feedTooLargeErr(src) // 先按中央目录声明的大小拒绝，不落盘
+		}
 		rc, err := f.Open()
 		if err != nil {
 			return st, err
 		}
-		n, err := feedWriteEntry(dst, rel, rc, 0)
+		n, err := feedWriteEntry(dst, rel, rc, 0, remaining)
 		_ = rc.Close()
+		if errors.Is(err, errFeedEntryTooLarge) {
+			return st, feedTooLargeErr(src)
+		}
 		if err != nil {
 			return st, err
 		}
@@ -848,7 +894,7 @@ func feedNetError(cfg SecurityFeedConfig, err error) string {
 	case strings.Contains(msg, "no such host") || strings.Contains(msg, "server misbehaving"):
 		return "域名解析失败：请检查服务端 DNS 或改用加速镜像。"
 	case strings.Contains(msg, "connection refused") || strings.Contains(msg, "proxyconnect"):
-		return "无法连接到代理：" + truncateRun(cfg.ProxyURL, 80)
+		return "无法连接到代理：" + truncateRun(redactProxyURL(cfg.ProxyURL), 80)
 	case strings.Contains(msg, "certificate"):
 		return "TLS 证书校验失败：若使用了解密型代理，可临时勾选「跳过证书校验」。"
 	}
@@ -885,10 +931,38 @@ func (m *feedManager) runUpdate(cfg SecurityFeedConfig, sources []FeedSource, ac
 	m.cancel = cancel
 	m.mu.Unlock()
 
-	// 情报源同步解析的是第三方下载下来的内容：坏包不该把进程带走，
-	// 而 defer cancel() 在 recover 之后仍会执行，任务状态不会悬着。
+	// 情报源同步解析的是第三方下载下来的内容：坏包不该把进程带走。
+	// 任务收尾放在 defer 里并自带 recover：即便中途 panic，Running 也会复位、
+	// 错误会记到任务上，不会让 jobRunning() 一直为真而挡住之后所有更新。
 	safeGo("security-feed-sync", func() {
 		defer cancel()
+		defer func() {
+			rec := recover()
+			m.mu.Lock()
+			if m.job != nil {
+				m.job.Running = false
+				m.job.Phase = "done"
+				m.job.Current = ""
+				m.job.EndedAt = time.Now().Unix()
+				switch {
+				case rec != nil:
+					m.job.Error = fmt.Sprintf("任务异常中止：%v", rec)
+				case ctx.Err() != nil:
+					m.job.Error = "任务已取消或超时"
+				}
+			}
+			m.cancel = nil
+			cb := m.onUpdated
+			m.mu.Unlock()
+			if rec != nil {
+				stack := string(debug.Stack())
+				slog.Error("后台任务 panic（已隔离，不影响进程）", "task", "security-feed-sync", "panic", rec, "stack", stack)
+				reportPanic("security-feed-sync", "task_panic", rec, stack)
+			}
+			if cb != nil {
+				cb()
+			}
+		}()
 		for i, src := range sources {
 			if ctx.Err() != nil {
 				m.logf("已取消，跳过剩余 %d 个源", len(sources)-i)
@@ -896,14 +970,16 @@ func (m *feedManager) runUpdate(cfg SecurityFeedConfig, sources []FeedSource, ac
 			}
 			m.logf("开始更新 %s", src.Name)
 			st := m.updateSource(ctx, client, cfg, src)
-			m.mu.Lock()
-			m.states[src.ID] = st
-			m.saveStatesLocked()
-			if m.job != nil {
-				m.job.Results = append(m.job.Results, st)
-				m.job.Done = i + 1
-			}
-			m.mu.Unlock()
+			func() {
+				m.mu.Lock()
+				defer m.mu.Unlock() // panic 时也要释放锁，否则收尾的 defer 会死锁
+				m.states[src.ID] = st
+				m.saveStatesLocked()
+				if m.job != nil {
+					m.job.Results = append(m.job.Results, st)
+					m.job.Done = i + 1
+				}
+			}()
 			if st.Error != "" {
 				m.logf("%s 失败：%s", src.Name, st.Error)
 				slog.Warn("security feed update failed", "source", src.ID, "err", st.Error)
@@ -911,22 +987,6 @@ func (m *feedManager) runUpdate(cfg SecurityFeedConfig, sources []FeedSource, ac
 				m.logf("%s 完成：%d 个文件 / %.1f MB / %.1fs",
 					src.Name, st.Files, float64(st.Bytes)/(1<<20), float64(st.DurationMS)/1000)
 			}
-		}
-		m.mu.Lock()
-		if m.job != nil {
-			m.job.Running = false
-			m.job.Phase = "done"
-			m.job.Current = ""
-			m.job.EndedAt = time.Now().Unix()
-			if ctx.Err() != nil {
-				m.job.Error = "任务已取消或超时"
-			}
-		}
-		m.cancel = nil
-		cb := m.onUpdated
-		m.mu.Unlock()
-		if cb != nil {
-			cb()
 		}
 	})
 

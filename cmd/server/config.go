@@ -1416,6 +1416,9 @@ func (cs *ConfigStore) Set(c ServerConfig) error {
 	c.AuditExport = cs.cfg.AuditExport // 审计外发：独立 API 管理
 	c.HostSecurity = cs.cfg.HostSecurity
 	c.WebSecurity = cs.cfg.WebSecurity
+	// 安全情报源：由 /security/feeds/config 独立管理；GET 返回的代理地址已脱敏，
+	// 不保留会把脱敏值写回，也会回滚 LastAutoRunSec 或并发的情报源配置修改。
+	c.SecurityFeeds = cs.cfg.SecurityFeeds
 	c.OIDC = cs.cfg.OIDC // OIDC SSO：独立 API 管理
 	c.SSO = cs.cfg.SSO   // 飞书/钉钉/微信登录：独立 API 管理
 	c.InstallTokenMaxUses = cs.cfg.InstallTokenMaxUses

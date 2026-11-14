@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -34,7 +35,9 @@ type feedStatusResponse struct {
 
 func (s *Server) feedStatus() feedStatusResponse {
 	cfg := s.cfg.SecurityFeeds()
-	out := feedStatusResponse{Config: cfg, ProxyFromEnv: envProxyHint()}
+	shown := cfg
+	shown.ProxyURL = redactProxyURL(cfg.ProxyURL) // 代理凭据不下发到浏览器（operator 可读本接口）
+	out := feedStatusResponse{Config: shown, ProxyFromEnv: envProxyHint()}
 	if s.feeds == nil {
 		return out
 	}
@@ -62,10 +65,68 @@ func (s *Server) feedStatus() feedStatusResponse {
 func envProxyHint() string {
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return k + "=" + truncateRun(v, 80)
+			return k + "=" + truncateRun(redactProxyURL(v), 80)
 		}
 	}
 	return ""
+}
+
+// proxySecretMask 是代理地址中密码/凭据的脱敏占位符。
+const proxySecretMask = "****"
+
+// redactProxyURL 去掉代理地址里的凭据：user:pass@ → user:****@；仅有用户名（常见于令牌式
+// 代理认证）时整个 userinfo 替换为 ****。无法解析时整体打码，避免把原文带出去。
+func redactProxyURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		if strings.Contains(raw, "@") {
+			return proxySecretMask
+		}
+		return raw
+	}
+	if u.User == nil {
+		return raw
+	}
+	// url.URL.String 会把 * 转义成 %2A，这里手工拼回 userinfo，保持与其它密钥一致的 **** 占位。
+	userinfo := proxySecretMask
+	if _, has := u.User.Password(); has {
+		userinfo = url.User(u.User.Username()).String() + ":" + proxySecretMask
+	}
+	u.User = nil
+	rest := u.String()
+	prefix := u.Scheme + "://"
+	if !strings.HasPrefix(rest, prefix) {
+		return proxySecretMask
+	}
+	return prefix + userinfo + "@" + rest[len(prefix):]
+}
+
+// restoreMaskedProxyURL 在浏览器回传脱敏代理地址时还原凭据：只替换被打码的部分，
+// 保留管理员对主机/端口/用户名的修改。无法安全还原时沿用已保存的地址。
+func restoreMaskedProxyURL(in, stored string) string {
+	in = strings.TrimSpace(in)
+	if !strings.Contains(in, proxySecretMask) {
+		return in
+	}
+	iu, err1 := url.Parse(in)
+	su, err2 := url.Parse(strings.TrimSpace(stored))
+	if err1 != nil || err2 != nil || iu.User == nil || su.User == nil {
+		return stored
+	}
+	if pw, has := iu.User.Password(); has && pw == proxySecretMask {
+		spw, _ := su.User.Password()
+		iu.User = url.UserPassword(iu.User.Username(), spw)
+		return iu.String()
+	}
+	if iu.User.Username() == proxySecretMask {
+		iu.User = su.User
+		return iu.String()
+	}
+	return stored
 }
 
 func (s *Server) handleSecurityFeedStatus(w http.ResponseWriter, r *http.Request) {
@@ -78,12 +139,14 @@ func (s *Server) handleSetSecurityFeedConfig(w http.ResponseWriter, r *http.Requ
 		writeSecErr(w, http.StatusBadRequest, "bad json")
 		return
 	}
-	in := s.cfg.SecurityFeeds()
+	stored := s.cfg.SecurityFeeds()
+	in := stored
 	b, _ := json.Marshal(raw)
 	if err := json.Unmarshal(b, &in); err != nil {
 		writeSecErr(w, http.StatusBadRequest, "bad json")
 		return
 	}
+	in.ProxyURL = restoreMaskedProxyURL(in.ProxyURL, stored.ProxyURL)
 	// An explicitly sent empty list means "disable everything"; an omitted field
 	// must not be mistaken for that, or saving the proxy would kill all sources.
 	if _, ok := raw["sources"]; ok {
@@ -153,10 +216,12 @@ func (s *Server) handleSecurityFeedCancel(w http.ResponseWriter, r *http.Request
 // can validate proxy/mirror settings in seconds instead of starting a download
 // and waiting for it to fail.
 func (s *Server) handleSecurityFeedTest(w http.ResponseWriter, r *http.Request) {
+	stored := s.cfg.SecurityFeeds()
 	var in SecurityFeedConfig
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		in = s.cfg.SecurityFeeds()
+		in = stored
 	}
+	in.ProxyURL = restoreMaskedProxyURL(in.ProxyURL, stored.ProxyURL)
 	in = in.withDefaults()
 	in.TimeoutSec = 25 // a connectivity probe must answer fast
 	client, err := feedHTTPClient(in)

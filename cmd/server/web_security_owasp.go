@@ -156,8 +156,7 @@ func summarizeWebOWASP(findings []WebFinding) map[string]int {
 func summarizeWebCompliance(findings []WebFinding) map[string]int {
 	perFW := map[string]map[string]bool{}
 	for _, f := range findings {
-		switch f.Status {
-		case "resolved", "false_positive":
+		if !findingOpen(f.Status) { // 与总览/告警同一套"未处置"口径
 			continue
 		}
 		if f.Severity == "info" {

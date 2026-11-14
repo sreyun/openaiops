@@ -35,6 +35,10 @@ func (s *Server) sanitizedConfig() ServerConfig {
 	if strings.TrimSpace(c.AI.MCPClientsJSON) != "" {
 		c.AI.MCPClientsJSON = maskMCPClientsJSONForAPI(c.AI.MCPClientsJSON)
 	}
+	if strings.TrimSpace(c.AI.MCPScopedTokensJSON) != "" {
+		c.AI.MCPScopedTokensJSON = "****" // 作用域 MCP 令牌（明文 Bearer），与 AI 配置 GET 口径一致
+	}
+	c.SecurityFeeds.ProxyURL = redactProxyURL(c.SecurityFeeds.ProxyURL) // 代理地址可能内嵌账号密码
 	c.AI.WeKnoraAPIKey = maskSecret(c.AI.WeKnoraAPIKey)
 	c.PostgresDSN = maskSecret(c.PostgresDSN)           // DSN carries the PostgreSQL password
 	c.InstallToken = maskSecret(c.InstallToken)         // agent enrollment token — not for viewers

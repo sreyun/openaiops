@@ -317,12 +317,13 @@ func annotateCompliance(findings []HostFinding) []HostFinding {
 }
 
 // summarizeCompliance counts how many distinct controls are failing per
-// framework. Only findings that are still open count against the posture.
+// framework. Only findings that are still open count against the posture —
+// the same status rule (findingOpen) as the overview KPIs and alerts, so an
+// acknowledged finding stops counting everywhere at once.
 func summarizeCompliance(findings []HostFinding) map[string]int {
 	perFW := map[string]map[string]bool{}
 	for _, f := range findings {
-		switch f.Status {
-		case "resolved", "false_positive":
+		if !findingOpen(f.Status) {
 			continue
 		}
 		if f.Level == "info" {

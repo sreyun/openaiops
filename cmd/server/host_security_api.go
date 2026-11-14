@@ -100,6 +100,9 @@ func (s *Server) handleHostSecurityScanGet(w http.ResponseWriter, r *http.Reques
 	if s.secFindings != nil && scan.HostID != "" && len(scan.Findings) > 0 {
 		cp := *scan
 		cp.Findings = mergeHostFindingStatus(s.secFindings, scan.HostID, scan.Findings)
+		// 合规汇总按读取时的处置状态重算：扫描完成时冻结的快照里所有发现都还是"未处置"，
+		// 运维标记误报/已修复/已确认后，合规面板的数字必须随之下降。
+		cp.Compliance = summarizeCompliance(cp.Findings)
 		writeJSON(w, http.StatusOK, &cp)
 		return
 	}

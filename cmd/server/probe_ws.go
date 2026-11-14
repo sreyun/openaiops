@@ -26,6 +26,19 @@ import (
 
 const wsMagicGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+// wsDialAddr 返回拨号地址 host:port；未写端口时按协议补 443/80。
+// 必须用 net.JoinHostPort：u.Hostname() 会去掉 IPv6 字面量的方括号，
+// 直接拼 ":443" 会得到 "2001:db8::1:443" 这种无法拨号的地址。
+func wsDialAddr(u *url.URL) string {
+	if u.Port() != "" {
+		return u.Host
+	}
+	if u.Scheme == "wss" {
+		return net.JoinHostPort(u.Hostname(), "443")
+	}
+	return net.JoinHostPort(u.Hostname(), "80")
+}
+
 // probeWebSocket 执行一次 WebSocket 握手探测（可选一来一回消息）。
 func probeWebSocket(ep APIEndpoint, commonHeaders map[string]string) httpProbeResult {
 	res := httpProbeResult{certDays: -1}
@@ -38,14 +51,7 @@ func probeWebSocket(ep APIEndpoint, commonHeaders map[string]string) httpProbeRe
 		res.msg = "WebSocket URL 需以 ws:// 或 wss:// 开头"
 		return res
 	}
-	host := u.Host
-	if u.Port() == "" {
-		if u.Scheme == "wss" {
-			host = u.Hostname() + ":443"
-		} else {
-			host = u.Hostname() + ":80"
-		}
-	}
+	host := wsDialAddr(u)
 	deadline := time.Now().Add(time.Duration(to) * time.Second)
 	start := time.Now()
 
