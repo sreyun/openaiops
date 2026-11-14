@@ -524,7 +524,37 @@ func fimBaselinePath() string {
 	return filepath.Join(fimDataDir(), fimBaselineFile)
 }
 
+// fimFileMu serialises FIM baseline / scan-cursor reads and replaces inside this
+// process. Unique temp names alone keep the *contents* intact, but on Windows
+// MoveFileEx(REPLACE_EXISTING) fails with "Access is denied" when the
+// destination is concurrently being replaced by another goroutine or is held
+// open by a reader — so two overlapping host_security_scan sessions (multi-server
+// / overlapping playbooks) made one save fail outright. Readers take RLock so a
+// load never observes a half-renamed file; writers take Lock.
+var fimFileMu sync.RWMutex
+
+// fimReplaceFile renames tmp over dst, retrying briefly on Windows where
+// antivirus / indexers / backup agents routinely hold freshly written files for
+// a few milliseconds (ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION). The temp
+// file is removed if the replace ultimately fails, so no *.tmp is left behind.
+func fimReplaceFile(tmp, dst string) error {
+	var err error
+	for attempt := 0; attempt < 10; attempt++ {
+		if err = os.Rename(tmp, dst); err == nil {
+			return nil
+		}
+		if runtime.GOOS != "windows" {
+			break
+		}
+		time.Sleep(time.Duration(20*(attempt+1)) * time.Millisecond)
+	}
+	_ = os.Remove(tmp)
+	return err
+}
+
 func fimLoadBaseline(path string) (map[string]fimEntry, bool) {
+	fimFileMu.RLock()
+	defer fimFileMu.RUnlock()
 	f, err := os.Open(path)
 	if err != nil {
 		return map[string]fimEntry{}, false
@@ -613,7 +643,9 @@ func fimSaveBaseline(path string, cur map[string]fimEntry) error {
 		_ = os.Remove(tmp)
 		return writeErr
 	}
-	return os.Rename(tmp, path)
+	fimFileMu.Lock()
+	defer fimFileMu.Unlock()
+	return fimReplaceFile(tmp, path)
 }
 
 // --- walk + diff ---

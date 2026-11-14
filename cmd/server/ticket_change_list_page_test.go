@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -68,10 +69,14 @@ func TestListTicketsDropsThreadKeepsCounts(t *testing.T) {
 
 func TestGetTicketStillReturnsThread(t *testing.T) {
 	tm := seedTickets(t, 1)
-	s := &Server{tickets: tm, incidents: newIncidentManager()}
+	// handleGetTicket 现在会按主机范围鉴权（requireTicketAccess），需要真实的登录身份；
+	// 用完整的测试服务端 + admin 会话，而不是裸 &Server{}（裸 Server 拿不到当前用户 → 401）。
+	s, _ := newTestServer(t)
+	s.tickets, s.incidents = tm, newIncidentManager()
 	id := tm.List("")[0].ID
 
 	req := httptest.NewRequest("GET", "/api/v1/tickets/1", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: s.auth.issueSession("admin")})
 	req.SetPathValue("id", itoa64(id))
 	rec := httptest.NewRecorder()
 	s.handleGetTicket(rec, req)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -116,7 +117,8 @@ func TestWriteConfigFileAtomicReplacesLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm()&0o077 != 0 {
+	// Windows 没有 POSIX 权限位（Stat 一律报 0666），0600 只能在类 Unix 上断言。
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("config mode too open: %v", fi.Mode())
 	}
 	entries, err := os.ReadDir(dir)

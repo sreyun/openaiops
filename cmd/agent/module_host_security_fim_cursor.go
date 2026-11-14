@@ -48,7 +48,9 @@ func fimScanStatePath() string { return filepath.Join(fimDataDir(), fimScanState
 
 func fimLoadScanState() fimScanState {
 	var st fimScanState
+	fimFileMu.RLock()
 	raw, err := os.ReadFile(fimScanStatePath())
+	fimFileMu.RUnlock()
 	if err != nil {
 		return fimScanState{Roots: map[string]fimRootState{}}
 	}
@@ -83,9 +85,9 @@ func fimSaveScanState(st fimScanState) {
 		_ = os.Remove(tmp)
 		return
 	}
-	if err := os.Rename(tmp, fimScanStatePath()); err != nil {
-		_ = os.Remove(tmp)
-	}
+	fimFileMu.Lock()
+	defer fimFileMu.Unlock()
+	_ = fimReplaceFile(tmp, fimScanStatePath()) // see fimFileMu: Windows replace races
 }
 
 // fimPriorityRoots 是"人会动、且安全上最该看"的目录，排在整盘之前先扫。
