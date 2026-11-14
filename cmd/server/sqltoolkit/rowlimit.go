@@ -22,19 +22,27 @@ import (
 // 旧代码用 strings.Contains(sql, "limit") 一刀切，一个叫 limit_amount 的列名就能让上限失效。
 
 var (
-	// 结尾的 LIMIT：MySQL 的 `LIMIT n` / `LIMIT off, n`，以及 `LIMIT n OFFSET m`。
-	reTailLimit = regexp.MustCompile(`(?is)\blimit\s+\d+(\s*,\s*\d+)?(\s+offset\s+\d+)?\s*$`)
-	// SQL 标准写法：`OFFSET n ROWS FETCH FIRST/NEXT m ROWS ONLY`（PostgreSQL 支持）。
-	reTailFetch = regexp.MustCompile(`(?is)\bfetch\s+(first|next)\b.*\bonly\s*$`)
+	// 结尾的 LIMIT：MySQL 的 `LIMIT n` / `LIMIT off, n`，`LIMIT n OFFSET m`，
+	// 以及 PostgreSQL 的 `LIMIT ALL` / `LIMIT NULL`（= 不限行数，但已经是一个 LIMIT 子句——
+	// 再追加一个 LIMIT 就是语法错误）和 `OFFSET m ROWS`。
+	reTailLimit = regexp.MustCompile(`(?is)\blimit\s+(?:\d+(?:\s*,\s*\d+)?|all|null)(?:\s+offset\s+\d+(?:\s+rows?)?)?\s*$`)
+	// PostgreSQL 允许 OFFSET 写在 LIMIT 前面：`OFFSET m LIMIT n`。
+	reTailOffsetLimit = regexp.MustCompile(`(?is)\boffset\s+\d+(?:\s+rows?)?\s+limit\s+(?:\d+|all|null)\s*$`)
+	// SQL 标准写法：`OFFSET n ROWS FETCH FIRST/NEXT m ROWS ONLY | WITH TIES`（PostgreSQL 支持）。
+	reTailFetch = regexp.MustCompile(`(?is)\bfetch\s+(first|next)\b.*\b(only|with\s+ties)\s*$`)
 )
 
 // HasOuterRowLimit 报告语句最外层是否已经带了行数上限。
 func HasOuterRowLimit(sqlText string) bool {
-	stripped := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(StripCommentsAndStrings(sqlText)), ";"))
+	return hasOuterRowLimitLex(sqlText, legacyLex)
+}
+
+func hasOuterRowLimitLex(sqlText string, m lexMode) bool {
+	stripped := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(lexSQL(sqlText, m).code), ";"))
 	if stripped == "" {
 		return false
 	}
-	return reTailLimit.MatchString(stripped) || reTailFetch.MatchString(stripped)
+	return reTailLimit.MatchString(stripped) || reTailOffsetLimit.MatchString(stripped) || reTailFetch.MatchString(stripped)
 }
 
 // ApplyRowLimit 给只读查询补上行数上限（必要时再加偏移），返回改写后的 SQL 与是否改写过。
@@ -43,18 +51,33 @@ func HasOuterRowLimit(sqlText string) bool {
 // 的语句。追加时**先换行再写 LIMIT**：用户的 SQL 可能以 `-- 注释` 结尾，直接接在后面会被
 // 注释吞掉，变成一条没有上限的查询——那正是最危险的一种"看起来生效了"。
 func ApplyRowLimit(sqlText string, limit, offset int) (string, bool) {
+	return applyRowLimit(sqlText, limit, offset, legacyLex)
+}
+
+// ApplyRowLimitDialect 同 ApplyRowLimit，但按目标引擎自己的注释/字符串规则判断语句尾部
+// （PostgreSQL 的 '#' 是运算符、$$…$$ 是字符串；MySQL 的 "--x" 不是注释……），
+// 避免把字符串里的 "LIMIT 5" 当成外层上限，或者漏看真正的外层 LIMIT 再追加一个。
+func ApplyRowLimitDialect(sqlText string, limit, offset int, d Dialect) (string, bool) {
+	m := mysqlDefaultLex
+	if d == DialectPostgres {
+		m = pgStandardLex
+	}
+	return applyRowLimit(sqlText, limit, offset, m)
+}
+
+func applyRowLimit(sqlText string, limit, offset int, m lexMode) (string, bool) {
 	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sqlText), ";"))
 	if trimmed == "" || limit <= 0 {
 		return trimmed, false
 	}
 	// 括号开头的联合查询（`(SELECT …) UNION ALL SELECT …`）同样是可以加 LIMIT 的查询，
 	// 但首个词是 "("。判首词之前先把开头的括号剥掉。
-	switch FirstKeyword(strings.TrimLeft(trimmed, "( \t\r\n")) {
+	switch firstWord(lexSQL(strings.TrimLeft(trimmed, "( \t\r\n"), m).code) {
 	case "select", "with", "values", "table":
 	default:
 		return trimmed, false // SHOW / DESC / EXPLAIN：原样跑
 	}
-	if HasOuterRowLimit(trimmed) {
+	if hasOuterRowLimitLex(trimmed, m) {
 		return trimmed, false
 	}
 	out := trimmed + "\nLIMIT " + fmt.Sprint(limit)

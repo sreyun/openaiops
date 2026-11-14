@@ -408,8 +408,12 @@ func pgKillSession(c MySQLConnection, pid int64) error {
 // Guard must match the SQL workbench (prepareSQLRead / StrictReadOnlyPostgres):
 // ForbiddenWrite alone historically missed CTE-embedded DML after "(" and, until
 // the bare " into " denylist entry, PostgreSQL `SELECT … INTO new_table` which
-// creates a table. Dashboard / datasource / SREyun panels all share this helper
-// and have no SESSION READ ONLY transaction to catch what the denylist misses.
+// creates a table. Dashboard / datasource / SREyun panels all share this helper.
+//
+// The statement gate is not the only line of defence: the query runs on a
+// dedicated connection whose session is set to READ ONLY transactions (as the
+// workbench does), so a data-modifying CTE that slips past the gate is refused
+// by PostgreSQL itself instead of executing.
 func pgQueryReadOnly(c MySQLConnection, sqlText string, limit int) (cols []string, rows []map[string]any, err error) {
 	sqlText = strings.TrimSpace(sqlText)
 	if sqlText == "" {
@@ -425,10 +429,7 @@ func pgQueryReadOnly(c MySQLConnection, sqlText string, limit int) (cols []strin
 	limit = clampSQLReadLimit(limit)
 	// Cap result size without rewriting user LIMIT when present.
 	// limit is a bounded int (not user text) — safe to embed as a literal.
-	execSQL := strings.TrimSuffix(sqlText, ";")
-	if !strings.Contains(strings.ToLower(sqltoolkit.StripCommentsAndStrings(execSQL)), "limit") {
-		execSQL = fmt.Sprintf("SELECT * FROM (%s) AS _aiops_q LIMIT %d", execSQL, limit)
-	}
+	execSQL := datasourceReadSQL(sqlText, limit, true)
 
 	db, err := pgOpen(c)
 	if err != nil {
@@ -437,7 +438,14 @@ func pgQueryReadOnly(c MySQLConnection, sqlText string, limit int) (cols []strin
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	rs, err := db.QueryContext(ctx, execSQL)
+	// Session settings must land on the same physical connection as the query.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer conn.Close()
+	pgEnterReadOnlySession(ctx, conn, c)
+	rs, err := conn.QueryContext(ctx, execSQL)
 	if err != nil {
 		return nil, nil, err
 	}

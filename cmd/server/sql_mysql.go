@@ -708,6 +708,10 @@ func stringifySQLVal(v any) any {
 // Same StrictReadOnly gate as the SQL workbench — ForbiddenWrite alone misses
 // mutating keywords glued after "(" inside CTEs / subqueries, and (historically)
 // bare SELECT … INTO forms that StrictReadOnly already rejected.
+//
+// The statement then runs on a dedicated connection that is re-gated under the
+// session's real sql_mode and switched to READ ONLY transactions, so a gate miss
+// cannot modify data (see mysqlEnterReadOnlySession).
 func mysqlQueryReadOnly(c MySQLConnection, sqlText string, limit int) ([]string, []map[string]any, error) {
 	sqlText = strings.TrimSpace(sqlText)
 	if sqlText == "" {
@@ -721,13 +725,8 @@ func mysqlQueryReadOnly(c MySQLConnection, sqlText string, limit int) ([]string,
 		return nil, nil, fmt.Errorf("仅允许 SELECT/WITH/SHOW")
 	}
 	limit = clampSQLReadLimit(limit)
-	execSQL := strings.TrimSuffix(sqlText, ";")
-	if kw == "select" || kw == "with" {
-		if !strings.Contains(strings.ToLower(sqltoolkit.StripCommentsAndStrings(execSQL)), "limit") {
-			// limit is a bounded int (not user text) — safe to embed as a literal.
-			execSQL = fmt.Sprintf("SELECT * FROM (%s) AS _aiops_q LIMIT %d", execSQL, limit)
-		}
-	}
+	// limit is a bounded int (not user text) — safe to embed as a literal.
+	execSQL := datasourceReadSQL(sqlText, limit, false)
 	db, err := mysqlOpen(c)
 	if err != nil {
 		return nil, nil, err
@@ -735,7 +734,16 @@ func mysqlQueryReadOnly(c MySQLConnection, sqlText string, limit int) ([]string,
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	rs, err := db.QueryContext(ctx, execSQL)
+	// Session settings must land on the same physical connection as the query.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer conn.Close()
+	if err := mysqlEnterReadOnlySession(ctx, conn, c, sqlText); err != nil {
+		return nil, nil, err
+	}
+	rs, err := conn.QueryContext(ctx, execSQL)
 	if err != nil {
 		return nil, nil, err
 	}
