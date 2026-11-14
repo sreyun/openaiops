@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,7 +16,7 @@ import (
 
 const (
 	hostSecMaxScans   = 200
-	hostSecMaxPkgsOSV = 120
+	hostSecMaxPkgsOSV = 3000 // packages matched per scan (sent in querybatch chunks)
 	defaultOSVURL     = "https://api.osv.dev/v1/querybatch"
 
 	defaultFIMMaxFiles   = 150000
@@ -71,6 +69,26 @@ func (c HostSecurityConfig) withDefaults() HostSecurityConfig {
 		c.FIMBudgetSec = defaultFIMBudgetSec
 	}
 	return c
+}
+
+// hostSecModuleMarginSec is the slack on top of the FIM walk budget for the rest of
+// the agent module (package inventory, ClamAV, listeners, firewall, report upload).
+const hostSecModuleMarginSec = 90
+
+// scanTimeoutSec is the effective per-scan timeout: the configured TimeoutSec, but
+// never shorter than the FIM walk budget plus the module margin.
+//
+// 界面允许把 FIM 预算调到 900 秒，却从不改 timeout_sec（默认 180）：预算一过约 170 秒，
+// 全量扫描的大文件系统就必然被服务端提前放弃。超时由预算推导，而不是各管各的。
+func (c HostSecurityConfig) scanTimeoutSec() int {
+	c = c.withDefaults()
+	t := c.TimeoutSec
+	if c.fimEnabled() {
+		if need := c.FIMBudgetSec + hostSecModuleMarginSec; need > t {
+			t = need
+		}
+	}
+	return t
 }
 
 // normalizeFIMScope defaults to full-filesystem monitoring.
@@ -344,7 +362,8 @@ type HostScanResult struct {
 	Summary        map[string]int    `json:"summary"` // level → count
 	Remediation    []string          `json:"remediation,omitempty"`
 	Operator       string            `json:"operator,omitempty"`
-	Trigger        string            `json:"trigger,omitempty"` // manual|schedule
+	Trigger        string            `json:"trigger,omitempty"`     // manual|schedule
+	TimeoutSec     int               `json:"timeout_sec,omitempty"` // effective module timeout; the stuck-scan reaper uses it
 	BaselineDiff   *ScanBaselineDiff `json:"baseline_diff,omitempty"`
 	FileInventory  []HostFileHash    `json:"file_inventory,omitempty"`
 	FileChanges    []HostFileChange  `json:"file_changes,omitempty"`
@@ -498,6 +517,38 @@ func (m *hostSecurityManager) list(limit int) []*HostScanResult {
 	return out
 }
 
+// listFiltered returns up to limit newest scans whose host passes keep (limit<=0 =
+// no cap). Filtering happens before truncation so a scoped viewer gets their own
+// newest scans rather than whatever survives from the fleet-wide newest N.
+func (m *hostSecurityManager) listFiltered(limit int, keep func(hostID string) bool) []*HostScanResult {
+	// keep 会去查主机表与配置，不在 m.mu 下调用（避免把三把锁串成一条链）：
+	// 先取出涉及的 host_id，锁外判定，再回到锁里按原顺序摘要。
+	m.mu.Lock()
+	hostIDs := map[string]bool{}
+	for _, s := range m.scans {
+		if s != nil {
+			hostIDs[s.HostID] = false
+		}
+	}
+	m.mu.Unlock()
+	for hid := range hostIDs {
+		hostIDs[hid] = keep(hid)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*HostScanResult, 0)
+	for _, s := range m.scans {
+		if s == nil || !hostIDs[s.HostID] {
+			continue
+		}
+		out = append(out, summarizeHostScanForList(s))
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 // summarizeHostScanForList drops bulky fields (findings / FIM inventory / ports)
 // so poll+history tables stay fast; detail GET still returns the full scan.
 func summarizeHostScanForList(s *HostScanResult) *HostScanResult {
@@ -583,37 +634,7 @@ func (m *hostSecurityManager) summary() []map[string]any {
 	return out
 }
 
-// --- OSV ---
-
-type osvQuery struct {
-	Package *osvPkg `json:"package,omitempty"`
-	Version string  `json:"version,omitempty"`
-}
-
-type osvPkg struct {
-	Name      string `json:"name"`
-	Ecosystem string `json:"ecosystem"`
-}
-
-type osvBatchReq struct {
-	Queries []osvQuery `json:"queries"`
-}
-
-type osvVuln struct {
-	ID       string `json:"id"`
-	Summary  string `json:"summary"`
-	Severity []struct {
-		Type  string `json:"type"`
-		Score string `json:"score"`
-	} `json:"severity"`
-	DatabaseSpecific map[string]any `json:"database_specific"`
-}
-
-type osvBatchResult struct {
-	Results []struct {
-		Vulns []osvVuln `json:"vulns"`
-	} `json:"results"`
-}
+// --- OSV --- (query / hydration / severity scoring: host_security_osv.go)
 
 func mapPkgEcosystem(pkg hsAgentPkg, distro, pkgMgr string) (eco, name string) {
 	name = strings.TrimSpace(pkg.Name)
@@ -660,146 +681,6 @@ func mapPkgEcosystem(pkg hsAgentPkg, distro, pkgMgr string) (eco, name string) {
 		}
 		return "Debian", name
 	}
-}
-
-func queryOSVBatch(ctx context.Context, url string, pkgs []hsAgentPkg, distro, pkgMgr string) ([]HostFinding, error) {
-	if url == "" {
-		url = defaultOSVURL
-	}
-	queries := make([]osvQuery, 0, len(pkgs))
-	idxMap := make([]int, 0, len(pkgs))
-	for i, p := range pkgs {
-		eco, name := mapPkgEcosystem(p, distro, pkgMgr)
-		ver := strings.TrimSpace(p.Version)
-		if eco == "" || name == "" || ver == "" {
-			continue
-		}
-		queries = append(queries, osvQuery{Package: &osvPkg{Name: name, Ecosystem: eco}, Version: ver})
-		idxMap = append(idxMap, i)
-		if len(queries) >= hostSecMaxPkgsOSV {
-			break
-		}
-	}
-	if len(queries) == 0 {
-		return nil, nil
-	}
-	body, _ := json.Marshal(osvBatchReq{Queries: queries})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	// SSRF: OSV URL is configurable — block cloud metadata / link-local.
-	client := newGuardedHTTPClient(45 * time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("osv http %d: %s", resp.StatusCode, truncateRun(string(raw), 200))
-	}
-	var batch osvBatchResult
-	if err := json.Unmarshal(raw, &batch); err != nil {
-		return nil, err
-	}
-	var findings []HostFinding
-	for ri, r := range batch.Results {
-		if ri >= len(idxMap) {
-			break
-		}
-		p := pkgs[idxMap[ri]]
-		for _, v := range r.Vulns {
-			sev := osvSeverity(v)
-			level := severityToLevel(sev)
-			cve := v.ID
-			for _, alias := range osvAliases(v) {
-				if strings.HasPrefix(alias, "CVE-") {
-					cve = alias
-					break
-				}
-			}
-			title := v.Summary
-			if title == "" {
-				title = cve
-			}
-			findings = append(findings, HostFinding{
-				Level:    level,
-				Category: "cve",
-				ID:       v.ID + "@" + p.Name, // package-scoped so same CVE on different pkgs is distinct
-				Title:    title,
-				Detail:   fmt.Sprintf("%s %s — %s", p.Name, p.Version, cve),
-				Suggest:  pkgUpgradeSuggest(pkgMgr, p.Name),
-				Package:  p.Name,
-				Version:  p.Version,
-				CVE:      cve,
-				Severity: sev,
-			})
-		}
-	}
-	return findings, nil
-}
-
-func osvAliases(v osvVuln) []string {
-	if v.DatabaseSpecific == nil {
-		return nil
-	}
-	raw, ok := v.DatabaseSpecific["cve_id"]
-	if !ok {
-		return nil
-	}
-	switch t := raw.(type) {
-	case string:
-		return []string{t}
-	case []any:
-		var out []string
-		for _, x := range t {
-			if s, ok := x.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return nil
-}
-
-func osvSeverity(v osvVuln) string {
-	if v.DatabaseSpecific != nil {
-		if s, ok := v.DatabaseSpecific["severity"].(string); ok && s != "" {
-			return strings.ToUpper(s)
-		}
-	}
-	for _, s := range v.Severity {
-		sc := strings.ToUpper(s.Score)
-		if strings.Contains(sc, "CRITICAL") {
-			return "CRITICAL"
-		}
-		if strings.Contains(sc, "HIGH") {
-			return "HIGH"
-		}
-		if strings.Contains(sc, "MEDIUM") || strings.Contains(sc, "MODERATE") {
-			return "MEDIUM"
-		}
-		if strings.Contains(sc, "LOW") {
-			return "LOW"
-		}
-		// CVSS numeric
-		var f float64
-		if _, err := fmt.Sscanf(s.Score, "%f", &f); err == nil {
-			if f >= 9 {
-				return "CRITICAL"
-			}
-			if f >= 7 {
-				return "HIGH"
-			}
-			if f >= 4 {
-				return "MEDIUM"
-			}
-			return "LOW"
-		}
-	}
-	return "MEDIUM"
 }
 
 func severityToLevel(sev string) string {
@@ -1033,10 +914,10 @@ func hostLevelToSev(level string) string {
 	}
 }
 
-func (m *hostSecurityManager) hasRunning(hostID string) bool {
+func (m *hostSecurityManager) hasRunning(hostID string, fallbackTimeoutSec int) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.reapStuckLocked(0)
+	m.reapStuckLocked(fallbackTimeoutSec)
 	for _, s := range m.scans {
 		if s != nil && s.HostID == hostID && s.Status == "running" {
 			return true
@@ -1045,8 +926,10 @@ func (m *hostSecurityManager) hasRunning(hostID string) bool {
 	return false
 }
 
-// reapStuck fails scans that have been running longer than timeoutSec+grace.
-// timeoutSec<=0 defaults to 180s; grace defaults to 60s.
+// reapStuck fails scans that have been running longer than their timeout+grace.
+// Each scan is measured against the TimeoutSec it was started with; timeoutSec is
+// the fallback for scans that carry none (older records). <=0 defaults to 180s;
+// grace is 60s (covers the server-side OSV matching after the module returns).
 func (m *hostSecurityManager) reapStuck(timeoutSec int) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1058,13 +941,20 @@ func (m *hostSecurityManager) reapStuckLocked(timeoutSec int) int {
 		timeoutSec = 180
 	}
 	grace := int64(60)
-	limit := int64(timeoutSec) + grace
 	now := time.Now().Unix()
 	n := 0
 	for _, sc := range m.scans {
 		if sc == nil || sc.Status != "running" {
 			continue
 		}
+		// 原来 hasRunning / beginHostSecurityScan 一律按默认 180+60 判，只有 30 秒一次的
+		// 看门狗才传配置值：把 timeout_sec 调大之后，任何一次手动扫描 / 定时轮次都会把
+		// 跑了 240 秒以上、其实还在正常进行的扫描判成超时作废。
+		t := timeoutSec
+		if sc.TimeoutSec > 0 {
+			t = sc.TimeoutSec
+		}
+		limit := int64(t) + grace
 		if sc.StartedAt > 0 && now-sc.StartedAt > limit {
 			sc.Status = "failed"
 			sc.Error = fmt.Sprintf("扫描超时中断（超过 %ds）", limit)
@@ -1127,9 +1017,11 @@ func (s *Server) beginHostSecurityScan(hostID, operator, trigger string) *HostSc
 			Status: "failed", Error: "主机离线，无法启动扫描", Findings: []HostFinding{}, Summary: map[string]int{},
 		}
 	}
+	// 配置在拿 hostSec.mu 之前读：本次扫描按这个有效超时跑，也按它被回收。
+	timeoutSec := s.cfg.HostSecurity().scanTimeoutSec()
 	// Atomic check+insert under one lock to avoid duplicate in-flight scans.
 	s.hostSec.mu.Lock()
-	s.hostSec.reapStuckLocked(0)
+	s.hostSec.reapStuckLocked(timeoutSec)
 	for _, sc := range s.hostSec.scans {
 		if sc != nil && sc.HostID == hostID && sc.Status == "running" {
 			s.hostSec.mu.Unlock()
@@ -1173,6 +1065,7 @@ func (s *Server) beginHostSecurityScan(hostID, operator, trigger string) *HostSc
 		Score:     100,
 		Risk:      "info",
 	}
+	scan.TimeoutSec = timeoutSec
 	s.hostSec.scans = append([]*HostScanResult{scan}, s.hostSec.scans...)
 	if len(s.hostSec.scans) > hostSecMaxScans {
 		s.hostSec.scans = s.hostSec.scans[:hostSecMaxScans]
@@ -1219,7 +1112,11 @@ func (s *Server) completeHostSecurityScan(scanID string) {
 	if !cfg.fimContentDiffEnabled() {
 		args["fim_diff"] = "0"
 	}
-	out, err := s.runAgentModule(hostID, "host_security_scan", args, cfg.TimeoutSec)
+	timeoutSec := scan.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = cfg.scanTimeoutSec()
+	}
+	out, err := s.runAgentModule(hostID, "host_security_scan", args, timeoutSec)
 	finished := time.Now().Unix()
 	if err != nil {
 		errMsg := err.Error()
@@ -1312,7 +1209,7 @@ func (s *Server) completeHostSecurityScan(scanID string) {
 	compliance := summarizeCompliance(findings)
 	cveCount := 0
 	for _, f := range findings {
-		if f.Category == "cve" && f.ID != "osv.unavailable" {
+		if f.Category == "cve" && f.ID != "osv.unavailable" && f.ID != "osv.coverage" {
 			cveCount++
 		}
 	}
@@ -1383,7 +1280,7 @@ func (s *Server) startHostSecurityScheduler() {
 		defer t.Stop()
 		for range t.C {
 			cfg := s.cfg.HostSecurity().withDefaults()
-			if n := s.hostSec.reapStuck(cfg.TimeoutSec); n > 0 {
+			if n := s.hostSec.reapStuck(cfg.scanTimeoutSec()); n > 0 {
 				slog.Info("host security watchdog reaped stuck scans", "count", n)
 			}
 			s.tickHostSecuritySchedule()
@@ -1393,6 +1290,17 @@ func (s *Server) startHostSecurityScheduler() {
 
 func (s *Server) handleHostSecurityScanCancel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// 与 GET / 列表同一把尺子：受限账号不能取消范围外主机的扫描（压掉别人的安全
+	// 态势与 FIM 结果）。扫描 id 的序号与时间戳可从自己的扫描推出来，只剩 4 位随机数。
+	scan := s.hostSec.get(id)
+	if scan == nil {
+		// 状态码保持原来的 409（"不存在或不在运行中"是同一条提示）。
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "扫描不存在或不在运行中"})
+		return
+	}
+	if scan.HostID != "" && !s.requireHostAccess(w, r, scan.HostID) {
+		return
+	}
 	if !s.hostSec.cancelScan(id) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "扫描不存在或不在运行中"})
 		return
@@ -1421,10 +1329,11 @@ func (s *Server) tickHostSecuritySchedule() {
 			ids = append(ids, h.ID)
 		}
 	}
+	timeoutSec := cfg.scanTimeoutSec()
 	sem := make(chan struct{}, 3)
 	for _, id := range ids {
 		hid := id
-		if s.hostSec.hasRunning(hid) {
+		if s.hostSec.hasRunning(hid, timeoutSec) {
 			continue
 		}
 		sem <- struct{}{}
@@ -1474,6 +1383,7 @@ func hostSecScheduleDue(sc *PlaybookSchedule, m *hostSecurityManager, now time.T
 		if m.lastRun[key+":"+day] > 0 {
 			return false
 		}
+		pruneScheduleKeysLocked(m.lastRun, key+":", now)
 		m.lastRun[key+":"+day] = now.Unix()
 		return true
 	case "weekly":
@@ -1481,12 +1391,35 @@ func hostSecScheduleDue(sc *PlaybookSchedule, m *hostSecurityManager, now time.T
 		if !ok || int(now.Weekday()) != sc.Weekday || now.Hour()*60+now.Minute() != mins {
 			return false
 		}
-		wk := now.Format("2006-W02")
+		wk := isoWeekKey(now)
 		if m.lastRun[key+":"+wk] > 0 {
 			return false
 		}
+		pruneScheduleKeysLocked(m.lastRun, key+":", now)
 		m.lastRun[key+":"+wk] = now.Unix()
 		return true
 	}
 	return false
+}
+
+// isoWeekKey formats t's ISO-8601 week as "YYYY-Www".
+//
+// 原来写的是 now.Format("2006-W02")——Go 布局里 "02" 是**几号**而不是第几周：
+// 2026 年 2 月 13 日与 3 月 13 日都得到 "2026-W13"，同一年里落在已用过的日期上的
+// 每周扫描会被当成"本周已跑过"而跳过。
+func isoWeekKey(t time.Time) string {
+	y, w := t.ISOWeek()
+	return fmt.Sprintf("%d-W%02d", y, w)
+}
+
+// pruneScheduleKeysLocked drops per-day / per-week de-dup keys (prefix + suffix)
+// recorded more than two weeks ago; they only need to outlive their own period.
+// The bare interval key (no suffix) is kept.
+func pruneScheduleKeysLocked(lastRun map[string]int64, prefix string, now time.Time) {
+	cutoff := now.Add(-14 * 24 * time.Hour).Unix()
+	for k, at := range lastRun {
+		if strings.HasPrefix(k, prefix) && at < cutoff {
+			delete(lastRun, k)
+		}
+	}
 }

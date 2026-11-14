@@ -22,7 +22,7 @@ func (s *Server) handleIncidentCaseExport(w http.ResponseWriter, r *http.Request
 		return
 	}
 	out := map[string]any{
-		"incident":    inc,
+		"incident":    s.scopeIncidentForViewer(r, inc),
 		"loop":        inc.Loop,
 		"exported_at": time.Now().Unix(),
 	}

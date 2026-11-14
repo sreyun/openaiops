@@ -17,13 +17,14 @@ func (s *Server) userCanAccessHost(u AccountConfig, hostID string) bool {
 	return s.hostAccessFor(u)(hostID)
 }
 
-// hostAccessFor 为一个账号预先算好授权判定所需的全部静态输入，返回一个按主机 ID 判定的
-// 闭包。判定规则与原来逐台调用 userCanAccessHost 完全一致，只是把「复制整张
-// host→folder 映射 + 展开授权文件夹子树」从每台主机一次提到每次请求一次。
+// hostAccessFor 为一个账号预先算好授权判定所需的静态输入（授权主机集合、标签、展开后的
+// 授权分组子树），返回一个按主机 ID 判定的闭包。
 //
-// 原来 filterHostsForUser / filterAlertsForUser 对**每一台主机、每一条告警**都重复这两步：
-// 受限账号看一次主机列表就是 5000 次整表复制，看一次告警面是几千次；而这两个接口每个
-// 控制台每 5 秒各打一次。
+// 每台主机的分组归属 / 分类覆盖在闭包里按 ID 现查（读锁 + 一次 map 查找），**不再整表
+// 复制**：原来构造闭包时要复制整张 host→folder 映射，而 userCanAccessHost 每次调用都
+// 重新构造——告警历史、工单、变更、剧本执行、库存、转发规则等十几处按行过滤的路径
+// 对 200 条记录就要复制 200 次整表（5000 台主机时约百万次 map 写入，且每 5 秒一轮）。
+// 现在构造代价只与分组树大小相关，单台判定是 O(1)。
 func (s *Server) hostAccessFor(u AccountConfig) func(hostID string) bool {
 	return hostAccessCheck(s.cfg, s.store, u)
 }
@@ -43,18 +44,7 @@ func hostAccessCheck(cfg *ConfigStore, store *Store, u AccountConfig) func(hostI
 	for _, t := range u.AllowedTags {
 		tags = append(tags, strings.TrimSpace(t))
 	}
-	var assign map[string]string
-	var allowedFolders map[string]bool
-	if len(u.AllowedFolderIDs) > 0 && cfg != nil {
-		assign = cfg.HostFolderAssign()
-		allowedFolders = map[string]bool{}
-		for _, fid := range u.AllowedFolderIDs {
-			allowedFolders[fid] = true
-			for _, child := range cfg.FolderDescendantIDs(fid) {
-				allowedFolders[child] = true
-			}
-		}
-	}
+	allowedFolders := allowedFolderSetFor(cfg, u)
 	return func(hostID string) bool {
 		if allowedIDs[hostID] {
 			return true
@@ -67,7 +57,17 @@ func hostAccessCheck(cfg *ConfigStore, store *Store, u AccountConfig) func(hostI
 			return false
 		}
 		if len(tags) > 0 {
-			cat := strings.TrimSpace(h.Category)
+			// 标签授权按**有效分类**判定（人工覆盖 / 分组名优先，其次才是 Agent 自报分类），
+			// 与主机列表展示、剧本 category: 目标、冻结窗分类匹配是同一个口径。原来直接比
+			// Agent 自报的 h.Category：管理员把主机挪出「DB」分组后 DB 标签账号照样能开终端，
+			// 而任何一台 Agent 只要自报分类「DB」就能把自己塞进这个账号的范围。
+			cat := h.Category
+			if cfg != nil {
+				if ov, ok := cfg.CategoryOverride(hostID); ok {
+					cat = ov
+				}
+			}
+			cat = strings.TrimSpace(cat)
 			for _, t := range tags {
 				if strings.EqualFold(t, cat) {
 					return true
@@ -78,12 +78,21 @@ func hostAccessCheck(cfg *ConfigStore, store *Store, u AccountConfig) func(hostI
 			// Only host-id / tag rules apply; the id rule was already checked above.
 			return false
 		}
-		folderID := assign[hostID]
+		folderID := cfg.hostFolderAssignment(hostID) // allowedFolders != nil ⇒ cfg != nil
 		if folderID == "" {
 			return false
 		}
 		return allowedFolders[folderID]
 	}
+}
+
+// hostFolderAssignment returns the raw HostFolderAssign entry for one host
+// ("" when the host has no assignment; unlike hostFolderOf it does not map a
+// missing entry to the ungrouped sentinel).
+func (cs *ConfigStore) hostFolderAssignment(hostID string) string {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.cfg.HostFolderAssign[hostID]
 }
 
 func (s *Server) filterHostsForUser(r *http.Request, hosts []*Host) []*Host {
@@ -146,8 +155,9 @@ func (s *Server) requireForwardGroupAccess(w http.ResponseWriter, r *http.Reques
 	if !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return true
 	}
+	can := s.hostAccessFor(u)
 	for _, id := range s.forward.groupRuleIDs(gid) {
-		if rule := s.forward.getRule(id); rule != nil && !s.userCanAccessHost(u, rule.hostID) {
+		if rule := s.forward.getRule(id); rule != nil && !can(rule.hostID) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权访问该主机（主机组/标签授权）"})
 			return false
 		}
@@ -173,9 +183,10 @@ func (s *Server) filterForwardRulesForUser(r *http.Request, rules []forwardInfo)
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return rules
 	}
+	can := s.hostAccessFor(u)
 	out := make([]forwardInfo, 0, len(rules))
 	for _, rule := range rules {
-		if s.userCanAccessHost(u, rule.HostID) {
+		if can(rule.HostID) {
 			out = append(out, rule)
 		}
 	}
@@ -209,11 +220,12 @@ func (s *Server) requirePlaybookExecutionHostAccess(w http.ResponseWriter, r *ht
 	if !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return true
 	}
+	can := s.hostAccessFor(u)
 	for hid := range exec.HostResults {
 		if strings.TrimSpace(hid) == "" {
 			continue
 		}
-		if !s.userCanAccessHost(u, hid) {
+		if !can(hid) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权访问该主机（主机组/标签授权）"})
 			return false
 		}
@@ -228,6 +240,7 @@ func (s *Server) filterPlaybookExecutionsForUser(r *http.Request, list []Playboo
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return list
 	}
+	can := s.hostAccessFor(u)
 	out := make([]PlaybookExecution, 0, len(list))
 	for _, e := range list {
 		allowed := true
@@ -235,7 +248,7 @@ func (s *Server) filterPlaybookExecutionsForUser(r *http.Request, list []Playboo
 			if strings.TrimSpace(hid) == "" {
 				continue
 			}
-			if !s.userCanAccessHost(u, hid) {
+			if !can(hid) {
 				allowed = false
 				break
 			}
@@ -253,13 +266,60 @@ func (s *Server) filterIncidentsForUser(r *http.Request, list []Incident) []Inci
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return list
 	}
+	can := s.hostAccessFor(u)
+	redacted := Tr(r, "incident.topology_rca_scoped")
 	out := make([]Incident, 0, len(list))
 	for _, inc := range list {
-		if strings.TrimSpace(inc.HostID) == "" || s.userCanAccessHost(u, inc.HostID) {
-			out = append(out, inc)
+		if strings.TrimSpace(inc.HostID) == "" || can(inc.HostID) {
+			// 时间线里的「拓扑 RCA」是写入时按全量主机算的摘要，带着范围外的主机名、
+			// 事件标题与变更详情；列表路径不逐条重算（每条都要查硬件变更），直接换成提示。
+			out = append(out, redactTopologyRCAEvents(inc, func() string { return redacted }))
 		}
 	}
 	return out
+}
+
+// redactTopologyRCAEvents returns inc with every topology_rca timeline entry's text
+// replaced by render(). The timeline slice is copied first (incident List/Get hand
+// out shallow copies that share it with the live store). render is called at most
+// once, and only when the incident actually carries such an entry.
+func redactTopologyRCAEvents(inc Incident, render func() string) Incident {
+	idx := -1
+	for i := range inc.Timeline {
+		if inc.Timeline[i].Kind == "topology_rca" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return inc
+	}
+	text := render()
+	tl := make([]IncidentEvent, len(inc.Timeline))
+	copy(tl, inc.Timeline)
+	for i := idx; i < len(tl); i++ {
+		if tl[i].Kind == "topology_rca" {
+			tl[i].Text = text
+			tl[i].Citations = nil
+		}
+	}
+	inc.Timeline = tl
+	return inc
+}
+
+// scopeIncidentForViewer re-renders host-scoped derived content of one incident
+// for the requesting user. Unrestricted callers get the incident unchanged.
+func (s *Server) scopeIncidentForViewer(r *http.Request, inc Incident) Incident {
+	u, ok := s.currentUser(r)
+	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+		return inc
+	}
+	return redactTopologyRCAEvents(inc, func() string {
+		if inc.HostID == "" {
+			return Tr(r, "incident.topology_rca_scoped")
+		}
+		return s.filterTopologyRCAForUser(r, s.computeTopologyRCA(inc.HostID, 7)).Summary
+	})
 }
 
 // filterAlertsForUser drops alerts whose HostID is outside the caller's scope.
@@ -286,9 +346,10 @@ func (s *Server) filterAlertRecordsForUser(r *http.Request, records []AlertRecor
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return records
 	}
+	can := s.hostAccessFor(u)
 	out := make([]AlertRecord, 0, len(records))
 	for _, rec := range records {
-		if rec.HostID == "" || s.userCanAccessHost(u, rec.HostID) {
+		if rec.HostID == "" || can(rec.HostID) {
 			out = append(out, rec)
 		}
 	}
@@ -336,10 +397,11 @@ func (s *Server) filterInventoryRows(r *http.Request, rows []map[string]any) []m
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return rows
 	}
+	can := s.hostAccessFor(u)
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		hid, _ := row["host_id"].(string)
-		if hid != "" && s.userCanAccessHost(u, hid) {
+		if hid != "" && can(hid) {
 			out = append(out, row)
 		}
 	}
@@ -400,6 +462,13 @@ func (s *Server) requireHostIDsAccess(w http.ResponseWriter, r *http.Request, ho
 // did not: a scoped operator could POST target=host:<foreign> (or "all") with
 // schedule.enabled and the server-side scheduler would fire read-only modules
 // (gather_facts / file_head / …) on unauthorized agents with no approval gate.
+//
+// 动态选择器不能按「保存这一刻解析出来的主机」判定：调度器之后每次触发都会**不带
+// 用户上下文**重新解析。category:<当前没人用的分类>、system:windows（此刻还没有 Windows
+// 主机）、空的 folder: 在保存时都解析成 0 台、校验必然通过，等新主机入网 / 改分类 /
+// 挪分组之后，剧本就在范围外的机器上自动跑起来。所以这里只放行**结构上恒为授权子集**
+// 的写法：host:<授权主机>、folder:<授权分组子树内的分组>、category:<授权标签>；
+// system: 与「未分类」这类与授权无关的选择器一律拒绝。
 func (s *Server) requirePlaybookTargetsAccess(w http.ResponseWriter, r *http.Request, pb Playbook) bool {
 	u, ok := s.currentUser(r)
 	if !ok {
@@ -409,20 +478,20 @@ func (s *Server) requirePlaybookTargetsAccess(w http.ResponseWriter, r *http.Req
 	if !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return true
 	}
-	if s.playbooks == nil {
-		return true
+	allowedFolders := s.userAllowedFolderSet(u)
+	allowedTags := map[string]bool{}
+	for _, t := range u.AllowedTags {
+		if t = strings.TrimSpace(t); t != "" {
+			allowedTags[strings.ToLower(t)] = true
+		}
 	}
-	allHosts := s.store.ListHosts()
+	uncategorized := Tz("playbook.uncategorized")
+	deny := func(msg string) bool {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": msg})
+		return false
+	}
 	seen := map[string]bool{}
 	var ids []string
-	add := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			return
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
 	for _, step := range pb.Steps {
 		parts := splitPlaybookTargets(step.Target)
 		if len(parts) == 0 {
@@ -430,22 +499,58 @@ func (s *Server) requirePlaybookTargetsAccess(w http.ResponseWriter, r *http.Req
 		}
 		for _, part := range parts {
 			part = strings.TrimSpace(part)
-			if part == "" || part == "all" {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "主机范围授权账号不能将剧本目标设为全部主机"})
-				return false
-			}
-			if strings.HasPrefix(part, "host:") {
-				add(part[len("host:"):])
-				continue
-			}
-			for _, h := range s.playbooks.resolveOneTarget(part, allHosts) {
-				if h != nil {
-					add(h.ID)
+			switch {
+			case part == "" || part == "all":
+				return deny("主机范围授权账号不能将剧本目标设为全部主机")
+			case strings.HasPrefix(part, "host:"):
+				if id := strings.TrimSpace(part[len("host:"):]); id != "" && !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
 				}
+			case strings.HasPrefix(part, "folder:"):
+				fid := strings.TrimSpace(part[len("folder:"):])
+				if fid == "" || fid == HostFolderUngroupedID || !allowedFolders[fid] {
+					return deny("主机范围授权账号只能将剧本目标设为授权分组（含其子分组）")
+				}
+			case strings.HasPrefix(part, "category:"):
+				cat := strings.TrimSpace(part[len("category:"):])
+				// resolveOneTarget 按有效分类精确匹配；标签授权按有效分类忽略大小写匹配，
+				// 前者解析出的主机恒为后者的子集。「未分类」解析的是分类为空的主机，与标签无关。
+				if cat == "" || cat == uncategorized || !allowedTags[strings.ToLower(cat)] {
+					return deny("主机范围授权账号只能将剧本目标设为授权标签对应的分类")
+				}
+			default:
+				return deny("主机范围授权账号不能使用 system: 等动态选择器作为剧本目标")
 			}
 		}
 	}
 	return s.requireHostIDsAccess(w, r, ids)
+}
+
+// userAllowedFolderSet expands the caller's AllowedFolderIDs to the full set of
+// folder ids they cover (each allowed folder plus all descendants). Nil when the
+// account has no folder restriction.
+func (s *Server) userAllowedFolderSet(u AccountConfig) map[string]bool {
+	return allowedFolderSetFor(s.cfg, u)
+}
+
+// allowedFolderSetFor is userAllowedFolderSet without a *Server: hostAccessCheck
+// (also used by the Notifier, which holds only config + store) needs it.
+func allowedFolderSetFor(cfg *ConfigStore, u AccountConfig) map[string]bool {
+	if len(u.AllowedFolderIDs) == 0 || cfg == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, fid := range u.AllowedFolderIDs {
+		if fid == "" {
+			continue
+		}
+		out[fid] = true
+		for _, child := range cfg.FolderDescendantIDs(fid) {
+			out[child] = true
+		}
+	}
+	return out
 }
 
 // topologyRefsHostIDs extracts concrete host ids referenced by topology node refs
@@ -486,17 +591,26 @@ func (s *Server) requireTopologyEdgeAccess(w http.ResponseWriter, r *http.Reques
 	return s.requireHostIDsAccess(w, r, s.topologyRefsHostIDs(e.From, e.To))
 }
 
-// filterTopologyRCAForUser drops related hosts / incidents / changes outside the
-// caller's host scope. RCA already gates the seed host; without this filter,
+// filterTopologyRCAForUser drops related hosts / incidents / changes / upstream and
+// downstream refs outside the caller's host scope, then re-renders Summary and
+// Hints from what is left. RCA already gates the seed host; without this filter,
 // same_category soft links and crafted edges disclose foreign host timelines.
+//
+// Summary 必须重算：computeTopologyRCA 是按**全量**结果拼的短文（主机名、"#ID 标题"、
+// "动作 类型 部件 @主机名"），只裁列表不重算，界面直接展示 j.summary 照样全漏。
 func (s *Server) filterTopologyRCAForUser(r *http.Request, rca TopologyRCA) TopologyRCA {
 	u, ok := s.currentUser(r)
-	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) || rca.HostID == "" {
 		return rca
 	}
 	can := s.hostAccessFor(u)
-	hosts := rca.RelatedHosts[:0]
 	kept := map[string]bool{rca.HostID: true}
+	inScope := func(id string) bool {
+		id = strings.TrimSpace(id)
+		return id != "" && (kept[id] || can(id))
+	}
+	// 不原地裁切：调用方可能还持有同一底层数组（例如先算好再按人过滤）。
+	hosts := make([]TopologyHostHit, 0, len(rca.RelatedHosts))
 	for _, h := range rca.RelatedHosts {
 		if can(h.HostID) {
 			hosts = append(hosts, h)
@@ -504,20 +618,63 @@ func (s *Server) filterTopologyRCAForUser(r *http.Request, rca TopologyRCA) Topo
 		}
 	}
 	rca.RelatedHosts = hosts
-	incs := rca.OpenIncidents[:0]
+	incs := make([]TopologyIncHit, 0, len(rca.OpenIncidents))
 	for _, inc := range rca.OpenIncidents {
-		if kept[inc.HostID] || can(inc.HostID) {
+		if inScope(inc.HostID) {
 			incs = append(incs, inc)
 		}
 	}
 	rca.OpenIncidents = incs
-	chs := rca.RecentChanges[:0]
+	chs := make([]TopologyChangeHit, 0, len(rca.RecentChanges))
 	for _, c := range rca.RecentChanges {
-		if kept[c.HostID] || can(c.HostID) {
+		// 运维变更行的 HostID 是逗号拼起来的多台主机：逐台判定，全部在范围内才保留。
+		allIn, hasID := true, false
+		for _, id := range strings.Split(c.HostID, ",") {
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			hasID = true
+			if !inScope(id) {
+				allIn = false
+				break
+			}
+		}
+		if hasID && allIn {
 			chs = append(chs, c)
 		}
 	}
 	rca.RecentChanges = chs
+	cats := s.hostCategorySnapshot()
+	nodeOK := func(ref string) bool {
+		ref = normalizeTopoRef(ref)
+		if topoRefKind(ref) == "host" {
+			return inScope(topoRefValue(ref))
+		}
+		// cat: / svc: 等逻辑节点：只要展开出的主机里有一台在范围内就保留；
+		// 展开结果全是范围外主机时，节点名与边备注本身就在描述别人的机器，丢掉。
+		hids := s.expandTopoRefToHosts(ref, cats)
+		if len(hids) == 0 {
+			return true
+		}
+		for _, hid := range hids {
+			if inScope(hid) {
+				return true
+			}
+		}
+		return false
+	}
+	filterNodes := func(list []TopologyNodeHit) []TopologyNodeHit {
+		out := make([]TopologyNodeHit, 0, len(list))
+		for _, n := range list {
+			if nodeOK(n.Ref) {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	rca.Upstream = filterNodes(rca.Upstream)
+	rca.Downstream = filterNodes(rca.Downstream)
+	finalizeTopologyRCA(&rca, len(s.cfg.TopologyEdges()) > 0)
 	return rca
 }
 
@@ -544,19 +701,6 @@ func changeRecordHostIDs(rec ChangeRecord) []string {
 	return out
 }
 
-func (s *Server) userCanAccessAllHosts(u AccountConfig, hostIDs []string) bool {
-	for _, id := range hostIDs {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
-		if !s.userCanAccessHost(u, id) {
-			return false
-		}
-	}
-	return true
-}
-
 // requireChangeAccess enforces host scope on an existing change record.
 func (s *Server) requireChangeAccess(w http.ResponseWriter, r *http.Request, rec ChangeRecord) bool {
 	return s.requireHostIDsAccess(w, r, changeRecordHostIDs(rec))
@@ -570,25 +714,46 @@ func (s *Server) filterChangesForUser(r *http.Request, list []ChangeRecord) []Ch
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return list
 	}
+	can := s.hostAccessFor(u)
 	out := make([]ChangeRecord, 0, len(list))
 	for _, rec := range list {
 		ids := changeRecordHostIDs(rec)
-		if len(ids) == 0 || s.userCanAccessAllHosts(u, ids) {
+		if len(ids) == 0 || allHostsAllowed(can, ids) {
 			out = append(out, rec)
 		}
 	}
 	return out
 }
 
-// requireChangeWindowHosts gates freeze-window mutate: global windows (no host_ids
-// and no categories) are admin-only; listed hosts must be in scope; categories expand
-// freeze to every host in that category (OR-matched with host_ids in activeFreezeWindow),
-// so they require a matching AllowedTags entry (or admin).
+// allHostsAllowed reports whether every non-empty id passes the access predicate.
+func allHostsAllowed(can func(string) bool, hostIDs []string) bool {
+	for _, id := range hostIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if !can(id) {
+			return false
+		}
+	}
+	return true
+}
+
+// requireChangeWindowHosts gates freeze-window mutate for host-scoped accounts:
+// global windows (no host_ids and no categories) are admin-only; listed hosts must
+// be in scope; categories expand freeze to every host in that category (OR-matched
+// with host_ids in activeFreezeWindow), so they require a matching AllowedTags entry.
+//
+// 只约束**受主机范围限制**的账号：未设限的 operator 本来就能操作全部主机，
+// 原来对所有非管理员一刀切，把默认 operator 建 / 改 / 删分类窗与全局窗也一并拦掉了。
 func (s *Server) requireChangeWindowHosts(w http.ResponseWriter, r *http.Request, hostIDs, categories []string) bool {
 	u, ok := s.currentUser(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return false
+	}
+	if roleRank(u.Role) >= roleRank(RoleAdmin) || !u.hostScopeRestricted() {
+		return true
 	}
 	hasHosts, hasCats := false, false
 	for _, id := range hostIDs {
@@ -606,13 +771,10 @@ func (s *Server) requireChangeWindowHosts(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if !hasHosts && !hasCats {
-		if roleRank(u.Role) < roleRank(RoleAdmin) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "全局变更窗口仅管理员可配置"})
-			return false
-		}
-		return true
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "全局变更窗口仅管理员可配置"})
+		return false
 	}
-	if hasCats && roleRank(u.Role) < roleRank(RoleAdmin) {
+	if hasCats {
 		if len(u.AllowedTags) == 0 {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "分类范围变更窗口仅管理员或标签授权账号可配置"})
 			return false
@@ -634,6 +796,46 @@ func (s *Server) requireChangeWindowHosts(w http.ResponseWriter, r *http.Request
 	return true
 }
 
+// filterChangeWindowsForUser trims the freeze-window list for host-scoped accounts:
+// out-of-scope host ids are removed from each window, and a window that is bound
+// only to foreign hosts (no categories, no in-scope host) is hidden. Global and
+// category windows stay visible so the user still knows when their hosts are frozen.
+func (s *Server) filterChangeWindowsForUser(r *http.Request, list []ChangeWindow) []ChangeWindow {
+	u, ok := s.currentUser(r)
+	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+		return list
+	}
+	can := s.hostAccessFor(u)
+	out := make([]ChangeWindow, 0, len(list))
+	for _, wdw := range list {
+		hadHosts := false
+		var mine []string
+		for _, id := range wdw.HostIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			hadHosts = true
+			if can(id) {
+				mine = append(mine, id)
+			}
+		}
+		hasCats := false
+		for _, c := range wdw.Categories {
+			if strings.TrimSpace(c) != "" {
+				hasCats = true
+				break
+			}
+		}
+		if hadHosts && len(mine) == 0 && !hasCats {
+			continue
+		}
+		wdw.HostIDs = mine
+		out = append(out, wdw)
+	}
+	return out
+}
+
 // hostLogVisibility 返回一个"这台主机的日志能不能给这个人看"的谓词，不受限时返回 nil
 // （调用方据此跳过过滤，零开销）。
 //
@@ -644,14 +846,15 @@ func (s *Server) hostLogVisibility(r *http.Request) func(string) bool {
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return nil
 	}
-	// 结果缓存在闭包里：一次检索会对同一批 host_id 反复提问，而 userCanAccessHost
-	// 每次都要查主机、查分组、展开子分组，逐条现算会把日志检索拖慢一个量级。
+	// 授权输入只构造一次，结果再按 host_id 缓存在闭包里：一次检索会对同一批 host_id
+	// 反复提问（每次都要查主机、查分组），逐条现算会把日志检索拖慢一个量级。
+	can := s.hostAccessFor(u)
 	cache := map[string]bool{}
 	return func(hostID string) bool {
 		if v, hit := cache[hostID]; hit {
 			return v
 		}
-		v := s.userCanAccessHost(u, hostID)
+		v := can(hostID)
 		cache[hostID] = v
 		return v
 	}
@@ -661,9 +864,10 @@ func (s *Server) filterRemediationRunsForUser(r *http.Request, list []Remediatio
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return list
 	}
+	can := s.hostAccessFor(u)
 	out := make([]RemediationRun, 0, len(list))
 	for _, run := range list {
-		if run.HostID == "" || s.userCanAccessHost(u, run.HostID) {
+		if run.HostID == "" || can(run.HostID) {
 			out = append(out, run)
 		}
 	}
@@ -675,9 +879,10 @@ func (s *Server) filterTicketsForUser(r *http.Request, list []Ticket) []Ticket {
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return list
 	}
+	can := s.hostAccessFor(u)
 	out := make([]Ticket, 0, len(list))
 	for _, tk := range list {
-		if s.userCanAccessTicket(u, tk) {
+		if allHostsAllowed(can, s.ticketHostIDs(tk)) {
 			out = append(out, tk)
 		}
 	}
@@ -811,10 +1016,5 @@ func (s *Server) userCanAccessTicket(u AccountConfig, tk Ticket) bool {
 	if len(hosts) == 0 {
 		return true
 	}
-	for _, h := range hosts {
-		if !s.userCanAccessHost(u, h) {
-			return false
-		}
-	}
-	return true
+	return allHostsAllowed(s.hostAccessFor(u), hosts)
 }

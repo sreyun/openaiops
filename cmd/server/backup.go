@@ -111,9 +111,7 @@ func (cs *ConfigStore) CmdPolicy() CmdPolicyConfig {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
 	p := cs.cfg.CmdPolicy
-	if p.Mode == "" {
-		p.Mode = "strict"
-	}
+	p.Mode = normalizeCmdPolicyMode(p.Mode)
 	return p
 }
 
@@ -139,9 +137,8 @@ func (cs *ConfigStore) SetBackupCfg(b BackupConfig) error {
 }
 
 func (cs *ConfigStore) SetCmdPolicy(p CmdPolicyConfig) error {
-	if p.Mode == "" {
-		p.Mode = "strict"
-	}
+	// "Strict" / " advisory " / 未知值：统一归一，未知按 strict（失败即关闭）。
+	p.Mode = normalizeCmdPolicyMode(p.Mode)
 	cs.mu.Lock()
 	cs.cfg.CmdPolicy = p
 	cs.mu.Unlock()
