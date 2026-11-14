@@ -12,6 +12,7 @@ func TestDiagCommandBlocksSensitivePathVariants(t *testing.T) {
 		"tail -n 50 /opt/aiops-agent/config.yaml",
 		"tail -n 50 /opt/aiops-agent/config.yml",
 		"cat /etc/aiops/config.yaml",
+		"cat /opt/aiops-agent/config.yml",
 		"cat /proc/self/environ",
 		"head /home/u/.ssh/id_rsa",
 		"cat /srv/certs/server.key",

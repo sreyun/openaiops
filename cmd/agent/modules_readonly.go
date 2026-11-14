@@ -272,6 +272,8 @@ func agentOwnSecretPath(norm string) bool {
 			}
 		}
 	}
+	// config.yml 与 config.yaml 同权：启动探测、升级助手、文档都认它，漏掉等于
+	// 换个后缀就能用 file_head / java_exception_scan 把安装 token 读走。
 	for _, f := range []string{"config.yaml", "config.yml", "config.json", "agent_state.json"} {
 		if strings.HasSuffix(norm, "/"+f) || norm == f {
 			if exe, err := os.Executable(); err == nil {
