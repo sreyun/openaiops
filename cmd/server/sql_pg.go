@@ -405,9 +405,11 @@ func pgKillSession(c MySQLConnection, pid int64) error {
 
 // pgQueryReadOnly runs a single SELECT/WITH/VALUES and returns columns + row maps.
 //
-// Guard must match the SQL workbench (prepareSQLRead): ForbiddenWrite alone misses
-// DML embedded after "(" in a CTE (e.g. WITH x AS (DELETE FROM t RETURNING *) …),
-// which PostgreSQL will still execute when the outer SELECT runs.
+// Guard must match the SQL workbench (prepareSQLRead / StrictReadOnlyPostgres):
+// ForbiddenWrite alone historically missed CTE-embedded DML after "(" and, until
+// the bare " into " denylist entry, PostgreSQL `SELECT … INTO new_table` which
+// creates a table. Dashboard / datasource / SREyun panels all share this helper
+// and have no SESSION READ ONLY transaction to catch what the denylist misses.
 func pgQueryReadOnly(c MySQLConnection, sqlText string, limit int) (cols []string, rows []map[string]any, err error) {
 	sqlText = strings.TrimSpace(sqlText)
 	if sqlText == "" {

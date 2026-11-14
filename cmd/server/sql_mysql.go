@@ -706,7 +706,8 @@ func stringifySQLVal(v any) any {
 // mysqlQueryReadOnly runs a single SELECT/WITH for datasource / dashboard panels.
 //
 // Same StrictReadOnly gate as the SQL workbench — ForbiddenWrite alone misses
-// mutating keywords glued after "(" inside CTEs / subqueries.
+// mutating keywords glued after "(" inside CTEs / subqueries, and (historically)
+// bare SELECT … INTO forms that StrictReadOnly already rejected.
 func mysqlQueryReadOnly(c MySQLConnection, sqlText string, limit int) ([]string, []map[string]any, error) {
 	sqlText = strings.TrimSpace(sqlText)
 	if sqlText == "" {
