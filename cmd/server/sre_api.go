@@ -2248,16 +2248,23 @@ func (s *Server) handleAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	msgs = append(msgs, compactHistory(histMsgs, 8)...) // 无会话缓存入口：用无 LLM 的廉价压缩，避免每轮同步摘要
 	msgs = append(msgs, map[string]string{"role": "user", "content": req.Message})
+	if gErr := checkAICostGuardrail(cfg, msgs); gErr != nil {
+		writeSSEErrorFrame(w, gErr)
+		return
+	}
 
+	// 用量槽位：provider 回报的 token 落在这里，由下面的 recordAICallActor 精确记账。
+	callCtx, usageSlot := withAIUsageSlot(r.Context())
+	defer endAIUsageSlot(usageSlot)
 	start := time.Now()
-	reply, err := streamChat(r.Context(), w, cfg, msgs, nil)
+	reply, err := streamChat(callCtx, w, cfg, msgs, nil)
 	errStr := ""
 	if err != nil {
 		errStr = err.Error()
 	}
-	s.recordAICallActor(r.Context(), "chat", cfg.Model, s.actorName(r), time.Since(start).Milliseconds(), err == nil, errStr, memHits, skillHits, reply)
+	s.recordAICallActor(callCtx, "chat", cfg.Model, s.actorName(r), time.Since(start).Milliseconds(), err == nil, errStr, memHits, skillHits, reply)
 	// 未经人工验证的模型输出默认不进入跨会话 RAG；管理员显式接受污染风险后才可开启。
-	if s.shouldRememberUnverifiedAIOutput() && strings.TrimSpace(reply) != "" {
+	if err == nil && s.shouldRememberUnverifiedAIOutput() && strings.TrimSpace(reply) != "" {
 		go s.rememberAI("chat", "ai_chat", "【用户】\n"+req.Message+"\n\n【AI】\n"+reply)
 	}
 }
@@ -2800,6 +2807,7 @@ func (s *Server) handleAIAssistFeedback(w http.ResponseWriter, r *http.Request) 
 		}
 		s.pg.markAIRunFeedback(req.AssistID, req.Action)
 	}
+	s.assistStore.setRunFeedback(req.AssistID, req.Action) // 热缓存里的 run 详情同步反馈状态
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok", "feedback_recorded": true, "learning_queued": learningQueued,
 		"feedback_persisted": feedbackPersisted, "learned": learningQueued, "source": src,
@@ -2962,7 +2970,9 @@ func (s *Server) handleDiagnoseIncident(w http.ResponseWriter, r *http.Request) 
 		writeDiagnoseStage(w, "context", "正在整理事件上下文…")
 		// AI mode: use rich context (metrics + alerts + logs + RAG + rules)
 		sys := s.buildIncidentDiagnosisPrompt(inc)
-		liveExtra, liveCites := s.gatherLiveDiagnoseEvidence(inc)
+		// 实时证据按请求者的主机范围取：平台级（无主机）事件对受限账号也开放，不能借它把
+		// 范围外主机的活动告警带进提示词和 RAG 引用帧。
+		liveExtra, liveCites := s.gatherLiveDiagnoseEvidence(inc, s.requestHostScope(r))
 		sys += liveExtra
 		for _, e := range inc.Timeline {
 			if e.Kind == "ai_diagnosis" && e.Text != "" {
@@ -3015,28 +3025,37 @@ func (s *Server) handleDiagnoseIncident(w http.ResponseWriter, r *http.Request) 
 		}
 		// 诊断生成：配置了 MoA 则多模型集成研判，否则单模型 + FallbackModels；两者都流式且不发 [DONE]。
 		var diag string
+		var diagErr error
 		usedModel := cfg.Model
+		// 用量槽位：诊断正文（含 fallback / MoA 各提案）与自我校验的 token 一并记在这条 diagnose 记录上。
+		diagCtx, diagSlot := withAIUsageSlot(r.Context())
+		defer endAIUsageSlot(diagSlot)
 		diagStart := time.Now()
-		if len(moaModelList(cfg)) > 1 {
+		if gErr := checkAICostGuardrail(cfg, diagMsgs); gErr != nil {
+			diagErr = gErr
+			writeSSEErrorFrame(w, gErr)
+		} else if len(moaModelList(cfg)) > 1 {
 			writeDiagnoseStage(w, "moa", "多模型集成研判中…")
-			diag = aiChatMoAStream(r.Context(), w, cfg, diagMsgs)
+			diag = aiChatMoAStream(diagCtx, w, cfg, diagMsgs)
 		} else {
 			writeDiagnoseStage(w, "generate", "AI 生成诊断结论…")
-			var err error
-			diag, usedModel, err = s.streamChatWithFallback(r.Context(), w, cfg, diagMsgs, nil, false, aiCallOpts{})
-			if err != nil && strings.TrimSpace(diag) == "" {
-				diag, _ = streamChatNoDone(r.Context(), w, cfg, diagMsgs, nil)
-				usedModel = cfg.Model
+			diag, usedModel, diagErr = s.streamChatWithFallback(diagCtx, w, cfg, diagMsgs, nil, false, aiCallOpts{})
+			if diagErr != nil {
+				// 主模型与全部 fallback 都失败后才发**一帧**错误。此前这里会把主模型整段再跑一遍，
+				// 而 streamChatWithFallback 从不返回错误，所以这段兜底从来没执行过。
+				writeSSEErrorFrame(w, diagErr)
 			}
 			if usedModel == "" {
 				usedModel = cfg.Model
 			}
 		}
+		// 失败（含流到一半超时 / 断开）的半截正文不算诊断结论：不写时间线、不进记忆。
+		diagOK := diagErr == nil && strings.TrimSpace(diag) != ""
 		// 自我校验（可选）：独立第二遍对照证据复核结论，流式续写到同一响应。
 		verify := ""
-		if cfg.SelfVerify && strings.TrimSpace(diag) != "" {
+		if cfg.SelfVerify && diagOK {
 			writeDiagnoseStage(w, "verify", "自我校验中…")
-			verify = streamSelfVerify(r.Context(), w, cfg, sys, diag)
+			verify = streamSelfVerify(diagCtx, w, cfg, sys, diag)
 		}
 		writeDiagnoseStage(w, "done", "诊断完成")
 		full := diag
@@ -3044,9 +3063,13 @@ func (s *Server) handleDiagnoseIncident(w http.ResponseWriter, r *http.Request) 
 			full += "\n\n🔎 自我校验：\n" + verify
 		}
 		diagLat := time.Since(diagStart).Milliseconds()
-		s.recordAICallActor(r.Context(), "diagnose", usedModel, s.actorName(r), diagLat,
-			strings.TrimSpace(diag) != "", "", memHits, skillHits, full)
-		if diag != "" {
+		diagErrStr := ""
+		if diagErr != nil {
+			diagErrStr = diagErr.Error()
+		}
+		s.recordAICallActor(diagCtx, "diagnose", usedModel, s.actorName(r), diagLat,
+			diagOK, diagErrStr, memHits, skillHits, full)
+		if diagOK {
 			runID := newOpaqueID("run_")
 			okVerify := diagnosisEvidenceOK(cites)
 			if cfg.SelfVerify && strings.TrimSpace(verify) != "" && strings.Contains(verify, "不一致") {
@@ -3089,7 +3112,7 @@ func (s *Server) handleDiagnoseIncident(w http.ResponseWriter, r *http.Request) 
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
-		if diag != "" {
+		if diagOK {
 			s.incidents.AddEventWithCitations(id, "ai_diagnosis", "AI", full, cites)
 			s.store.MarkDirty()
 			go s.saveDiagnosisEmbedding(id, inc, full)
@@ -3309,8 +3332,18 @@ func (s *Server) handleDiagnoseChatIncident(w http.ResponseWriter, r *http.Reque
 
 	// streamChat 成功时已发 [DONE]，失败时发 error 帧（前端 onError 即终止），故此处无需再补发 [DONE]
 	// ——与 handleAIChat / handleAIAssist 保持一致。
-	reply, _ := streamChat(r.Context(), w, cfg, msgs, images)
-	if reply != "" {
+	// 诊断追问同样记账（此前这条交互路径不进 AI 用量/成本，失败也不进自身故障归口）。
+	chatCtx, usageSlot := withAIUsageSlot(r.Context())
+	defer endAIUsageSlot(usageSlot)
+	start := time.Now()
+	reply, chatErr := streamChat(chatCtx, w, cfg, msgs, images)
+	chatErrStr := ""
+	if chatErr != nil {
+		chatErrStr = chatErr.Error()
+	}
+	s.recordAICallActor(chatCtx, "diagnose_chat", cfg.Model, s.actorName(r), time.Since(start).Milliseconds(),
+		chatErr == nil, chatErrStr, 0, 0, reply)
+	if chatErr == nil && reply != "" {
 		s.saveDiagnosisChatTurn(id, req.Message, reply)
 		go s.saveDiagnosisEmbedding(id, inc, reply)
 		if s.shouldRememberUnverifiedAIOutput() {
@@ -4235,8 +4268,24 @@ func (s *Server) handleSreyunChat(w http.ResponseWriter, r *http.Request) {
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
+	// 成本护栏：Hermes 的系统提示词与工具结果在循环里才装配，这里按用户提交的正文 + 历史
+	// 估算输入侧——单是这部分已超护栏就不必进循环。
+	guardMsgs := []map[string]string{{"role": "user", "content": msg}}
+	for _, h := range req.History {
+		for _, content := range h {
+			guardMsgs = append(guardMsgs, map[string]string{"role": "user", "content": content})
+		}
+	}
+	if gErr := checkAICostGuardrail(cfg, guardMsgs); gErr != nil {
+		writeSSEErrorFrame(w, gErr)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		return
+	}
+	// 用量槽位：整轮工具循环里每次 provider 调用的 token 都累加到这里，由下面一条记录落账。
+	chatCtx, usageSlot := withAIUsageSlot(r.Context())
+	defer endAIUsageSlot(usageSlot)
 	start := time.Now()
-	reply, loopMeta, chatErr := s.sreyun.Chat(r.Context(), session, msg, images, true, w)
+	reply, loopMeta, chatErr := s.sreyun.Chat(chatCtx, session, msg, images, true, w)
 	errStr := ""
 	if chatErr != nil {
 		errStr = chatErr.Error()
@@ -4246,7 +4295,7 @@ func (s *Server) handleSreyunChat(w http.ResponseWriter, r *http.Request) {
 	if loopMeta.FallbackModel != "" {
 		usedModel = loopMeta.FallbackModel
 	}
-	s.recordAICallActor(r.Context(), "sreyun", usedModel, s.actorName(r), lat,
+	s.recordAICallActor(chatCtx, "sreyun", usedModel, s.actorName(r), lat,
 		chatErr == nil && strings.TrimSpace(reply) != "", errStr, 0, 0, reply)
 	runID := newOpaqueID("run_")
 	reqID := requestIDFrom(r)

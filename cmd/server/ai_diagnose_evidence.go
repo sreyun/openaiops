@@ -9,7 +9,13 @@ import (
 
 // gatherLiveDiagnoseEvidence pulls fresh host/alert signals into the diagnose prompt
 // before the LLM runs — deterministic, no LLM round-trip.
-func (s *Server) gatherLiveDiagnoseEvidence(inc Incident) (extra string, cites []RAGCitation) {
+//
+// canHost is the requester's host scope (nil = unrestricted). Host-scoped users
+// may diagnose platform-level incidents (HostID == ""), and for those every active
+// alert used to qualify — the top five from ANY host went into the prompt and,
+// as citations, straight to the client. Alerts bound to a host outside the scope
+// are now skipped.
+func (s *Server) gatherLiveDiagnoseEvidence(inc Incident, canHost func(hostID string) bool) (extra string, cites []RAGCitation) {
 	if s == nil {
 		return "", nil
 	}
@@ -54,6 +60,9 @@ func (s *Server) gatherLiveDiagnoseEvidence(inc Incident) (extra string, cites [
 		var cand []scoredAlert
 		for _, a := range s.notifier.ActiveAlerts() {
 			if inc.HostID != "" && a.HostID != "" && a.HostID != inc.HostID {
+				continue
+			}
+			if canHost != nil && a.HostID != "" && !canHost(a.HostID) {
 				continue
 			}
 			lvl := 1
@@ -115,41 +124,79 @@ func (s *Server) loopVerifyHostSignals(inc Incident) (ok bool, notes []string) {
 		return false, []string{"主机无最新采样，无法做指标回验"}
 	}
 	m := h.Latest.Metrics
-	th := Thresholds{CPUCrit: 90, MemCrit: 90, DiskCrit: 90}
+	th := StandardThresholds()
 	if s.cfg != nil {
 		th = s.cfg.Thresholds()
-		if th.CPUCrit <= 0 {
-			th.CPUCrit = 90
-		}
-		if th.MemCrit <= 0 {
-			th.MemCrit = 90
-		}
-		if th.DiskCrit <= 0 {
-			th.DiskCrit = 90
+		def := StandardThresholds()
+		for _, p := range []struct{ v, d *float64 }{
+			{&th.CPUCrit, &def.CPUCrit}, {&th.MemCrit, &def.MemCrit}, {&th.DiskCrit, &def.DiskCrit},
+			{&th.DiskIOCrit, &def.DiskIOCrit}, {&th.IOPSCrit, &def.IOPSCrit}, {&th.LoadCrit, &def.LoadCrit},
+		} {
+			if *p.v <= 0 {
+				*p.v = *p.d
+			}
 		}
 	}
-	typ := strings.ToLower(inc.Type + " " + inc.Key + " " + inc.Title)
-	switch {
-	case strings.Contains(typ, "cpu"):
+	switch loopVerifySignalKind(inc) {
+	case "cpu":
 		if m.CPUPercent >= th.CPUCrit {
 			ok = false
 			notes = append(notes, fmt.Sprintf("CPU 仍高（%.1f%% ≥ 严重阈值 %.0f%%）", m.CPUPercent, th.CPUCrit))
 		} else {
 			notes = append(notes, fmt.Sprintf("CPU 已回落（%.1f%% < %.0f%%）", m.CPUPercent, th.CPUCrit))
 		}
-	case strings.Contains(typ, "mem") || strings.Contains(typ, "memory") || strings.Contains(typ, "内存"):
+	case "memory":
 		if m.MemPercent >= th.MemCrit {
 			ok = false
 			notes = append(notes, fmt.Sprintf("内存仍高（%.1f%% ≥ 严重阈值 %.0f%%）", m.MemPercent, th.MemCrit))
 		} else {
 			notes = append(notes, fmt.Sprintf("内存已回落（%.1f%% < %.0f%%）", m.MemPercent, th.MemCrit))
 		}
-	case strings.Contains(typ, "disk") || strings.Contains(typ, "磁盘"):
-		if m.DiskPercent >= th.DiskCrit {
+	case "disk":
+		// 与告警同口径：有分区明细时取最满的挂载点，而不是整机汇总值。
+		usage, where := m.DiskPercent, ""
+		for i, d := range m.Disks {
+			if i == 0 || d.Percent > usage {
+				usage, where = d.Percent, d.Path
+			}
+		}
+		label := "磁盘"
+		if where != "" {
+			label = "磁盘 " + where
+		}
+		if usage >= th.DiskCrit {
 			ok = false
-			notes = append(notes, fmt.Sprintf("磁盘仍高（%.1f%% ≥ 严重阈值 %.0f%%）", m.DiskPercent, th.DiskCrit))
+			notes = append(notes, fmt.Sprintf("%s 仍高（%.1f%% ≥ 严重阈值 %.0f%%）", label, usage, th.DiskCrit))
 		} else {
-			notes = append(notes, fmt.Sprintf("磁盘已回落（%.1f%% < %.0f%%）", m.DiskPercent, th.DiskCrit))
+			notes = append(notes, fmt.Sprintf("%s 已回落（%.1f%% < %.0f%%）", label, usage, th.DiskCrit))
+		}
+	case "diskio":
+		// 磁盘 IO 事件比对 IO 利用率，而不是磁盘容量——容量正常不代表 IO 已不再打满。
+		if m.DiskIOUtilPercent >= th.DiskIOCrit {
+			ok = false
+			notes = append(notes, fmt.Sprintf("磁盘 IO 仍高（利用率 %.1f%% ≥ 严重阈值 %.0f%%）", m.DiskIOUtilPercent, th.DiskIOCrit))
+		} else {
+			notes = append(notes, fmt.Sprintf("磁盘 IO 已回落（利用率 %.1f%% < %.0f%%）", m.DiskIOUtilPercent, th.DiskIOCrit))
+		}
+	case "iops":
+		iops := m.DiskReadIOPS + m.DiskWriteIOPS
+		if iops >= th.IOPSCrit {
+			ok = false
+			notes = append(notes, fmt.Sprintf("IOPS 仍高（%.0f ≥ 严重阈值 %.0f）", iops, th.IOPSCrit))
+		} else {
+			notes = append(notes, fmt.Sprintf("IOPS 已回落（%.0f < %.0f）", iops, th.IOPSCrit))
+		}
+	case "load":
+		if m.CPUCores <= 0 {
+			notes = append(notes, fmt.Sprintf("负载 Load5 %.2f（未上报 CPU 核数，无法按阈值回验）", m.Load5))
+			break
+		}
+		crit := float64(m.CPUCores) * th.LoadCrit
+		if m.Load5 >= crit {
+			ok = false
+			notes = append(notes, fmt.Sprintf("负载仍高（Load5 %.2f ≥ %d 核 × %.1f）", m.Load5, m.CPUCores, th.LoadCrit))
+		} else {
+			notes = append(notes, fmt.Sprintf("负载已回落（Load5 %.2f < %d 核 × %.1f）", m.Load5, m.CPUCores, th.LoadCrit))
 		}
 	default:
 		// Generic: fail if both CPU and Mem remain critical (system still stressed).
@@ -161,4 +208,37 @@ func (s *Server) loopVerifyHostSignals(inc Incident) (ok bool, notes []string) {
 		}
 	}
 	return ok, notes
+}
+
+// loopVerifySignalKind maps an incident to the host signal its post-fix check
+// should compare. The exact alert type wins (alerts.go emits cpu / memory / disk /
+// diskio / iops / load); substring matching over type+key+title is only the
+// fallback for free-form incidents, and tests the IO kinds before "disk" — a
+// "diskio" incident used to match "disk" and was judged on capacity, reporting
+// "磁盘已回落" while IO could still be saturated.
+func loopVerifySignalKind(inc Incident) string {
+	switch t := strings.ToLower(strings.TrimSpace(inc.Type)); t {
+	case "cpu", "disk", "diskio", "iops", "load":
+		return t
+	case "memory", "mem":
+		return "memory"
+	}
+	typ := strings.ToLower(inc.Type + " " + inc.Key + " " + inc.Title)
+	switch {
+	case strings.Contains(typ, "diskio") || strings.Contains(typ, "disk io") || strings.Contains(typ, "io util") ||
+		strings.Contains(typ, "磁盘 io") || strings.Contains(typ, "磁盘io"):
+		return "diskio"
+	case strings.Contains(typ, "iops"):
+		return "iops"
+	case strings.Contains(typ, "cpu"):
+		return "cpu"
+	case strings.Contains(typ, "mem") || strings.Contains(typ, "内存"):
+		return "memory"
+	case strings.Contains(typ, "disk") || strings.Contains(typ, "磁盘"):
+		return "disk"
+	case strings.Contains(typ, "负载") || strings.Contains(typ, "load average") || strings.Contains(typ, "loadavg") ||
+		strings.Contains(typ, "load1") || strings.Contains(typ, "load5"):
+		return "load" // 不用裸 "load"：会误中 upload / download
+	}
+	return ""
 }

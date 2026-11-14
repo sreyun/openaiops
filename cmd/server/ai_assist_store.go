@@ -22,6 +22,12 @@ type assistRecord struct {
 	Actor     string
 	CreatedAt int64
 	ExpiresAt int64
+	// Run is the full AI run when the record came from persistAIRun (HasRun). The
+	// hot cache answers lookups for 7 days, so it must carry model / ok / meta /
+	// verify too — a stripped copy made A/B feedback lose its experiment and made
+	// run details read ok=false with an empty model.
+	Run    AIRun
+	HasRun bool
 }
 
 type writeApproval struct {
@@ -79,6 +85,53 @@ func (st *assistStore) putWithID(id, kind, task, input, answer, actor string) as
 		CreatedAt: now,
 		ExpiresAt: now + 7*24*3600,
 	}
+	st.store(rec)
+	return rec
+}
+
+// putRun caches a complete AI run (see assistRecord.Run).
+func (st *assistStore) putRun(run AIRun) assistRecord {
+	if st == nil || strings.TrimSpace(run.ID) == "" {
+		return assistRecord{}
+	}
+	kind := strings.TrimSpace(run.Kind)
+	if kind == "" {
+		kind = "assist"
+	}
+	now := time.Now().Unix()
+	hash := run.ContentHash
+	if hash == "" {
+		hash = memoryContentHash(run.Input + "\n" + run.Answer)
+	}
+	rec := assistRecord{
+		ID: run.ID, Kind: kind, Task: strings.TrimSpace(run.Task),
+		Input: run.Input, Answer: run.Answer, Hash: hash, Actor: run.Actor,
+		CreatedAt: now, ExpiresAt: now + 7*24*3600,
+		Run: run, HasRun: true,
+	}
+	if run.CreatedAt > 0 {
+		rec.CreatedAt = run.CreatedAt
+	}
+	st.store(rec)
+	return rec
+}
+
+// setRunFeedback mirrors a feedback action onto a cached run.
+func (st *assistStore) setRunFeedback(id, action string) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if rec, ok := st.records[id]; ok && rec.HasRun {
+		rec.Run.Feedback = action
+		rec.Run.UpdatedAt = time.Now().Unix()
+		st.records[id] = rec
+	}
+}
+
+func (st *assistStore) store(rec assistRecord) {
+	now := time.Now().Unix()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.records[rec.ID] = rec
@@ -95,7 +148,6 @@ func (st *assistStore) putWithID(id, kind, task, input, answer, actor string) as
 			delete(st.records, oldest)
 		}
 	}
-	return rec
 }
 
 func (st *assistStore) get(id string) (assistRecord, bool) {
@@ -117,13 +169,32 @@ func (st *assistStore) get(id string) (assistRecord, bool) {
 
 // --- write-tool approval tokens (per-action skeleton) ---
 
+// Write approvals are short-lived by design: the TTL is clamped so a client
+// cannot mint a token that effectively never expires (a huge ttl_sec also
+// overflowed ExpiresAt negative, which every check treated as "no expiry").
+const (
+	writeApprovalDefaultTTL = 600
+	writeApprovalMinTTL     = 30
+	writeApprovalMaxTTL     = 3600
+)
+
+func clampWriteApprovalTTL(ttlSec int) int {
+	switch {
+	case ttlSec <= 0:
+		return writeApprovalDefaultTTL
+	case ttlSec < writeApprovalMinTTL:
+		return writeApprovalMinTTL
+	case ttlSec > writeApprovalMaxTTL:
+		return writeApprovalMaxTTL
+	}
+	return ttlSec
+}
+
 func (h *aiGovHub) issueWriteApproval(actor, tool, argsHash string, ttlSec int) writeApproval {
 	if h == nil {
 		return writeApproval{}
 	}
-	if ttlSec <= 0 {
-		ttlSec = 600
-	}
+	ttlSec = clampWriteApprovalTTL(ttlSec)
 	now := time.Now().Unix()
 	a := writeApproval{
 		ID:        newOpaqueID("wap_"),
@@ -138,9 +209,11 @@ func (h *aiGovHub) issueWriteApproval(actor, tool, argsHash string, ttlSec int) 
 		h.approvals = map[string]writeApproval{}
 	}
 	h.approvals[a.ID] = a
-	// prune expired
+	// Prune only EXPIRED entries. Used tokens stay as tombstones until they expire:
+	// a consumed token that vanished from memory would send the next consumer to
+	// the PG path, where the row may not be marked used yet.
 	for id, v := range h.approvals {
-		if v.Used || (v.ExpiresAt > 0 && now > v.ExpiresAt) {
+		if v.ExpiresAt > 0 && now > v.ExpiresAt {
 			delete(h.approvals, id)
 		}
 	}
@@ -153,6 +226,13 @@ func (h *aiGovHub) issueWriteApproval(actor, tool, argsHash string, ttlSec int) 
 }
 
 // consumeWriteApproval validates a one-shot approval for tool(+optional args hash).
+//
+// One approval must authorize exactly one execution. The in-memory consume marks
+// the token used under the lock and KEEPS it as a tombstone (it used to delete it
+// and only then write used=true to PG, so a concurrent consumer that missed memory
+// in between found used=false in PG and ran the same write tool a second time).
+// With PG configured, the used flag is then set with a conditional update; losing
+// that race to another server instance sharing the database means "already used".
 func (h *aiGovHub) consumeWriteApproval(id, tool, argsHash string) bool {
 	if h == nil || strings.TrimSpace(id) == "" {
 		return false
@@ -161,7 +241,11 @@ func (h *aiGovHub) consumeWriteApproval(id, tool, argsHash string) bool {
 	h.mu.Lock()
 	a, ok := h.approvals[id]
 	pg := h.pg
-	if ok && !a.Used {
+	if ok {
+		if a.Used {
+			h.mu.Unlock()
+			return false
+		}
 		if a.ExpiresAt > 0 && now > a.ExpiresAt {
 			delete(h.approvals, id)
 			h.mu.Unlock()
@@ -178,10 +262,12 @@ func (h *aiGovHub) consumeWriteApproval(id, tool, argsHash string) bool {
 		}
 		a.Used = true
 		a.UsedAt = now
-		delete(h.approvals, id)
+		h.approvals[id] = a // tombstone until expiry
 		h.mu.Unlock()
 		if pg != nil {
-			pg.upsertWriteApproval(a)
+			if won, err := pg.markWriteApprovalUsedPG(a); err == nil && !won {
+				return false // another instance consumed it first
+			}
 		}
 		return true
 	}

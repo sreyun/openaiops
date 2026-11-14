@@ -33,6 +33,31 @@ ON CONFLICT (id) DO UPDATE SET used=EXCLUDED.used, used_at=EXCLUDED.used_at`,
 		a.ID, a.Tool, a.ArgsHash, a.Actor, a.CreatedAt, a.ExpiresAt, a.Used, a.UsedAt)
 }
 
+// markWriteApprovalUsedPG durably records a consumption that was validated in
+// memory. It inserts the row when the issue-time write never landed, flips
+// used=false→true otherwise, and reports won=false when the row was already used
+// (consumed through another server instance): the conditional DO UPDATE ... WHERE
+// then affects no row.
+func (p *pgStore) markWriteApprovalUsedPG(a writeApproval) (won bool, err error) {
+	if p == nil || p.db == nil || a.ID == "" {
+		return true, nil
+	}
+	res, err := p.db.Exec(`
+INSERT INTO ai_write_approvals(id, tool, args_hash, actor, created_at, expires_at, used, used_at)
+VALUES($1,$2,$3,$4,$5,$6,TRUE,$7)
+ON CONFLICT (id) DO UPDATE SET used=TRUE, used_at=EXCLUDED.used_at
+WHERE ai_write_approvals.used = FALSE`,
+		a.ID, a.Tool, a.ArgsHash, a.Actor, a.CreatedAt, a.ExpiresAt, a.UsedAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (p *pgStore) consumeWriteApprovalPG(ctx context.Context, id, tool, argsHash string) bool {
 	if p == nil || p.db == nil || id == "" {
 		return false

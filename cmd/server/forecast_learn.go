@@ -295,14 +295,31 @@ func (s *Server) runForecastLearnLoop(every time.Duration) {
 	}
 }
 
+// forecastLedgerGiveUpSec: a ledger that still cannot be evaluated this long after
+// its horizon ended (expression no longer matches, data aged out) is settled
+// without a result, instead of costing one range query every cycle until the
+// ring buffer evicts it.
+const forecastLedgerGiveUpSec = 24 * 3600
+
+// forecastLedgerIdentity identifies one ledger entry across snapshots.
+func forecastLedgerIdentity(L *forecastLedger) string {
+	return fmt.Sprintf("%s|%s|%d", L.ID, L.Method, L.PredictedAt)
+}
+
 func (s *Server) evaluateForecastLedgers() {
+	s.evaluateForecastLedgersWith(s.evaluateOneLedger)
+}
+
+// evaluateForecastLedgersWith runs one evaluation cycle with the given per-ledger
+// evaluator (the real one issues a VictoriaMetrics range query).
+func (s *Server) evaluateForecastLedgersWith(eval func(L *forecastLedger) (forecastEvalResult, bool)) {
 	now := time.Now().Unix()
 	fcLearn.mu.Lock()
 	ledgers := append([]forecastLedger(nil), fcLearn.Ledgers...)
 	fcLearn.mu.Unlock()
 
 	var results []forecastEvalResult
-	changed := false
+	settled := map[string]bool{}
 	for i := range ledgers {
 		L := &ledgers[i]
 		if L.Evaluated || len(L.Predicted) == 0 || strings.TrimSpace(L.Expr) == "" {
@@ -315,20 +332,30 @@ func (s *Server) evaluateForecastLedgers() {
 		if now < L.PredictedAt+wait {
 			continue
 		}
-		er, ok := s.evaluateOneLedger(L)
+		er, ok := eval(L)
 		if !ok {
+			if now > L.PredictedAt+L.HorizonSec+forecastLedgerGiveUpSec {
+				settled[forecastLedgerIdentity(L)] = true
+			}
 			continue
 		}
 		results = append(results, er)
-		L.Evaluated = true
-		changed = true
+		settled[forecastLedgerIdentity(L)] = true
 	}
-	if !changed {
+	if len(settled) == 0 {
 		return
 	}
 
 	fcLearn.mu.Lock()
-	fcLearn.Ledgers = ledgers
+	// Mark the LIVE ledger in place. The evaluation above runs unlocked and issues
+	// one network query per due ledger, so it can take a long time; forecasts that
+	// noteForecastLedger recorded meanwhile (and any trimming it did) must survive.
+	// Writing the pre-evaluation snapshot back used to drop all of them.
+	for i := range fcLearn.Ledgers {
+		if settled[forecastLedgerIdentity(&fcLearn.Ledgers[i])] {
+			fcLearn.Ledgers[i].Evaluated = true
+		}
+	}
 	for _, er := range results {
 		c := fcLearn.Calibs[er.key]
 		if c == nil {
@@ -382,6 +409,9 @@ func (s *Server) evaluateForecastLedgers() {
 	fcLearn.saveLocked()
 	fcLearn.mu.Unlock()
 
+	if len(results) == 0 {
+		return
+	}
 	for _, er := range results {
 		s.recordForecastOutcome(er.key, er.predMid, er.actMid, 12)
 	}
@@ -473,7 +503,7 @@ func (s *Server) maybeAIForecastCalibrationSummary(results []forecastEvalResult)
 		return
 	}
 	cfg := s.cfg.AIConfig()
-	if !cfg.Enabled || cfg.Endpoint == "" {
+	if !cfg.Enabled || cfg.Endpoint == "" || cfg.Model == "" {
 		return
 	}
 	var b strings.Builder
@@ -485,7 +515,7 @@ func (s *Server) maybeAIForecastCalibrationSummary(results []forecastEvalResult)
 		b.WriteString(fmt.Sprintf("- %s method=%s MAPE≈%.1f%% bias≈%.3f scale≈%.2f pred≈%.2f actual≈%.2f\n",
 			er.key, er.method, er.mape, er.bias, er.scale, er.predMid, er.actMid))
 	}
-	out, err := aiCompleteOpts(cfg,
+	out, err := aiCompleteBooked("forecast_calib", cfg,
 		"你是时序预测调校专家。根据误差给出后续预测修正建议（偏高/偏低、模型偏好、突发注意）。只输出调校要点。",
 		b.String(),
 		aiCallOpts{DisableThinking: true, MaxTokens: 400, Timeout: 60 * time.Second},

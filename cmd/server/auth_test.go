@@ -260,6 +260,13 @@ func TestRouteAllowed(t *testing.T) {
 		{"viewer cannot exec ddl", "POST", "/api/v1/sql/connections/c1/exec-ddl", RoleViewer, false},
 		{"viewer cannot create connection", "POST", "/api/v1/sql/connections", RoleViewer, false},
 		{"operator cannot create connection", "POST", "/api/v1/sql/connections", RoleOperator, false},
+		// A/B 实验变体能改写所有用户 assist 调用的模型与系统提示词后缀：与 AI 设置同级，写入仅管理员。
+		{"viewer can list ai experiments", "GET", "/api/v1/ai/experiments", RoleViewer, true},
+		{"viewer can read ai experiment stats", "GET", "/api/v1/ai/experiments/stats", RoleViewer, true},
+		{"operator cannot create ai experiment", "POST", "/api/v1/ai/experiments", RoleOperator, false},
+		{"operator cannot update ai experiment", "PUT", "/api/v1/ai/experiments/exp1", RoleOperator, false},
+		{"operator cannot delete ai experiment", "DELETE", "/api/v1/ai/experiments/exp1", RoleOperator, false},
+		{"admin can update ai experiment", "PUT", "/api/v1/ai/experiments/exp1", RoleAdmin, true},
 		// unknown role
 		{"unknown role denied", "GET", "/api/v1/hosts", "weird", false},
 	}

@@ -270,6 +270,11 @@ func (s *Server) routeAllowed(r *http.Request, role string) bool {
 			return rank >= roleRank(RoleAdmin)
 		}
 	}
+	// A/B 实验定义等同 AI Provider 设置：变体可改写**所有用户** assist 调用的模型与系统提示词
+	// 后缀。按 AI 设置同级收口到管理员；读（列表 / 统计）仍 viewer+。
+	if (p == "/api/v1/ai/experiments" || strings.HasPrefix(p, "/api/v1/ai/experiments/")) && r.Method != http.MethodGet {
+		return rank >= roleRank(RoleAdmin)
+	}
 	if strings.Contains(p, "/terminal") || strings.Contains(p, "/desktop") || strings.HasPrefix(p, "/api/v1/forward") || strings.HasPrefix(p, "/proxy/") || p == "/api/v1/proxy-token" { // remote shell + desktop + port forwarding: operator+
 		return rank >= roleRank(RoleOperator)
 	}

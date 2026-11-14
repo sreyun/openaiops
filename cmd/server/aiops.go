@@ -454,12 +454,10 @@ func aiChatV(ctx context.Context, cfg AIConfig, messages []map[string]string, im
 }
 
 func aiChatVOpts(ctx context.Context, cfg AIConfig, messages []map[string]string, images []chatImage, tools []map[string]any, opts aiCallOpts) (string, []nativeToolCall, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var slotID uint64
-	ctx, slotID = withAIUsageSlot(ctx)
-	defer endAIUsageSlot(slotID)
+	// Provider usage lands in this request's slot and is added to the caller's
+	// ledger slot when the request ends (see beginAIUsageCall).
+	ctx, endUsage := beginAIUsageCall(ctx)
+	defer endUsage()
 	if cfg.Endpoint == "" || cfg.Model == "" {
 		return "", nil, fmt.Errorf("AI Endpoint 或模型名未配置，请先在「AI 设置」中填写并保存")
 	}
@@ -568,10 +566,17 @@ func aiChatVOpts(ctx context.Context, cfg AIConfig, messages []map[string]string
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
-			Role string `json:"role"`
+			Role  string `json:"role"`
+			Usage *struct {
+				InputTokens  int `json:"input_tokens"`
+				OutputTokens int `json:"output_tokens"`
+			} `json:"usage"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 			return "", nil, fmt.Errorf("解析 Anthropic 响应失败：%v", err)
+		}
+		if out.Usage != nil {
+			captureAIUsageCtx(ctx, out.Usage.InputTokens, out.Usage.OutputTokens)
 		}
 		// Collect text blocks from content array
 		var texts []string
@@ -660,12 +665,8 @@ type streamToolChunk struct {
 }
 
 func aiChatVStreamOpts(ctx context.Context, cfg AIConfig, messages []map[string]string, images []chatImage, tools []map[string]any, onDelta, onReasoning func(string), opts aiCallOpts) (string, []nativeToolCall, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var slotID uint64
-	ctx, slotID = withAIUsageSlot(ctx)
-	defer endAIUsageSlot(slotID)
+	ctx, endUsage := beginAIUsageCall(ctx)
+	defer endUsage()
 	if cfg.Endpoint == "" || cfg.Model == "" {
 		return "", nil, fmt.Errorf("AI Endpoint 或模型名未配置")
 	}
@@ -690,17 +691,8 @@ func aiChatVStreamOpts(ctx context.Context, cfg AIConfig, messages []map[string]
 	applyThinkingKnobs(reqBody, cfg, prov, opts)
 	applyOutputTokenLimit(reqBody, cfg, prov, opts)
 
-	b, _ := json.Marshal(reqBody)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep, bytes.NewReader(b))
-	if err != nil {
-		return "", nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
-	}
 	client := newGuardedHTTPClient(125 * time.Second) // SSRF：用户可配 AI Endpoint，拦元数据/链路本地
-	resp, err := client.Do(req)
+	resp, err := postAIStreamRequest(ctx, client, ep, cfg, reqBody)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", nil, fmt.Errorf("已终止")
@@ -806,11 +798,19 @@ func aiComplete(cfg AIConfig, system, user string) (string, error) {
 // aiCompleteOpts is aiComplete with per-call overrides (thinking / timeout).
 // 若网关强制 enable_thinking=true，自动以 EnableThinking 重试一次（AI-First：优先成功）。
 func aiCompleteOpts(cfg AIConfig, system, user string, opts aiCallOpts) (string, error) {
+	return aiCompleteOptsCtx(context.Background(), cfg, system, user, opts)
+}
+
+// aiCompleteOptsCtx is aiCompleteOpts bound to ctx (usage slot / cancellation).
+func aiCompleteOptsCtx(ctx context.Context, cfg AIConfig, system, user string, opts aiCallOpts) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	msgs := []map[string]string{
 		{"role": "system", "content": system},
 		{"role": "user", "content": user},
 	}
-	text, _, err := aiChatVOpts(context.Background(), cfg, msgs, nil, nil, opts)
+	text, _, err := aiChatVOpts(ctx, cfg, msgs, nil, nil, opts)
 	if err != nil && thinkingParamForcedTrueError(err) && !opts.EnableThinking {
 		retry := opts
 		retry.EnableThinking = true
@@ -822,7 +822,7 @@ func aiCompleteOpts(cfg AIConfig, system, user string, opts aiCallOpts) (string,
 			retry.Timeout = 180 * time.Second
 		}
 		slog.Info("ai retry with enable_thinking=true", "model", cfg.Model, "budget", retry.ThinkingBudget, "err", err.Error())
-		text, _, err = aiChatVOpts(context.Background(), cfg, msgs, nil, nil, retry)
+		text, _, err = aiChatVOpts(ctx, cfg, msgs, nil, nil, retry)
 	}
 	return text, err
 }
@@ -854,7 +854,7 @@ func summarizeTurns(cfg AIConfig, priorSummary string, msgs []map[string]string)
 	}
 	sys := "你是对话摘要器。把下面的运维对话压缩成简洁要点摘要，保留关键事实、已确认结论、约束、" +
 		"待办与决定，丢弃寒暄与冗余；若给了已有摘要，则在其基础上合并更新。只输出摘要正文，控制在 400 字内。"
-	out, err := aiComplete(cfg, sys, b.String())
+	out, err := aiCompleteBooked("summarize", cfg, sys, b.String(), aiCallOpts{})
 	if err != nil || strings.TrimSpace(out) == "" {
 		return priorSummary
 	}
@@ -923,36 +923,115 @@ func streamChatInner(ctx context.Context, w http.ResponseWriter, cfg AIConfig, m
 	return streamChatInnerOpts(ctx, w, cfg, messages, images, sendDone, aiCallOpts{})
 }
 
+// streamChatInnerOpts streams one provider request to w. On failure it writes ONE
+// error frame and returns the error (plus any content already streamed), so
+// callers can book the call as failed instead of as a silent success.
 func streamChatInnerOpts(ctx context.Context, w http.ResponseWriter, cfg AIConfig, messages []map[string]string, images []chatImage, sendDone bool, opts aiCallOpts) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	reply, _, err := streamChatAttempt(ctx, w, cfg, messages, images, opts)
+	if err != nil {
+		writeSSEErrorFrame(w, err)
+		return reply, err
 	}
-	var slotID uint64
-	ctx, slotID = withAIUsageSlot(ctx)
-	defer endAIUsageSlot(slotID)
-	if cfg.Endpoint == "" || cfg.Model == "" {
-		fmt.Fprintf(w, "data: {\"error\":\"AI 未配置\"}\n\n")
-		return "", nil
+	if sendDone {
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
 	}
-	if opts.DisableThinking && !opts.EnableThinking {
-		messages = withNoThinkHint(messages, cfg)
-	}
+	return reply, nil
+}
 
+// writeSSEErrorFrame writes a single {"error":...} SSE frame and flushes it.
+func writeSSEErrorFrame(w http.ResponseWriter, err error) {
+	if w == nil || err == nil {
+		return
+	}
+	fmt.Fprintf(w, "data: {\"error\":%s}\n\n", jsonString(err.Error()))
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// errAIEmptyReply is returned when a provider answered without any content.
+func errAIEmptyReply(model string) error {
+	return fmt.Errorf("AI 服务返回空结果（模型 %s）", model)
+}
+
+// aiStreamTransportError turns a transport-level failure of a streaming request
+// into the same user-facing wording the non-streaming path uses.
+func aiStreamTransportError(ctx, reqCtx context.Context, timeout time.Duration, err error) error {
+	if ctx.Err() != nil { // 用户主动终止 / 客户端断开
+		return fmt.Errorf("已终止")
+	}
+	if reqCtx.Err() == context.DeadlineExceeded || (err != nil && (strings.Contains(err.Error(), "deadline exceeded") || strings.Contains(err.Error(), "Client.Timeout"))) {
+		return fmt.Errorf("AI 响应超时（>%d 秒）。深度思考模型耗时更长，可重试、适当增大等待，或检查 Endpoint / 网络。", int(timeout.Seconds()))
+	}
+	if err == nil {
+		err = reqCtx.Err()
+	}
+	return fmt.Errorf("网络请求失败：%v（请检查 Endpoint 与网络）", err)
+}
+
+// postAIStreamRequest sends a streaming chat/completions request and asks for the
+// usage totals in the final chunk (stream_options.include_usage) — without it
+// OpenAI-compatible gateways never report usage on streams and the ledger can
+// only guess. A gateway that rejects the knob (HTTP 400/422) is retried once
+// without it, so the request never fails because of this option.
+func postAIStreamRequest(reqCtx context.Context, client *http.Client, ep string, cfg AIConfig, reqBody map[string]any) (*http.Response, error) {
+	send := func() (*http.Response, error) {
+		b, _ := json.Marshal(reqBody)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ep, bytes.NewReader(b))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if cfg.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		}
+		return client.Do(req)
+	}
+	reqBody["stream_options"] = map[string]any{"include_usage": true}
+	resp, err := send()
+	if err != nil || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity) {
+		return resp, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	delete(reqBody, "stream_options")
+	return send()
+}
+
+// streamChatAttempt performs ONE streaming provider request and relays reasoning
+// and answer deltas to w. It never writes error frames: failures are returned
+// together with the content already streamed, and the caller decides whether to
+// fall back, retry or report. streamed counts answer bytes already sent to the
+// client; once it is non-zero, switching to another model would splice two
+// different answers into one stream.
+func streamChatAttempt(ctx context.Context, w http.ResponseWriter, cfg AIConfig, messages []map[string]string, images []chatImage, opts aiCallOpts) (reply string, streamed int, err error) {
+	ctx, endUsage := beginAIUsageCall(ctx)
+	defer endUsage()
+	if cfg.Endpoint == "" || cfg.Model == "" {
+		return "", 0, fmt.Errorf("AI 未配置")
+	}
+	flusher, _ := w.(http.Flusher)
 	ep, prov := normalizeEndpoint(cfg.Endpoint)
 
 	// Anthropic-compatible endpoints don't support SSE streaming in the same way;
-	// fall back to a single-chunk response.
+	// fall back to a single-chunk response. aiChatVOpts applies the no-think hint
+	// itself, so the original messages are passed (no doubled hint).
 	if prov == aiProvAnthropic {
-		reply, _, err := aiChatVOpts(ctx, cfg, messages, nil, nil, opts) // 透传 ctx：客户端断开时可取消到 Anthropic 的在途请求
-		if err != nil {
-			fmt.Fprintf(w, "data: {\"error\":%s}\n\n", jsonString(err.Error()))
-			return "", nil
+		text, _, aerr := aiChatVOpts(ctx, cfg, messages, nil, nil, opts) // 透传 ctx：客户端断开时可取消到 Anthropic 的在途请求
+		if aerr != nil {
+			return "", 0, aerr
 		}
-		fmt.Fprintf(w, "data: {\"delta\":%s}\n\n", jsonString(reply))
-		if sendDone {
-			fmt.Fprintf(w, "data: [DONE]\n\n")
+		fmt.Fprintf(w, "data: {\"delta\":%s}\n\n", jsonString(text))
+		if flusher != nil {
+			flusher.Flush()
 		}
-		return reply, nil
+		return text, len(text), nil
+	}
+	if opts.DisableThinking && !opts.EnableThinking {
+		messages = withNoThinkHint(messages, cfg)
 	}
 
 	// 流式仅走 OpenAI 兼容（Anthropic 已在上方非流式处理并返回）。
@@ -970,48 +1049,31 @@ func streamChatInnerOpts(ctx context.Context, w http.ResponseWriter, cfg AIConfi
 	applyThinkingKnobs(reqBody, cfg, prov, opts)
 	applyOutputTokenLimit(reqBody, cfg, prov, opts)
 
-	b, _ := json.Marshal(reqBody)
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ep, bytes.NewReader(b))
-	if err != nil {
-		fmt.Fprintf(w, "data: {\"error\":%s}\n\n", jsonString(err.Error()))
-		return "", nil
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
-	}
-
 	client := newGuardedHTTPClient(timeout + 5*time.Second) // SSRF：用户可配 AI Endpoint，拦元数据/链路本地
-	resp, err := client.Do(req)
+	resp, err := postAIStreamRequest(reqCtx, client, ep, cfg, reqBody)
 	if err != nil {
-		fmt.Fprintf(w, "data: {\"error\":%s}\n\n", jsonString(err.Error()))
-		return "", nil
+		return "", 0, aiStreamTransportError(ctx, reqCtx, timeout, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 600))
-		fmt.Fprintf(w, "data: {\"error\":%s}\n\n", jsonString(providerHTTPErrorMsg(resp.StatusCode, string(body), cfg)))
-		return "", nil
+		return "", 0, fmt.Errorf("%s", providerHTTPErrorMsg(resp.StatusCode, string(body), cfg))
 	}
 
 	// Parse SSE stream line by line, accumulating the full reply
 	var fullReply strings.Builder
-	flusher, _ := w.(http.Flusher)
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 4*1024), 1024*1024)
 	for scanner.Scan() {
 		if reqCtx.Err() != nil { // 客户端已断开或超时：中止读取 LLM 流
-			return fullReply.String(), reqCtx.Err()
+			return fullReply.String(), fullReply.Len(), aiStreamTransportError(ctx, reqCtx, timeout, nil)
 		}
 		line := scanner.Text()
 		if line == "" || strings.HasPrefix(line, ":") {
@@ -1022,13 +1084,7 @@ func streamChatInnerOpts(ctx context.Context, w http.ResponseWriter, cfg AIConfi
 		}
 		data := strings.TrimPrefix(line, "data: ")
 		if data == "[DONE]" {
-			if sendDone {
-				fmt.Fprintf(w, "data: [DONE]\n\n")
-				if flusher != nil {
-					flusher.Flush()
-				}
-			}
-			return fullReply.String(), nil
+			return fullReply.String(), fullReply.Len(), nil
 		}
 		// 分别提取正文增量与思维链增量：思维链走独立 {"reasoning":...} 帧，前端收进折叠区。
 		delta, reasoning := parseStreamDelta(data, prov)
@@ -1049,14 +1105,16 @@ func streamChatInnerOpts(ctx context.Context, w http.ResponseWriter, cfg AIConfi
 			flusher.Flush()
 		}
 	}
-	// If scanner ended without [DONE], send a done marker
-	if sendDone {
-		fmt.Fprintf(w, "data: [DONE]\n\n")
-		if flusher != nil {
-			flusher.Flush()
-		}
+	// The body ended without [DONE]. A read that died on the deadline / client abort
+	// is a truncated answer, not a success; a plain EOF keeps the old lenient
+	// behaviour (some gateways never send [DONE]).
+	if reqCtx.Err() != nil {
+		return fullReply.String(), fullReply.Len(), aiStreamTransportError(ctx, reqCtx, timeout, nil)
 	}
-	return fullReply.String(), nil
+	if serr := scanner.Err(); serr != nil && fullReply.Len() == 0 {
+		return "", 0, fmt.Errorf("读取流式响应失败：%v", serr)
+	}
+	return fullReply.String(), fullReply.Len(), nil
 }
 
 // streamChat 保持原签名（自动发送结尾 [DONE]），既有调用方无需改动。
@@ -1157,13 +1215,20 @@ func jsonString(s string) string {
 // streamChatFiltered wraps streamChat with sensitive content filtering on the
 // accumulated reply. The streaming deltas are sent unfiltered (the frontend
 // applies its own display filter), but the returned full text is filtered.
-// 注意：用 streamChatNoDone（不发 [DONE]），以便调用方（AI 连通性测试）在正文之后还能再发一帧
+// 注意：用 streamChatAttempt（不发 [DONE]），以便调用方（AI 连通性测试）在正文之后还能再发一帧
 // {"result":...}（延迟/Provider 等元数据），最后由调用方统一发一次 [DONE]。若这里发 [DONE]，
 // 前端 readSSEStream 命中即 return，后续 result 帧会被丢弃。
+//
+// 失败时不在这里写 error 帧，而是把错误交回调用方：连通性测试要在**唯一一帧**错误里带上
+// latency_ms / provider_hint。此前这里吞掉错误（写帧后返回 nil），测试接口随后又发一帧
+// {"result":{"ok":true}}，失败的连通性测试在接口层面被当成了成功。
 func streamChatFiltered(ctx context.Context, w http.ResponseWriter, cfg AIConfig, messages []map[string]string) (string, error) {
-	reply, err := streamChatNoDone(ctx, w, cfg, messages, nil)
+	reply, _, err := streamChatAttempt(ctx, w, cfg, messages, nil, aiCallOpts{})
 	if err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(reply) == "" {
+		return "", errAIEmptyReply(cfg.Model)
 	}
 	return reply, nil
 }
@@ -1319,9 +1384,9 @@ func (m *aiManager) RunInspection(trigger string) InspectionReport {
 		ctx.OnlineHosts, len(ctx.OfflineHosts), len(ctx.FiringAlerts), len(ctx.BreachingSLOs), ctx.ErrorCount, ctx.WarnCount, len(ctx.HighUsage))
 	summary, findings := heuristicInspect(ctx)
 	source, model := "heuristic", "启发式规则"
-	if cfg := m.cfg.AIConfig(); cfg.Enabled {
+	if cfg := m.cfg.AIConfig(); cfg.Enabled && cfg.Endpoint != "" && cfg.Model != "" {
 		sys := "你是资深 SRE 专家。根据以下系统巡检快照，用简洁中文给出整体健康研判、风险优先级与处置建议，控制在 200 字内。"
-		if out, err := aiComplete(cfg, sys, buildInspectionPrompt(ctx)); err == nil && out != "" {
+		if out, err := aiCompleteBooked("inspect", cfg, sys, buildInspectionPrompt(ctx), aiCallOpts{}); err == nil && out != "" {
 			summary = out
 			source = "ai"
 			model = cfg.Model
@@ -1437,9 +1502,9 @@ func (m *aiManager) Diagnose(inc Incident) (string, string) {
 	if m.diagContext != nil {
 		ctx = m.diagContext(inc)
 	}
-	if cfg := m.cfg.AIConfig(); cfg.Enabled {
+	if cfg := m.cfg.AIConfig(); cfg.Enabled && cfg.Endpoint != "" && cfg.Model != "" {
 		sys := "你是资深 SRE 值班工程师。根据事件与主机上下文，给出：1) 按可能性排序的根因假设；2) 具体可执行的处置步骤。简洁中文，分点。"
-		if out, err := aiComplete(cfg, sys, ctx); err == nil && out != "" {
+		if out, err := aiCompleteBooked("auto_diagnose", cfg, sys, ctx, aiCallOpts{}); err == nil && out != "" {
 			return out, "ai"
 		}
 	}
