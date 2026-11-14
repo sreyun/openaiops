@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -172,6 +173,10 @@ type DashGrid struct {
 
 // ---- ConfigStore CRUD（无密钥字段，机制同 PromRules） ----
 
+// Dashboards 返回全部看板的**元素级副本**：切片本身是新的，但每个看板内部的 Tags/Vars/
+// Panels 仍与存储共享底层数组——调用方只能读（列表、元信息），不得原地修改。需要修改
+// 某个看板时请用 DashboardByID（深拷贝）。存储侧所有写路径都是「整体替换」而非原地改，
+// 因此这里共享的嵌套数据在发布后永远不会再被改写，save() 在锁外序列化也安全。
 func (cs *ConfigStore) Dashboards() []Dashboard {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
@@ -180,23 +185,125 @@ func (cs *ConfigStore) Dashboards() []Dashboard {
 	return out
 }
 
+// DashboardByID 返回看板的**深拷贝**。
+//
+// 此前返回的是浅拷贝：Panels/Targets/Vars/Options 仍指向 cs.cfg.Dashboards 里的底层数组，
+// 于是 GET 时的 healImportedDashboard（改网格、改查询、原地排序/重排面板）实际是在**无锁**
+// 地改写存储里的那份配置——两个并发 GET 同时 sort 同一数组可以把 [A,B,C] 交换成 [B,C,B]
+// （丢一个、重一个），随后任意一次无关的 save() 把它落盘，revision 也不变。
 func (cs *ConfigStore) DashboardByID(id string) (Dashboard, bool) {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
-	for _, d := range cs.cfg.Dashboards {
-		if d.ID == id {
-			return d, true
+	for i := range cs.cfg.Dashboards {
+		if cs.cfg.Dashboards[i].ID == id {
+			return cloneDashboard(cs.cfg.Dashboards[i]), true
 		}
 	}
 	return Dashboard{}, false
+}
+
+func cloneStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	return append(make([]string, 0, len(in)), in...)
+}
+
+func cloneFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// cloneDashboard 深拷贝一个看板：所有可达的切片与指针都重新分配，nil 与空切片的区别保持不变
+// （Panels 无 omitempty，nil 序列化为 null、空切片为 []）。
+func cloneDashboard(d Dashboard) Dashboard {
+	out := d
+	out.Tags = cloneStrings(d.Tags)
+	if d.Vars != nil {
+		out.Vars = make([]DashVar, len(d.Vars))
+		for i, v := range d.Vars {
+			v.Options = cloneStrings(v.Options)
+			out.Vars[i] = v
+		}
+	}
+	if d.Panels != nil {
+		out.Panels = make([]DashPanel, len(d.Panels))
+		for i := range d.Panels {
+			out.Panels[i] = cloneDashPanel(d.Panels[i])
+		}
+	}
+	return out
+}
+
+func cloneDashPanel(p DashPanel) DashPanel {
+	out := p
+	if p.Targets != nil {
+		out.Targets = append(make([]DashTarget, 0, len(p.Targets)), p.Targets...)
+	}
+	out.Min = cloneFloatPtr(p.Min)
+	out.Max = cloneFloatPtr(p.Max)
+	out.Options = cloneDashPanelOptions(p.Options)
+	return out
+}
+
+func cloneDashPanelOptions(o DashPanelOptions) DashPanelOptions {
+	out := o
+	out.Decimals = cloneIntPtr(o.Decimals)
+	out.Colors = cloneStrings(o.Colors)
+	if o.Thresholds != nil {
+		out.Thresholds = append(make([]DashThreshold, 0, len(o.Thresholds)), o.Thresholds...)
+	}
+	if o.Mappings != nil {
+		out.Mappings = make([]DashValueMapping, len(o.Mappings))
+		for i, m := range o.Mappings {
+			m.From = cloneFloatPtr(m.From)
+			m.To = cloneFloatPtr(m.To)
+			out.Mappings[i] = m
+		}
+	}
+	if o.Overrides != nil {
+		out.Overrides = make([]DashFieldOverride, len(o.Overrides))
+		for i, ov := range o.Overrides {
+			ov.Decimals = cloneIntPtr(ov.Decimals)
+			ov.Min = cloneFloatPtr(ov.Min)
+			ov.Max = cloneFloatPtr(ov.Max)
+			ov.Options = cloneDashPanelOptions(ov.Options)
+			out.Overrides[i] = ov
+		}
+	}
+	out.LineWidth = cloneFloatPtr(o.LineWidth)
+	out.FillOpacity = cloneFloatPtr(o.FillOpacity)
+	out.PointSize = cloneFloatPtr(o.PointSize)
+	return out
 }
 
 func (cs *ConfigStore) UpsertDashboard(d Dashboard) (Dashboard, error) {
 	return cs.UpsertDashboardIfRevision(d, -1)
 }
 
+// errDashboardGone 表示带 revision 的更新请求所针对的看板已不存在（期间被删除）。
+var errDashboardGone = errors.New("仪表盘不存在（可能已被删除），请刷新后另存为新看板")
+
 // UpsertDashboardIfRevision 在写锁内做乐观锁：expected>=0 时要求当前 revision 匹配，
 // expected<0 表示不校验（兼容旧调用）。revision==0 的历史看板也参与比较（视为 0）。
+//
+// expected>=0 且看板已不存在时返回 errDashboardGone，而不是悄悄以 revision 1 重新创建：
+// 否则 A 打开看板、B 删除、A 点保存，B 的删除就被无声撤销（外观资产目录也已随删除清掉，
+// 复活的看板 Logo/背景全是死链）。expected<0 的旧调用仍保留「按 ID 创建」语义。
+//
+// 写入采用写时复制：不原地改写 cs.cfg.Dashboards 的底层数组。save() 在 RLock 下只浅拷贝
+// 配置后就释放锁去序列化，原地覆盖/压缩元素会与正在进行的 json.Marshal 数据竞争。
 func (cs *ConfigStore) UpsertDashboardIfRevision(d Dashboard, expected int64) (Dashboard, error) {
 	if err := normalizeDashboard(&d); err != nil {
 		return Dashboard{}, err
@@ -204,35 +311,47 @@ func (cs *ConfigStore) UpsertDashboardIfRevision(d Dashboard, expected int64) (D
 	cs.mu.Lock()
 	now := time.Now().Unix()
 	d.UpdatedAt = now
+	cur := cs.cfg.Dashboards
 	if d.ID == "" {
 		d.ID = genToken()[:8]
 		d.Revision = 1
 		d.CreatedAt = now
-		cs.cfg.Dashboards = append(cs.cfg.Dashboards, d)
+		next := make([]Dashboard, len(cur), len(cur)+1)
+		copy(next, cur)
+		cs.cfg.Dashboards = append(next, cloneDashboard(d))
 	} else {
-		found := false
-		for i := range cs.cfg.Dashboards {
-			if cs.cfg.Dashboards[i].ID != d.ID {
-				continue
+		idx := -1
+		for i := range cur {
+			if cur[i].ID == d.ID {
+				idx = i
+				break
 			}
-			curRev := cs.cfg.Dashboards[i].Revision
+		}
+		switch {
+		case idx >= 0:
+			curRev := cur[idx].Revision
 			if expected >= 0 && curRev != expected {
 				cs.mu.Unlock()
 				return Dashboard{}, fmt.Errorf("revision conflict: current=%d expected=%d", curRev, expected)
 			}
-			d.CreatedAt = cs.cfg.Dashboards[i].CreatedAt
+			d.CreatedAt = cur[idx].CreatedAt
 			d.Revision = curRev + 1
 			if d.Revision < 1 {
 				d.Revision = 1
 			}
-			cs.cfg.Dashboards[i] = d
-			found = true
-			break
-		}
-		if !found {
+			next := make([]Dashboard, len(cur))
+			copy(next, cur)
+			next[idx] = cloneDashboard(d)
+			cs.cfg.Dashboards = next
+		case expected >= 0:
+			cs.mu.Unlock()
+			return Dashboard{}, errDashboardGone
+		default:
 			d.Revision = 1
 			d.CreatedAt = now
-			cs.cfg.Dashboards = append(cs.cfg.Dashboards, d)
+			next := make([]Dashboard, len(cur), len(cur)+1)
+			copy(next, cur)
+			cs.cfg.Dashboards = append(next, cloneDashboard(d))
 		}
 	}
 	cs.mu.Unlock()
@@ -711,9 +830,11 @@ func isDashCSSColorToken(c string) bool {
 	return false
 }
 
+// DeleteDashboard 删除看板。新建切片而非 cs.cfg.Dashboards[:0] 原地压缩：后者会移动
+// 正被另一个 save() 在锁外序列化的同一底层数组（见 UpsertDashboardIfRevision）。
 func (cs *ConfigStore) DeleteDashboard(id string) error {
 	cs.mu.Lock()
-	kept := cs.cfg.Dashboards[:0]
+	kept := make([]Dashboard, 0, len(cs.cfg.Dashboards))
 	for _, d := range cs.cfg.Dashboards {
 		if d.ID != id {
 			kept = append(kept, d)
@@ -791,6 +912,89 @@ func substituteVars(expr string, vars map[string]string, stepSec, rangeSec int64
 		return m // 未知变量原样保留（避免破坏含 $ 的合法表达式）
 	})
 	return promoteLabelEqToRegex(out)
+}
+
+// sqlVarRefRe 匹配 SQL 里的 $var / ${var}，并连同紧邻的一对引号（'$v' / "$v"）一起捕获，
+// 以便多值时整体展开成带引号的列表。
+var sqlVarRefRe = regexp.MustCompile(`(['"]?)\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(['"]?)`)
+
+// sqlQuoteLiteral 用引号 q 包裹 v，并按 SQL 规则把内部的 q 加倍；backslash=true（MySQL 默认
+// sql_mode）时反斜杠同样转义，避免值末尾的 \ 吞掉闭合引号。
+func sqlQuoteLiteral(v, q string, backslash bool) string {
+	if backslash {
+		v = strings.ReplaceAll(v, `\`, `\\`)
+	}
+	return q + strings.ReplaceAll(v, q, q+q) + q
+}
+
+// substituteSQLVars 为 SQL 面板替换模板变量。与 substituteVars 不同，它**不**套用 PromQL 语义
+// （「全部」→ .*、多值 → a|b、label= → =~）——那些改写放进 SQL 里，要么静默查不到行
+// （env = '.*'），要么直接语法错误（env=~"a|b"、IN (a|b)）：
+//   - 单值：带引号引用（'$env' / "$env"）按该引号转义；裸引用原样替换（数值、标识符）；
+//   - 多值（逗号分隔）：展开成逐项转义的带引号列表 'a','b'（带引号引用沿用原引号），可直接
+//     用于 IN ($env) / IN ('$env')；
+//   - 「全部」/空值：替换为空串（带引号即 ”），SQL 中可写 ('$env' = ” OR env = '$env')；
+//   - $__interval / $__range 等内建量与 PromQL 面板一致。
+//
+// 注意：这里只为「查询结果正确」负责；SQL 文本本身由客户端提交，安全边界是只读执行闸门
+// （pgQueryReadOnly / mysqlQueryReadOnly），而不是变量转义。
+func substituteSQLVars(sqlText string, vars map[string]string, stepSec, rangeSec int64, backslashEscapes bool) string {
+	if sqlText == "" || !strings.Contains(sqlText, "$") {
+		return sqlText
+	}
+	return sqlVarRefRe.ReplaceAllStringFunc(sqlText, func(m string) string {
+		sub := sqlVarRefRe.FindStringSubmatch(m)
+		lq, name, rq := sub[1], sub[2], sub[4]
+		if name == "" {
+			name = sub[3]
+		}
+		quoted := lq != "" && lq == rq
+		switch name {
+		case "__interval", "__rate_interval":
+			return lq + durLabel(stepSec) + rq
+		case "__range", "__range_s":
+			return lq + durLabel(rangeSec) + rq
+		case "__interval_ms":
+			return lq + strconv.FormatInt(stepSec*1000, 10) + rq
+		}
+		raw, ok := vars[name]
+		if !ok {
+			return m // 未知变量原样保留（如 PostgreSQL 的 $1 位置参数、$tag$ 定界串）
+		}
+		v := strings.TrimSpace(raw)
+		if v == "" || v == "$__all" || v == "All" || v == ".*" {
+			return lq + rq
+		}
+		var parts []string
+		if strings.Contains(v, ",") {
+			for _, part := range strings.Split(v, ",") {
+				if part = strings.TrimSpace(part); part != "" {
+					parts = append(parts, part)
+				}
+			}
+		}
+		if len(parts) > 1 {
+			q := "'"
+			if quoted {
+				q = lq
+			}
+			items := make([]string, len(parts))
+			for i, part := range parts {
+				items[i] = sqlQuoteLiteral(part, q, backslashEscapes)
+			}
+			if quoted {
+				return strings.Join(items, ",")
+			}
+			return lq + strings.Join(items, ",") + rq
+		}
+		if len(parts) == 1 {
+			v = parts[0]
+		}
+		if quoted {
+			return sqlQuoteLiteral(v, lq, backslashEscapes)
+		}
+		return lq + v + rq
+	})
 }
 
 // durLabel 把秒转成 Prometheus 时长串（如 90 → "90s"，600 → "10m"，7200 → "2h"）。
@@ -891,36 +1095,65 @@ func sortPanels(panels []DashPanel) {
 	})
 }
 
+var (
+	grafanaClassicVarRe = regexp.MustCompile(`\[\[([a-zA-Z_][a-zA-Z0-9_]*)\]\]`)
+	// label="$name" 或 label="${name}"（允许标签与 = 之间空白）。变量名在替换回调里按集合判定，
+	// 整式只扫一遍——此前对每个变量各编译一个正则，500 面板×16 查询×64 变量的看板每次 GET
+	// 要编译五十余万次（约 16 秒 CPU）。
+	templateVarEqRe = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"(\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*))"`)
+	// SQL 识别：SELECT/SHOW/EXPLAIN/DESC…，以及 `WITH name AS (` 形式的 CTE（MetricsQL 的
+	// `WITH (x = …)` 模板语法以括号开头，不会被误判）。
+	sqlQueryLeadRe = regexp.MustCompile("(?is)^\\s*(?:(?:select|show|explain|describe|desc|values)\\b|with\\s+(?:recursive\\s+)?[A-Za-z_\"`])")
+)
+
+// defaultTemplateVarNames 是看板未声明变量时，promoteTemplateVarEq 默认提升的常见变量名。
+var defaultTemplateVarNames = []string{"instance", "host", "job", "node", "ident", "category", "device", "ifname"}
+
 // expandGrafanaClassicVars 把 Grafana 旧式 [[var]] 写成 $var，便于后续统一替换与 =~ 提升。
 func expandGrafanaClassicVars(expr string) string {
 	if expr == "" || !strings.Contains(expr, "[[") {
 		return expr
 	}
-	re := regexp.MustCompile(`\[\[([a-zA-Z_][a-zA-Z0-9_]*)\]\]`)
-	return re.ReplaceAllString(expr, `$$$1`)
+	return grafanaClassicVarRe.ReplaceAllString(expr, `$$$1`)
+}
+
+// looksLikeSQLQuery 粗判表达式是否为 SQL（SQL 面板绝不能套用 PromQL 的 =~ 提升 / 指标纠偏）。
+func looksLikeSQLQuery(expr string) bool {
+	return expr != "" && sqlQueryLeadRe.MatchString(expr)
 }
 
 // promoteTemplateVarEq 把 label="$var" / label="${var}" 提升为 =~。
 // 「全部」时服务端会把变量换成 .*，若仍用 = 则永远匹配不到序列——这是 Grafana 导入看板空图的首要原因。
 func promoteTemplateVarEq(expr string, varNames []string) string {
-	if expr == "" {
+	if expr == "" || !strings.Contains(expr, "$") {
 		return expr
 	}
 	names := varNames
 	if len(names) == 0 {
-		names = []string{"instance", "host", "job", "node", "ident", "category", "device", "ifname"}
+		names = defaultTemplateVarNames
 	}
-	out := expr
+	set := make(map[string]bool, len(names))
 	for _, name := range names {
 		name = strings.TrimSpace(name)
 		if name == "" || strings.HasPrefix(name, "__") {
 			continue
 		}
-		// label="$name" 或 label="${name}"（允许标签与 = 之间空白）
-		re := regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"(\$\{` + regexp.QuoteMeta(name) + `\}|\$` + regexp.QuoteMeta(name) + `)"`)
-		out = re.ReplaceAllString(out, `${1}=~"${2}"`)
+		set[name] = true
 	}
-	return out
+	if len(set) == 0 {
+		return expr
+	}
+	return templateVarEqRe.ReplaceAllStringFunc(expr, func(m string) string {
+		sub := templateVarEqRe.FindStringSubmatch(m)
+		name := sub[3]
+		if name == "" {
+			name = sub[4]
+		}
+		if !set[name] {
+			return m
+		}
+		return sub[1] + `=~"` + sub[2] + `"`
+	})
 }
 
 func dashGridOverlap(a, b DashGrid) bool {
@@ -996,10 +1229,61 @@ func compactPanelGrid(panels []DashPanel) bool {
 
 var hostLegendRe = regexp.MustCompile(`\{\{\s*host\s*\}\}`)
 
-// healImportedDashboard 固化看板常见缺陷：=~ 提升、经典变量语法、去掉图例中的主机 ID、
-// 网格重叠下推、纵向空洞紧凑、unsupported 占位缩高。
-// 返回是否发生了修改（供 GET 时惰性回写）。
+// dashHealOpts 控制 healDashboard 的改写范围。
+type dashHealOpts struct {
+	// presentation 允许改写「展示层」：stat/gauge/unsupported 高度钳制、AI 默认阈值阶梯剥离、
+	// AI 分区整行重排。只应在导入/生成时，或对**从未被人工保存过**的存量看板打开——否则每次
+	// GET 都会把用户亲手调过的高度/布局悄悄改回去，下一次保存还会把改回去的值落盘。
+	presentation bool
+	// dsType 把面板数据源引用解析为类型（prometheus/vm/loki/postgres/mysql…）；返回 "" 表示
+	// 查询时会落到内置 VictoriaMetrics。nil 表示无法解析：此时只有 ""/"vm" 视为内置。
+	dsType func(ref string) string
+}
+
+// dashPanelEffectiveDS 返回面板实际生效的数据源引用（面板级优先，其次看板级）。
+func dashPanelEffectiveDS(d *Dashboard, p *DashPanel) string {
+	if ds := strings.TrimSpace(p.DataSource); ds != "" {
+		return ds
+	}
+	return strings.TrimSpace(d.DataSource)
+}
+
+// dashRefIsBuiltinVM 判断数据源引用是否落到内置 VictoriaMetrics。只有内置 VM 上才有
+// aiops_* 指标、才适合做 node_* → aiops_* 纠偏；外部 Prometheus 可能真有 node_exporter。
+func dashRefIsBuiltinVM(ref string, dsType func(string) string) bool {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.EqualFold(ref, "vm") {
+		return true
+	}
+	if dsType == nil {
+		return false
+	}
+	return dsType(ref) == ""
+}
+
+// dashTargetIsSQL 判断查询是否为 SQL（SQL 数据源或明显的 SQL 文本）。
+func dashTargetIsSQL(ref, expr string, dsType func(string) string) bool {
+	if dsType != nil && strings.TrimSpace(ref) != "" && isSQLDataSourceType(dsType(ref)) {
+		return true
+	}
+	return looksLikeSQLQuery(expr)
+}
+
+// dashboardPresentationHealable 报告 GET 时是否还能改写展示层：只针对导入/AI/模板生成后
+// **从未被人工保存过**的看板（revision ≤ 1）。手工创建的看板（Source 为空）以及任何
+// 人工保存过的看板，用户选定的高度与布局一律原样返回。
+func dashboardPresentationHealable(d *Dashboard) bool {
+	return d != nil && strings.TrimSpace(d.Source) != "" && d.Revision <= 1
+}
+
+// healImportedDashboard 固化导入/生成看板的常见缺陷：=~ 提升、经典变量语法、去掉图例中的
+// 主机 ID、网格重叠下推、纵向空洞紧凑、unsupported 占位缩高等（含展示层改写）。
+// 返回是否发生了修改。GET 路径请用 healDashboard + dashboardPresentationHealable。
 func healImportedDashboard(d *Dashboard) bool {
+	return healDashboard(d, dashHealOpts{presentation: true})
+}
+
+func healDashboard(d *Dashboard, opts dashHealOpts) bool {
 	if d == nil {
 		return false
 	}
@@ -1015,6 +1299,7 @@ func healImportedDashboard(d *Dashboard) bool {
 			changed = true
 		}
 	}
+	aiSource := isAIDashboardSource(d.Source)
 	for i := range d.Panels {
 		p := &d.Panels[i]
 		if p.Grid.W <= 0 {
@@ -1029,42 +1314,51 @@ func healImportedDashboard(d *Dashboard) bool {
 			p.Grid.W = 24
 			changed = true
 		}
-		// 不支持的面板仍保留查询信息，但缩成矮条，避免 1860 类看板里大块「空壳」占位造成断层感。
-		if p.Type == "unsupported" && p.Grid.H > 3 {
-			p.Grid.H = 3
-			changed = true
-		}
-		// KPI/stat：紧凑高度（3~5）。过矮抬到 3；旧 AI/导入的过高 KPI（≥6）压到 4，避免大块空白。
-		if p.Type == "stat" && p.Grid.H > 0 {
-			if p.Grid.H < 3 {
+		if opts.presentation {
+			// 不支持的面板仍保留查询信息，但缩成矮条，避免 1860 类看板里大块「空壳」占位造成断层感。
+			if p.Type == "unsupported" && p.Grid.H > 3 {
 				p.Grid.H = 3
 				changed = true
-			} else if p.Grid.H > 5 {
-				p.Grid.H = 4
+			}
+			// KPI/stat：紧凑高度（3~5）。过矮抬到 3；旧 AI/导入的过高 KPI（≥6）压到 4，避免大块空白。
+			if p.Type == "stat" && p.Grid.H > 0 {
+				if p.Grid.H < 3 {
+					p.Grid.H = 3
+					changed = true
+				} else if p.Grid.H > 5 {
+					p.Grid.H = 4
+					changed = true
+				}
+			}
+			if p.Type == "gauge" && p.Grid.H > 0 {
+				if p.Grid.H < 4 {
+					p.Grid.H = 4
+					changed = true
+				} else if p.Grid.H > 6 {
+					p.Grid.H = 5
+					changed = true
+				}
+			}
+			// AI 看板：惰性去掉默认 0/75/90 阈值阶梯（用户自定义阶梯保留）。
+			if aiSource && isStockAIThresholdLadder(p.Options.Thresholds) {
+				p.Options.Thresholds = nil
+				p.Options.ThresholdMode = ""
 				changed = true
 			}
 		}
-		if p.Type == "gauge" && p.Grid.H > 0 {
-			if p.Grid.H < 4 {
-				p.Grid.H = 4
-				changed = true
-			} else if p.Grid.H > 6 {
-				p.Grid.H = 5
-				changed = true
-			}
-		}
-		// AI 看板：打开时惰性去掉默认 0/75/90 阈值阶梯（用户自定义阶梯保留）。
-		if isAIDashboardSource(d.Source) && isStockAIThresholdLadder(p.Options.Thresholds) {
-			p.Options.Thresholds = nil
-			p.Options.ThresholdMode = ""
-			changed = true
-		}
+		ref := dashPanelEffectiveDS(d, p)
+		builtin := dashRefIsBuiltinVM(ref, opts.dsType)
 		for j := range p.Targets {
 			expr := p.Targets[j].Expr
-			neu := promoteTemplateVarEq(expandGrafanaClassicVars(expr), varNames)
-			// AI 看板：惰性把 Grafana node_* 公式纠成平台 aiops_*，修复「大面积空白」存量板。
-			if isAIDashboardSource(d.Source) && p.Type != "logs" {
-				neu = healAIDashExprWithTitle(p.Title, neu)
+			neu := expr
+			// SQL 面板：label="$var" → =~ 与 node_* 纠偏都是 PromQL 语义，套到 SQL 上只会改坏查询。
+			if !dashTargetIsSQL(ref, expr, opts.dsType) {
+				neu = promoteTemplateVarEq(expandGrafanaClassicVars(expr), varNames)
+				// AI 看板（仅内置 VM）：惰性把 Grafana node_* 公式纠成平台 aiops_*，修复「大面积空白」存量板。
+				// 外部 Prometheus 可能真有 node_exporter，改写反而让面板变空（与 healPanelQueryExpr 同一规则）。
+				if aiSource && builtin && p.Type != "logs" {
+					neu = healAIDashExprWithTitle(p.Title, neu)
+				}
 			}
 			if neu != expr {
 				p.Targets[j].Expr = neu
@@ -1082,7 +1376,7 @@ func healImportedDashboard(d *Dashboard) bool {
 	}
 	sortPanels(d.Panels)
 	// AI 看板：若存在半行空白、跨区混行或垂直断层，按分区整行重排（与「应用优化」同源布局器）。
-	if isAIDashboardSource(d.Source) && aiDashLayoutNeedsTidy(d.Panels) {
+	if opts.presentation && aiSource && aiDashLayoutNeedsTidy(d.Panels) {
 		layoutAIDashPanels(d.Panels)
 		changed = true
 	} else {
@@ -1095,4 +1389,32 @@ func healImportedDashboard(d *Dashboard) bool {
 		}
 	}
 	return changed
+}
+
+// checkDashboardImportLimits 在导入映射之后、heal 之前先挡住超出 normalizeDashboard 上限的
+// 看板：heal 的代价约为「面板 × 查询 × (变量 + 重叠下推)」，必须在做这些工作之前就拒绝，
+// 否则一个 2000 面板 × 16 查询 × 200 变量的构造模板要先白白烧掉几分钟 CPU 才被保存时拒绝。
+func checkDashboardImportLimits(d *Dashboard) error {
+	if d == nil {
+		return fmt.Errorf("仪表盘不能为空")
+	}
+	if len(d.Panels) > maxDashboardPanels {
+		return fmt.Errorf("面板数量为 %d，超过上限 %d（大型 Grafana 模板请拆分导入，或联系管理员调高上限）",
+			len(d.Panels), maxDashboardPanels)
+	}
+	if len(d.Vars) > maxDashboardVars {
+		return fmt.Errorf("模板变量不能超过 %d 个", maxDashboardVars)
+	}
+	for i := range d.Panels {
+		p := &d.Panels[i]
+		if len(p.Targets) > maxDashboardTargets {
+			return fmt.Errorf("面板 %q 的查询不能超过 %d 条", strings.TrimSpace(p.Title), maxDashboardTargets)
+		}
+		for j := range p.Targets {
+			if len(p.Targets[j].Expr) > maxDashboardExpr {
+				return fmt.Errorf("面板 %q 的查询表达式不能超过 16 KiB", strings.TrimSpace(p.Title))
+			}
+		}
+	}
+	return nil
 }

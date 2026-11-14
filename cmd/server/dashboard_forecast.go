@@ -66,6 +66,12 @@ func (s *Server) handleDashboardQueryForecast(w http.ResponseWriter, r *http.Req
 	if mode == "" {
 		mode = "forecast"
 	}
+	sc := s.dashScopeFor(r)
+	if s.dashScopeDeniesDS(sc, req.DataSource) {
+		writeJSON(w, http.StatusOK, map[string]any{"series": []any{}, "available": false, "meta": forecastMeta{Mode: mode, OK: false, Message: dashScopeExternalDSMsg}})
+		return
+	}
+	scopeFilters := sc.filters()
 	if !s.dashBackendReady(req.DataSource) {
 		writeJSON(w, http.StatusOK, map[string]any{"series": []any{}, "available": false, "meta": forecastMeta{Mode: mode, OK: false, Message: "数据源不可用"}})
 		return
@@ -109,7 +115,7 @@ func (s *Server) handleDashboardQueryForecast(w http.ResponseWriter, r *http.Req
 	out := make([]forecastSeriesOut, 0, 12)
 	meta := forecastMeta{Mode: mode, HorizonSec: horizon, Step: req.Step, NowTS: req.To, OK: true}
 
-	hist, ok := s.dashRangeSeries(req.DataSource, expr, req.From, req.To, req.Step)
+	hist, ok := s.dashRangeSeries(req.DataSource, expr, req.From, req.To, req.Step, scopeFilters...)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"series": []any{}, "available": true,
@@ -126,7 +132,7 @@ func (s *Server) handleDashboardQueryForecast(w http.ResponseWriter, r *http.Req
 
 	if wantPoP {
 		popFrom, popTo := req.From-rangeSec, req.To-rangeSec
-		if popSeries, ok2 := s.dashRangeSeries(req.DataSource, expr, popFrom, popTo, req.Step); ok2 {
+		if popSeries, ok2 := s.dashRangeSeries(req.DataSource, expr, popFrom, popTo, req.Step, scopeFilters...); ok2 {
 			for i, m := range popSeries {
 				shifted := shiftPoints(m.Points, rangeSec)
 				name := legendNameFromLabels(m.Labels, i) + " · 环比"
@@ -139,7 +145,7 @@ func (s *Server) handleDashboardQueryForecast(w http.ResponseWriter, r *http.Req
 	if wantYoY {
 		const year = int64(365 * 24 * 3600)
 		yoyFrom, yoyTo := req.From-year, req.To-year
-		if yoySeries, ok2 := s.dashRangeSeries(req.DataSource, expr, yoyFrom, yoyTo, req.Step); ok2 {
+		if yoySeries, ok2 := s.dashRangeSeries(req.DataSource, expr, yoyFrom, yoyTo, req.Step, scopeFilters...); ok2 {
 			for i, m := range yoySeries {
 				shifted := shiftPoints(m.Points, year)
 				name := legendNameFromLabels(m.Labels, i) + " · 同比"
@@ -151,7 +157,7 @@ func (s *Server) handleDashboardQueryForecast(w http.ResponseWriter, r *http.Req
 	}
 
 	if wantForecast {
-		fitSeries, okFit := s.dashRangeSeries(req.DataSource, expr, fitFrom, req.To, req.Step)
+		fitSeries, okFit := s.dashRangeSeries(req.DataSource, expr, fitFrom, req.To, req.Step, scopeFilters...)
 		if !okFit || len(fitSeries) == 0 {
 			fitSeries = hist
 		}

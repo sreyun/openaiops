@@ -444,7 +444,7 @@ func (h *SreyunCore) execApplyDashboardOptimize(args map[string]any) (string, er
 	if !ok {
 		return capabilityJSON(capabilityResult{OK: false, Error: "未找到可解析的看板 JSON"}), nil
 	}
-	d, warns := sanitizeAIDash(spec, cur.Name, cur.Source)
+	d, warns := sanitizeAIDashFor(spec, cur.Name, cur.Source, cur.DataSource, h.s.dashDSType)
 	h.s.resolveAIDashPanelSources(&d, &warns)
 	if len(d.Panels) == 0 {
 		return capabilityJSON(capabilityResult{OK: false, Error: "AI 未给出有效面板"}), nil

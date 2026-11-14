@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -166,6 +167,11 @@ func (s *Server) handleUploadDashboardAsset(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法创建资源目录"})
 		return
 	}
+	// 先回收过期孤儿，再按目录文件数封顶：反复上传却从不保存不能无限占用磁盘。
+	if n := s.pruneDashboardAssets(dashID, DashAppearance{}, dashAssetOrphanGrace); n >= dashAssetMaxFilesPerDash {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "该看板待保存的图片过多，请先保存看板外观或稍后再试"})
+		return
+	}
 	name := genToken()[:16] + ext
 	if !dashAssetNameValid.MatchString(name) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "资源命名失败"})
@@ -196,21 +202,86 @@ func (s *Server) handleUploadDashboardAsset(w http.ResponseWriter, r *http.Reque
 	}
 	url := "/api/v1/dashboards/assets/" + dashID + "/" + name
 
-	// 替换时删除旧文件（若仍指向本看板资产）
-	if cur, ok := s.cfg.DashboardByID(dashID); ok {
-		old := ""
-		if kind == "logo" {
-			old = cur.Appearance.LogoURL
-		} else {
-			old = cur.Appearance.BackgroundURL
-		}
-		if old != "" && old != url {
-			if oid, oname, ok := parseDashAssetURL(old); ok && oid == dashID {
-				s.removeDashAssetFile(oid, oname)
+	// 注意：这里**不再**删除已保存外观指向的旧文件。新 URL 此时只存在于前端表单里，
+	// 用户取消、放弃编辑或保存冲突（409）时，存储里的看板仍指向旧文件——上传即删会留下死链。
+	// 旧文件在保存成功后由 pruneDashboardAssets 回收。
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": url, "kind": kind, "bytes": written})
+}
+
+// dashAssetOrphanGrace 是未被引用的外观文件的保留期：刚上传、尚未随看板保存的文件（或另一位
+// 编辑者正在使用的待保存文件）在此期间不会被回收。
+const dashAssetOrphanGrace = time.Hour
+
+// dashAssetMaxFilesPerDash 限制单个看板资产目录中的文件数，防止反复上传不保存撑满磁盘。
+const dashAssetMaxFilesPerDash = 20
+
+// dashAssetRefName 返回外观 URL 指向本看板资产目录的文件名（非本看板或非法时为空）。
+func dashAssetRefName(dashID, u string) string {
+	if u == "" {
+		return ""
+	}
+	if oid, oname, ok := parseDashAssetURL(u); ok && oid == dashID {
+		return oname
+	}
+	return ""
+}
+
+// pruneDashboardAssets 回收看板资产目录中不再被引用的文件：
+//   - prev（保存前的外观）引用、但当前已保存外观不再引用的文件立即删除（替换或清除了 Logo/背景）；
+//   - 其余未被引用、且早于 grace 的文件一并删除（反复上传未保存留下的孤儿）。
+//
+// 引用集合以**删除时刻**存储中的看板为准，绝不删除当前仍被引用的文件；看板已不存在时不动
+// （删除看板时 removeDashboardAssets 会整体清理目录）。返回目录中剩余的文件数。
+func (s *Server) pruneDashboardAssets(dashID string, prev DashAppearance, grace time.Duration) int {
+	if s == nil || s.cfg == nil || !dashAssetDashIDRe.MatchString(dashID) {
+		return 0
+	}
+	if _, ok := s.cfg.DashboardByID(dashID); !ok {
+		return 0
+	}
+	// 引用集合覆盖全部看板（外观 URL 只校验格式，经 API 也可能引用别的看板目录下的文件）。
+	keep := map[string]bool{}
+	for _, d := range s.cfg.Dashboards() {
+		for _, u := range []string{d.Appearance.LogoURL, d.Appearance.BackgroundURL} {
+			if n := dashAssetRefName(dashID, u); n != "" {
+				keep[n] = true
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": url, "kind": kind, "bytes": written})
+	replaced := map[string]bool{}
+	for _, u := range []string{prev.LogoURL, prev.BackgroundURL} {
+		if n := dashAssetRefName(dashID, u); n != "" && !keep[n] {
+			replaced[n] = true
+		}
+	}
+	dir := filepath.Join(s.dashboardAssetsDir(), dashID)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	now := time.Now()
+	remaining := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !dashAssetNameValid.MatchString(name) {
+			continue
+		}
+		if keep[name] {
+			remaining++
+			continue
+		}
+		if replaced[name] {
+			s.removeDashAssetFile(dashID, name)
+			continue
+		}
+		info, err := e.Info()
+		if err == nil && now.Sub(info.ModTime()) >= grace {
+			s.removeDashAssetFile(dashID, name)
+			continue
+		}
+		remaining++
+	}
+	return remaining
 }
 
 // handleGetDashboardAsset GET /api/v1/dashboards/assets/{dashID}/{name}

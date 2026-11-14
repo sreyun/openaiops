@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,9 +39,11 @@ func (s *Server) handleGetDashboard(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "仪表盘不存在"})
 		return
 	}
-	// 惰性修复历史导入（=~ / 布局）：仅内存 heal 后返回，不在 GET 时落盘抬升 revision，
+	// 惰性修复历史导入（=~ / 布局）：仅在**深拷贝**上 heal 后返回，不在 GET 时落盘抬升 revision，
 	// 避免并发编辑/AI 应用被无谓 409；用户下次显式保存时会持久化已修复内容。
-	_ = healImportedDashboard(&d)
+	// 展示层改写（KPI/仪表高度钳制、AI 重排、默认阈值剥离）只作用于从未被人工保存过的导入/AI
+	// 看板，否则用户亲手调好的高度每次打开都会被改回去。
+	_ = healDashboard(&d, dashHealOpts{presentation: dashboardPresentationHealable(&d), dsType: s.dashDSType})
 	writeJSON(w, http.StatusOK, d)
 }
 
@@ -57,6 +60,12 @@ func (s *Server) handleUpsertDashboard(w http.ResponseWriter, r *http.Request) {
 		// 有 ID 且客户端传了非负 revision 字段时一律校验（前端保存总会带上）。
 		expected = d.Revision
 	}
+	var prevAppearance DashAppearance
+	if d.ID != "" {
+		if prev, ok := s.cfg.DashboardByID(d.ID); ok {
+			prevAppearance = prev.Appearance
+		}
+	}
 	saved, err := s.cfg.UpsertDashboardIfRevision(d, expected)
 	if err != nil {
 		if errDashboardRevisionConflict(err) {
@@ -68,9 +77,15 @@ func (s *Server) handleUpsertDashboard(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if errors.Is(err, errDashboardGone) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// 外观资产只在保存成功后回收：上传时就删旧文件会在用户取消/保存冲突时留下死链。
+	s.pruneDashboardAssets(saved.ID, prevAppearance, dashAssetOrphanGrace)
 	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "info", Message: "保存仪表盘：" + saved.Name})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "id": saved.ID, "revision": saved.Revision, "updated_at": saved.UpdatedAt,
@@ -215,7 +230,7 @@ func validatePanelQueryReq(req *panelQueryReq, withRange, logs bool) error {
 // healPanelQueryExpr 对内置 VictoriaMetrics 上的 Grafana node_* 公式做运行时纠偏，
 // 让存量 AI 看板在未重新保存时也能出图。外部数据源可能真有 node_exporter，不改写。
 func healPanelQueryExpr(dsID, expr string) string {
-	if strings.TrimSpace(dsID) != "" {
+	if !dashRefIsBuiltinVM(dsID, nil) {
 		return expr
 	}
 	expr = rewriteUnboundedAIOpsNameSelector(expr)
@@ -235,6 +250,11 @@ func (s *Server) handleDashboardQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	sc := s.dashScopeFor(r)
+	if s.dashScopeDeniesDS(sc, req.DataSource) {
+		writeJSON(w, http.StatusOK, map[string]any{"series": []any{}, "available": false, "error": dashScopeExternalDSMsg})
+		return
+	}
 	if !s.dashBackendReady(req.DataSource) {
 		writeJSON(w, http.StatusOK, map[string]any{"series": []any{}, "available": false})
 		return
@@ -247,7 +267,7 @@ func (s *Server) handleDashboardQuery(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	expr := substituteVars(healPanelQueryExpr(req.DataSource, req.Expr), req.Vars, req.Step, rangeSec)
-	series, ok := s.dashRangeSeries(req.DataSource, expr, req.From, req.To, req.Step)
+	series, ok := s.dashRangeSeries(req.DataSource, expr, req.From, req.To, req.Step, sc.filters()...)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"series": []any{}, "available": true, "error": "查询失败（表达式或数据源）"})
 		return
@@ -266,6 +286,11 @@ func (s *Server) handleDashboardQueryInstant(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	sc := s.dashScopeFor(r)
+	if s.dashScopeDeniesDS(sc, req.DataSource) {
+		writeJSON(w, http.StatusOK, map[string]any{"series": []any{}, "available": false, "error": dashScopeExternalDSMsg})
+		return
+	}
 	if !s.dashBackendReady(req.DataSource) {
 		writeJSON(w, http.StatusOK, map[string]any{"series": []any{}, "available": false})
 		return
@@ -277,7 +302,7 @@ func (s *Server) handleDashboardQueryInstant(w http.ResponseWriter, r *http.Requ
 	// 两者叠加的结果就是「点了时间跨度没有任何反应」。
 	evalAt, stepSec, rangeSec := instantQueryWindow(req.From, req.To)
 	expr := substituteVars(healPanelQueryExpr(req.DataSource, req.Expr), req.Vars, stepSec, rangeSec)
-	vec, ok := s.dashVectorAt(req.DataSource, expr, evalAt)
+	vec, ok := s.dashVectorAt(req.DataSource, expr, evalAt, sc.filters()...)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"series": []any{}, "available": true, "error": "查询失败（表达式或数据源）"})
 		return
@@ -327,7 +352,10 @@ func (s *Server) handleDashboardQuerySQL(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, map[string]any{"columns": []any{}, "rows": []any{}, "available": true, "error": err.Error()})
 		return
 	}
-	sqlText := substituteVars(rawSQL, req.Vars, 60, 3600)
+	// SQL 面板只做纯文本变量替换：substituteVars 的「全部→.*、多值→a|b、=→=~」是 PromQL 语义，
+	// 放进 SQL 会让 env = '$env' 变成 env = '.*'（静默零行）或 env=~"a|b"（语法错误）。
+	drv := driverOf(c)
+	sqlText := substituteSQLVars(rawSQL, req.Vars, 60, 3600, drv != "postgres")
 	if sqlText == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "SQL 表达式必填"})
 		return
@@ -341,7 +369,7 @@ func (s *Server) handleDashboardQuerySQL(w http.ResponseWriter, r *http.Request)
 	}
 	var cols []string
 	var rows []map[string]any
-	if driverOf(c) == "postgres" {
+	if drv == "postgres" {
 		cols, rows, err = pgQueryReadOnly(c, sqlText, limit)
 	} else {
 		cols, rows, err = mysqlQueryReadOnly(c, sqlText, limit)
@@ -351,7 +379,7 @@ func (s *Server) handleDashboardQuerySQL(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"columns": cols, "rows": rows, "available": true, "driver": driverOf(c),
+		"columns": cols, "rows": rows, "available": true, "driver": drv,
 	})
 }
 
@@ -364,6 +392,11 @@ func (s *Server) handleDashboardQueryLogs(w http.ResponseWriter, r *http.Request
 	}
 	if err := validatePanelQueryReq(&req, true, true); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// Loki 上无法按主机授权强制过滤日志流：受主机范围限制的账号不放行外部日志源。
+	if s.dashScopeFor(r).restricted {
+		writeJSON(w, http.StatusOK, map[string]any{"lines": []any{}, "available": false, "error": dashScopeExternalDSMsg})
 		return
 	}
 	ds, ok := s.cfg.ResolveDataSource(req.DataSource)
@@ -399,9 +432,18 @@ func (s *Server) handleDashboardVarValues(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "模板变量请求过大或字段无效"})
 		return
 	}
-	lv := func(label, match string) ([]string, bool) { return s.dashLabelValues(req.DataSource, label, match) }
+	sc := s.dashScopeFor(r)
+	lv := func(label, match string) ([]string, bool) {
+		if s.dashScopeDeniesDS(sc, req.DataSource) {
+			return nil, false
+		}
+		return s.dashLabelValues(req.DataSource, label, match, sc.filters()...)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"values": resolveVarValues(req.DashVar, lv)})
 }
+
+// dashScopeExternalDSMsg 是受主机范围限制的账号访问外部数据源时的提示。
+const dashScopeExternalDSMsg = "当前账号受主机范围授权限制，只能查询内置指标库（外部数据源无法按主机授权过滤）"
 
 var grafanaIDRe = regexp.MustCompile(`^\d+$`)
 

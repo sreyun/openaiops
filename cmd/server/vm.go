@@ -745,10 +745,44 @@ func (v *vmWriter) vmQueryVector(promql string) ([]promSeries, bool) {
 	return v.vmQueryVectorAt(promql, 0)
 }
 
+// vmQueryGETLimit 是读请求改走 POST 表单的阈值：主机范围过滤（extra_filters[]）在账号授权
+// 主机很多时会把查询串撑到几十 KB，VM 前置的反向代理（nginx 默认 8 KB 头缓冲）会直接 414。
+const vmQueryGETLimit = 8 << 10
+
+// newVMReadRequest 构造 VM 读请求：查询串短时用 GET（与原行为一致），超过阈值改用
+// application/x-www-form-urlencoded 的 POST（VictoriaMetrics 的 /api/v1/* 读接口均接受）。
+func newVMReadRequest(base, path string, q url.Values) (*http.Request, error) {
+	u := strings.TrimRight(base, "/") + path
+	enc := q.Encode()
+	if len(enc) <= vmQueryGETLimit {
+		if enc != "" {
+			u += "?" + enc
+		}
+		return http.NewRequest(http.MethodGet, u, nil)
+	}
+	req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(enc))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return req, nil
+}
+
+// addVMExtraFilters 附加 VictoriaMetrics 的 extra_filters[]（对查询中每个序列选择器强制追加
+// 标签过滤），用于看板查询的主机范围授权。
+func addVMExtraFilters(q url.Values, extraFilters []string) {
+	for _, f := range extraFilters {
+		if f = strings.TrimSpace(f); f != "" {
+			q.Add("extra_filters[]", f)
+		}
+	}
+}
+
 // vmQueryVectorAt evaluates the instant query at unix time `at` (0 = now), so a
 // dashboard viewing a past window reads the value at the end of that window
-// rather than the current one.
-func (v *vmWriter) vmQueryVectorAt(promql string, at int64) ([]promSeries, bool) {
+// rather than the current one. extraFilters (optional) are passed as
+// extra_filters[] to scope the query to authorised hosts.
+func (v *vmWriter) vmQueryVectorAt(promql string, at int64, extraFilters ...string) ([]promSeries, bool) {
 	c := v.cfg.VMConfig()
 	if !c.Enabled || c.URL == "" {
 		return nil, false
@@ -757,7 +791,8 @@ func (v *vmWriter) vmQueryVectorAt(promql string, at int64) ([]promSeries, bool)
 	if at > 0 {
 		q.Set("time", strconv.FormatInt(at, 10))
 	}
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(c.URL, "/")+"/api/v1/query?"+q.Encode(), nil)
+	addVMExtraFilters(q, extraFilters)
+	req, err := newVMReadRequest(c.URL, "/api/v1/query", q)
 	if err != nil {
 		return nil, false
 	}
@@ -885,7 +920,8 @@ type promMatrix struct {
 }
 
 // vmQueryRangeSeries 执行 PromQL 区间查询，逐序列返回（不聚合），供仪表盘时序面板绘多条曲线。
-func (v *vmWriter) vmQueryRangeSeries(promql string, startTs, endTs, stepSec int64) ([]promMatrix, bool) {
+// extraFilters（可选）以 extra_filters[] 传给 VM，用于主机范围授权。
+func (v *vmWriter) vmQueryRangeSeries(promql string, startTs, endTs, stepSec int64, extraFilters ...string) ([]promMatrix, bool) {
 	c := v.cfg.VMConfig()
 	if !c.Enabled || c.URL == "" {
 		return nil, false
@@ -899,7 +935,8 @@ func (v *vmWriter) vmQueryRangeSeries(promql string, startTs, endTs, stepSec int
 		"end":   {strconv.FormatInt(endTs, 10)},
 		"step":  {strconv.FormatInt(stepSec, 10)},
 	}
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(c.URL, "/")+"/api/v1/query_range?"+q.Encode(), nil)
+	addVMExtraFilters(q, extraFilters)
+	req, err := newVMReadRequest(c.URL, "/api/v1/query_range", q)
 	if err != nil {
 		return nil, false
 	}
@@ -960,9 +997,10 @@ func (v *vmWriter) vmQueryRangeSeries(promql string, startTs, endTs, stepSec int
 				continue
 			}
 			sv, _ := pair[1].(string)
-			f, err := strconv.ParseFloat(sv, 64)
-			if err != nil {
-				continue // 跳过 NaN/Inf
+			// parsePromSampleValue 同时剔除 NaN/±Inf：ParseFloat 能解析它们，而 JSON 编码不能。
+			f, ok := parsePromSampleValue(sv)
+			if !ok {
+				continue
 			}
 			pts = append(pts, [2]float64{float64(tsSec), f})
 		}
@@ -972,7 +1010,8 @@ func (v *vmWriter) vmQueryRangeSeries(promql string, startTs, endTs, stepSec int
 }
 
 // vmLabelValues 取某标签的全部取值（可选按 match[] 序列选择器过滤），供仪表盘模板变量 label_values(...) 解析。
-func (v *vmWriter) vmLabelValues(label, match string) ([]string, bool) {
+// extraFilters（可选）以 extra_filters[] 传给 VM，用于主机范围授权。
+func (v *vmWriter) vmLabelValues(label, match string, extraFilters ...string) ([]string, bool) {
 	c := v.cfg.VMConfig()
 	if !c.Enabled || c.URL == "" || label == "" {
 		return nil, false
@@ -981,11 +1020,8 @@ func (v *vmWriter) vmLabelValues(label, match string) ([]string, bool) {
 	if strings.TrimSpace(match) != "" {
 		q.Set("match[]", match)
 	}
-	u := strings.TrimRight(c.URL, "/") + "/api/v1/label/" + url.PathEscape(label) + "/values"
-	if len(q) > 0 {
-		u += "?" + q.Encode()
-	}
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	addVMExtraFilters(q, extraFilters)
+	req, err := newVMReadRequest(c.URL, "/api/v1/label/"+url.PathEscape(label)+"/values", q)
 	if err != nil {
 		return nil, false
 	}

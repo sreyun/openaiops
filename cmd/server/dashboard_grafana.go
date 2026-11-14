@@ -178,6 +178,10 @@ func mapGrafanaDashboard(raw []byte, nameOverride, source string) (Dashboard, er
 	if len(d.Panels) == 0 {
 		return Dashboard{}, fmt.Errorf("未从该看板解析到任何面板")
 	}
+	// 先按保存上限拒绝超大模板，再做 heal（其代价随面板 × 查询 × 变量增长）。
+	if err := checkDashboardImportLimits(&d); err != nil {
+		return Dashboard{}, err
+	}
 	sortPanels(d.Panels)
 	healImportedDashboard(&d)
 	return d, nil
