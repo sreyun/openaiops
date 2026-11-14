@@ -1080,9 +1080,11 @@ function renderExecResult(exec, opts) {
   $("execResultBody").innerHTML = `<div class="exec-meta">${I18N.t("exec.operator")}: ${esc(exec.operator)} · ${I18N.t("exec.start_time")}: ${fmtDateTime(exec.start_time)}${exec.end_time?" · "+I18N.t("exec.end_time")+": "+fmtDateTime(exec.end_time):""} · ${I18N.t("exec.status_label")}: ${translateExecStatus(exec.status)}${exec.trigger ? " · " + esc(exec.trigger) : ""}</div>${approveBar}${progress}${failAgg}${rows}`;
   const ab = $("execApproveBtn"), rj = $("execRejectBtn");
   if (ab) ab.onclick = async () => {
+    if (ab.disabled) return;
+    ab.disabled = true; // 防止双击重复批准（服务端亦有原子校验）
     const r = await fetch(`${API}/playbooks/executions/by-id/${encodeURIComponent(exec.id)}/approve`, { method: "POST" });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) { toast(j.error || "批准失败", "err"); return; }
+    if (!r.ok) { ab.disabled = false; toast(j.error || "批准失败", "err"); return; }
     toast("已批准，开始执行", "ok");
     pollExecution(exec.id, exec.playbook_id);
   };
@@ -1532,8 +1534,25 @@ const _srcLabel = s => ({alert:I18N.t("sre.src_alert","告警"),slo:"SLO",manual
 const _incStatus = s => ({open:I18N.t("sre.inc_open","进行中"),acknowledged:I18N.t("sre.inc_acked","已确认"),resolved:I18N.t("sre.inc_resolved","已解决")})[s]||esc(s);
 const _incStatusCls = s => s==="resolved"?"ok":s==="acknowledged"?"warn":"crit";
 const _tlKind = k => ({created:I18N.t("sre.tl_created","创建"),fired:I18N.t("sre.tl_fired","触发"),recovered:I18N.t("sre.tl_recovered","恢复"),acked:I18N.t("sre.tl_acked","确认"),resolved:I18N.t("sre.tl_resolved","解决"),remediation:I18N.t("sre.tl_remediation","自动修复"),comment:I18N.t("sre.tl_comment","评论"),escalated:I18N.t("sre.tl_escalated","升级工单"),note:I18N.t("sre.tl_note","备注"),ai_diagnosis:I18N.t("sre.tl_ai_diagnosis","🤖 AI 诊断"),correlation:I18N.t("sre.tl_correlation","🔗 关联分析"),change_correlation:I18N.t("sre.tl_change_corr","📦 关联变更"),topology_rca:I18N.t("sre.tl_topology_rca","🧭 拓扑 RCA"),ai_analysis:I18N.t("sre.tl_ai_analysis","🤖 AI 分析")})[k]||k;
-const _runStatus = s => ({running:I18N.t("sre.run_running","执行中"),success:I18N.t("sre.run_success","成功"),failed:I18N.t("sre.run_failed","失败"),pending_approval:I18N.t("sre.run_pending","待审批"),skipped_cooldown:I18N.t("sre.run_skip_cooldown","冷却跳过"),skipped_ratelimit:I18N.t("sre.run_skip_ratelimit","限频跳过"),rejected:I18N.t("sre.run_rejected","已拒绝"),no_playbook:I18N.t("sre.run_no_playbook","无剧本"),dry_run:I18N.t("sre.run_dry_run","演练"),rolling_back:I18N.t("sre.run_rolling_back","回滚中")})[s]||s;
+const _runStatus = s => ({running:I18N.t("sre.run_running","执行中"),success:I18N.t("sre.run_success","成功"),failed:I18N.t("sre.run_failed","失败"),pending_approval:I18N.t("sre.run_pending","待审批"),skipped_cooldown:I18N.t("sre.run_skip_cooldown","冷却跳过"),skipped_ratelimit:I18N.t("sre.run_skip_ratelimit","限频跳过"),skipped_scope:I18N.t("sre.run_skip_scope","范围外跳过"),rejected:I18N.t("sre.run_rejected","已拒绝"),no_playbook:I18N.t("sre.run_no_playbook","无剧本"),dry_run:I18N.t("sre.run_dry_run","演练"),rolling_back:I18N.t("sre.run_rolling_back","回滚中")})[s]||s;
 const _runCls = s => s==="success"?"ok":(s==="failed"||s==="no_playbook")?"crit":s==="pending_approval"?"warn":s.indexOf("skipped")===0||s==="rejected"?"warn":"info";
+// 批准修复运行：服务端对「提案人自批」做职责分离拦截；管理员可确认后以 break-glass 强制批准（记入审计）。
+async function sreApproveRemediationRun(id){
+  const url=`${API}/remediation/runs/${encodeURIComponent(id)}/approve`;
+  let r=await fetch(url,{method:"POST"});
+  let j=await r.json().catch(()=>({}));
+  if(!r.ok && /职责分离|separation of duties/i.test(String(j.error||""))){
+    const msg=String(j.error||"")+"\n\n"+I18N.t("sre.sod_break_glass_confirm","管理员可 break-glass 强制批准（记入审计）。是否继续？");
+    const ok = typeof uiConfirm === "function"
+      ? await uiConfirm({ title: I18N.t("ui.confirm","确认"), message: msg, tone: "danger" })
+      : confirm(msg);
+    if(!ok) return false;
+    r=await fetch(url+"?break_glass=1",{method:"POST"});
+    j=await r.json().catch(()=>({}));
+  }
+  if(!r.ok){ toast(j.error||I18N.t("sre.approve_failed","批准失败"),"err"); return false; }
+  return true;
+}
 const _prioCls = p => p==="p1"?"crit":p==="p2"?"warn":"info";
 const _tkStatusCls = s => (s==="resolved"||s==="closed")?"ok":s==="in_progress"?"warn":"info";
 
@@ -1739,8 +1758,10 @@ async function loadIncidentLoopStrip(inc){
     el.querySelectorAll("[data-loop]").forEach(b=>b.onclick=()=>incidentAction(inc.id,b.dataset.loop));
     el.querySelectorAll("[data-iloop]").forEach(b=>b.onclick=()=>incidentLoopAct(inc.id,b.dataset.iloop,gate));
     el.querySelectorAll("[data-loop-approve]").forEach(b=>b.onclick=async()=>{
-      await fetch(`${API}/remediation/runs/${b.dataset.loopApprove}/approve`,{method:"POST"});
-      toast(I18N.t("sre.approved_ok","已批准执行"),"ok");
+      b.disabled=true;
+      try{
+        if(await sreApproveRemediationRun(b.dataset.loopApprove)) toast(I18N.t("sre.approved_ok","已批准执行"),"ok");
+      }finally{ b.disabled=false; }
       loadIncidentLoopStrip(inc); loadRemediation(); loadSREBadge();
     });
     el.querySelectorAll("[data-loop-reject]").forEach(b=>b.onclick=async()=>{
@@ -2469,7 +2490,18 @@ function renderRuns(runs){
       <div class="sre-row-sub">${subBits.join(" · ")}</div></div>
     ${r.status==="pending_approval"?`<div class="fwd-actions"><button class="btn primary sm" data-run="${r.id}" data-runact="approve">${I18N.t("sre.approve","批准")}</button><button class="btn danger sm" data-run="${r.id}" data-runact="reject">${I18N.t("sre.reject","拒绝")}</button></div>`:""}</div>`;
   }).join("");
-  el.querySelectorAll("[data-runact]").forEach(b=>b.onclick=async()=>{ await fetch(`${API}/remediation/runs/${b.dataset.run}/${b.dataset.runact}`,{method:"POST"}); loadRemediation(); loadSREBadge(); });
+  el.querySelectorAll("[data-runact]").forEach(b=>b.onclick=async()=>{
+    b.disabled=true;
+    try{
+      if(b.dataset.runact==="approve"){
+        await sreApproveRemediationRun(b.dataset.run);
+      } else {
+        const r=await fetch(`${API}/remediation/runs/${encodeURIComponent(b.dataset.run)}/${b.dataset.runact}`,{method:"POST"});
+        if(!r.ok){ const j=await r.json().catch(()=>({})); toast(j.error||I18N.t("sre.action_failed","操作失败"),"err"); }
+      }
+    }finally{ b.disabled=false; }
+    loadRemediation(); loadSREBadge();
+  });
 }
 
 /* ---- 依赖拓扑 ---- */
@@ -3326,7 +3358,9 @@ function openChangeRecModal(c){
   $("changeEditTitle").textContent=c?"编辑变更记录":"新建变更记录";
   const now=Math.floor(Date.now()/1000);
   const st=c&&c.status||"draft";
-  const statuses=["draft","pending_approval","approved","scheduled","in_progress","completed","rolled_back","rejected","cancelled"];
+  // 状态只能经工作流按钮流转（服务端强制职责分离/冻结校验）：新建仅可选草稿/待审批，已有记录只读展示。
+  const isExisting=!!(c&&c.id);
+  const statuses=isExisting?[st]:["draft","pending_approval"];
   const linkChips=((c&&c.links)||[]).map(l=>`<span class="tag">${esc(l.type)}:${esc(l.id)}</span>`).join(" ");
   const wf=c&&c.id?`
     <div class="sre-toolbar" style="margin:8px 0;flex-wrap:wrap;gap:6px">
@@ -3350,7 +3384,7 @@ function openChangeRecModal(c){
       <div class="field"><label>风险</label><div class="select-wrap"><select id="crRisk">${["low","medium","high"].map(k=>`<option value="${k}"${(c&&c.risk||"medium")===k?" selected":""}>${k}</option>`).join("")}</select></div></div>
     </div>
     <div class="grid2">
-      <div class="field"><label>状态</label><div class="select-wrap"><select id="crStatus">${statuses.map(k=>`<option value="${k}"${st===k?" selected":""}>${k}</option>`).join("")}</select></div></div>
+      <div class="field"><label>状态</label><div class="select-wrap"><select id="crStatus"${isExisting?" disabled":""}>${statuses.map(k=>`<option value="${k}"${st===k?" selected":""}>${k}</option>`).join("")}</select></div></div>
       <div class="field"><label>开始</label><input type="datetime-local" id="crStart" value="${_dtLocal(c&&c.started_at||now)}"></div>
     </div>
     <div class="field"><label>实施计划</label><textarea id="crPlan" rows="2">${esc(c&&c.plan||"")}</textarea></div>
@@ -3397,7 +3431,7 @@ function openChangeRecModal(c){
   $("changeEditSave").onclick=async()=>{
     const toUnix=v=>{ const t=Date.parse(v); return isNaN(t)?0:Math.floor(t/1000); };
     const body={id:parseInt($("crId").value,10)||0,title:$("crTitle").value.trim(),summary:$("crSum").value.trim(),
-      kind:$("crKind").value,risk:$("crRisk").value,status:$("crStatus").value,started_at:toUnix($("crStart").value),
+      kind:$("crKind").value,risk:$("crRisk").value,status:isExisting?undefined:$("crStatus").value,started_at:toUnix($("crStart").value),
       plan:($("crPlan")&&$("crPlan").value||"").trim(),
       rollback_plan:($("crRollback")&&$("crRollback").value||"").trim(),
       test_plan:($("crTest")&&$("crTest").value||"").trim(),

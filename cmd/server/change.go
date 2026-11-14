@@ -261,6 +261,14 @@ func (m *changeManager) findLocked(id int64) *ChangeRecord {
 }
 
 func (m *changeManager) Upsert(in ChangeRecord, actor string) (ChangeRecord, error) {
+	return m.upsert(in, actor, nil)
+}
+
+// upsert is the shared create/update body. guard, when set, runs under m.mu with
+// the stored record (nil on create) after normalization and may adjust `in` or
+// reject the write — so read-check-write of workflow fields is atomic with respect
+// to concurrent TransitionSoD calls.
+func (m *changeManager) upsert(in ChangeRecord, actor string, guard func(prev *ChangeRecord, in *ChangeRecord) error) (ChangeRecord, error) {
 	in.Title = strings.TrimSpace(in.Title)
 	if in.Title == "" {
 		return ChangeRecord{}, fmt.Errorf("变更标题不能为空")
@@ -282,6 +290,11 @@ func (m *changeManager) Upsert(in ChangeRecord, actor string) (ChangeRecord, err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if in.ID == 0 {
+		if guard != nil {
+			if err := guard(nil, &in); err != nil {
+				return ChangeRecord{}, err
+			}
+		}
 		m.nextID++
 		in.ID = m.nextID
 		in.CreatedAt = now
@@ -301,6 +314,11 @@ func (m *changeManager) Upsert(in ChangeRecord, actor string) (ChangeRecord, err
 	for i := range m.records {
 		if m.records[i].ID == in.ID {
 			prev := m.records[i]
+			if guard != nil {
+				if err := guard(&prev, &in); err != nil {
+					return ChangeRecord{}, err
+				}
+			}
 			in.CreatedAt = prev.CreatedAt
 			if in.Author == "" {
 				in.Author = prev.Author
@@ -336,6 +354,52 @@ func (m *changeManager) Upsert(in ChangeRecord, actor string) (ChangeRecord, err
 		}
 	}
 	return ChangeRecord{}, fmt.Errorf("变更不存在")
+}
+
+// errChangeStatusViaWorkflow is returned by UpsertByUser when a client tries to
+// set a workflow status directly.
+var errChangeStatusViaWorkflow = fmt.Errorf("变更状态须通过工作流动作流转（submit/approve/schedule/start/complete/rollback/cancel），不能直接编辑")
+
+// UpsertByUser is the create/edit entry point for client input (POST /api/v1/changes).
+//
+// Workflow fields are server-owned: status only moves through TransitionSoD (which
+// enforces author≠approver and the freeze rules), and author / approver /
+// approved_at / executed_at / ended_at are stamped by the server. Accepting them
+// from the body let any operator create a change already "approved" for a host —
+// remoteGateCheck treats that as authorization for freeze-window / high-risk remote
+// operations — or set author to someone else and then approve their own change.
+//
+//   - create: status may only be draft (default) or pending_approval; author is
+//     the actor; approval/execution stamps are cleared.
+//   - update: status, author and the approval/execution stamps are kept from the
+//     stored record; a body status that differs from the stored one is rejected
+//     (an omitted status no longer silently resets the change to draft).
+//
+// Upsert remains the trusted internal path (seeding, SQL change bridge, tests).
+func (m *changeManager) UpsertByUser(in ChangeRecord, actor string) (ChangeRecord, error) {
+	reqStatus := strings.TrimSpace(in.Status)
+	return m.upsert(in, actor, func(prev *ChangeRecord, in *ChangeRecord) error {
+		if prev == nil {
+			st := normalizeChangeStatus(reqStatus)
+			if st != ChangeDraft && st != ChangePendingApproval {
+				return errChangeStatusViaWorkflow
+			}
+			in.Status = st
+			in.Author = actor
+			in.Approver = ""
+			in.ApprovedAt, in.ExecutedAt, in.EndedAt = 0, 0, 0
+			return nil
+		}
+		prevStatus := normalizeChangeStatus(prev.Status)
+		if reqStatus != "" && normalizeChangeStatus(reqStatus) != prevStatus {
+			return errChangeStatusViaWorkflow
+		}
+		in.Status = prevStatus
+		in.Author = prev.Author
+		in.Approver = prev.Approver
+		in.ApprovedAt, in.ExecutedAt, in.EndedAt = prev.ApprovedAt, prev.ExecutedAt, prev.EndedAt
+		return nil
+	})
 }
 
 // Transition applies a workflow action: submit|approve|reject|start|complete|rollback|cancel|schedule.
@@ -502,6 +566,15 @@ func (m *changeManager) UpsertFromSQLChange(sqlID, title, summary, kind, risk, a
 	return rec, nil
 }
 
+// changeStatusLive reports whether a change is approved and not yet finished.
+func changeStatusLive(st string) bool {
+	switch normalizeChangeStatus(st) {
+	case ChangeApproved, ChangeScheduled, ChangeInProgress:
+		return true
+	}
+	return false
+}
+
 func (m *changeManager) RelatedToHosts(hostIDs []string, since int64) []ChangeRecord {
 	want := map[string]bool{}
 	for _, h := range hostIDs {
@@ -513,8 +586,19 @@ func (m *changeManager) RelatedToHosts(hostIDs []string, since int64) []ChangeRe
 	defer m.mu.Unlock()
 	var out []ChangeRecord
 	for _, r := range m.records {
-		if r.StartedAt < since && (r.EndedAt == 0 || r.EndedAt < since) {
-			continue
+		// Started before the window: keep it only if it is still live — it ended
+		// inside the window, or it has not ended and is approved / scheduled /
+		// in progress (a change planned weeks ahead and still open is exactly the
+		// one that matters for the remote gate and incident correlation). Stale
+		// drafts / rejected records that never got an end stamp stay out.
+		if r.StartedAt < since {
+			if r.EndedAt != 0 {
+				if r.EndedAt < since {
+					continue
+				}
+			} else if !changeStatusLive(r.Status) {
+				continue
+			}
 		}
 		if len(want) == 0 {
 			out = append(out, r)
@@ -674,36 +758,26 @@ func changeWindowActiveAt(w ChangeWindow, now int64) bool {
 	if startMin < 0 || endMin < 0 {
 		return false
 	}
+	cur := t.Hour()*60 + t.Minute()
 	if strings.EqualFold(w.Recur, "weekly") && len(w.RecurWeekdays) > 0 {
 		wd := int(t.Weekday())
-		hit := false
-		for _, d := range w.RecurWeekdays {
-			if d == wd {
-				hit = true
-				break
-			}
-		}
-		// Overnight weekly windows: also allow previous weekday when before end.
-		if !hit && endMin <= startMin {
-			prev := (wd + 6) % 7
+		listed := func(day int) bool {
 			for _, d := range w.RecurWeekdays {
-				if d == prev {
-					hit = true
-					break
+				if d == day {
+					return true
 				}
 			}
-			if !hit {
-				return false
-			}
-			// Only the overnight tail of previous day's window.
-			cur := t.Hour()*60 + t.Minute()
-			return cur < endMin
-		}
-		if !hit {
 			return false
 		}
+		if endMin > startMin {
+			return listed(wd) && cur >= startMin && cur < endMin
+		}
+		// Overnight weekly window (e.g. Mon 22:00 → Tue 06:00): the evening part
+		// belongs to a listed weekday, the early-morning tail to the day AFTER a
+		// listed weekday. Mon 01:00 is the tail of Sunday's slot, so it is only
+		// active when Sunday is listed — not merely because Monday is.
+		return (listed(wd) && cur >= startMin) || (listed((wd+6)%7) && cur < endMin)
 	}
-	cur := t.Hour()*60 + t.Minute()
 	if endMin > startMin {
 		return cur >= startMin && cur < endMin
 	}
@@ -711,15 +785,60 @@ func changeWindowActiveAt(w ChangeWindow, now int64) bool {
 	return cur >= startMin || cur < endMin
 }
 
-// activeFreezeForHosts is true if any freeze window covers the given hosts (or is global).
-func (cs *ConfigStore) activeFreezeForHosts(hostIDs []string, now int64) (ChangeWindow, bool) {
+// activeFreezeForHosts is true if any freeze window covers the given hosts (or is
+// global). catOf resolves a host's category for category-scoped windows; passing
+// nil (or an empty category) only matches host-ID and global windows.
+func (cs *ConfigStore) activeFreezeForHosts(hostIDs []string, now int64, catOf func(hostID string) string) (ChangeWindow, bool) {
 	if len(hostIDs) == 0 {
 		return cs.activeFreezeWindow("", "", now)
 	}
 	for _, h := range hostIDs {
-		if w, ok := cs.activeFreezeWindow(h, "", now); ok {
+		cat := ""
+		if catOf != nil && strings.TrimSpace(h) != "" {
+			cat = catOf(h)
+		}
+		if w, ok := cs.activeFreezeWindow(h, cat, now); ok {
 			return w, true
 		}
 	}
 	return ChangeWindow{}, false
+}
+
+// hostCategoryForFreeze returns the host's EFFECTIVE category (operator override
+// wins over the agent-reported one) — the same rule category: playbook targets and
+// auto-remediation use, so a category-scoped freeze window covers what the
+// operator sees in the host list.
+func (s *Server) hostCategoryForFreeze(hostID string) string {
+	if s == nil || strings.TrimSpace(hostID) == "" {
+		return ""
+	}
+	if s.cfg != nil {
+		if ov, ok := s.cfg.CategoryOverride(hostID); ok {
+			return ov
+		}
+	}
+	if s.store != nil {
+		if h, ok := s.store.GetHost(hostID); ok && h != nil {
+			return h.Category
+		}
+	}
+	return ""
+}
+
+// freezeWindowForHost reports the active freeze window covering one host,
+// matching category-scoped windows against the host's effective category.
+func (s *Server) freezeWindowForHost(hostID string, now int64) (ChangeWindow, bool) {
+	if s == nil || s.cfg == nil {
+		return ChangeWindow{}, false
+	}
+	return s.cfg.activeFreezeWindow(hostID, s.hostCategoryForFreeze(hostID), now)
+}
+
+// activeFreezeForHosts is the Server-level variant that resolves each host's
+// effective category (the ConfigStore one alone cannot see the host store).
+func (s *Server) activeFreezeForHosts(hostIDs []string, now int64) (ChangeWindow, bool) {
+	if s == nil || s.cfg == nil {
+		return ChangeWindow{}, false
+	}
+	return s.cfg.activeFreezeForHosts(hostIDs, now, s.hostCategoryForFreeze)
 }

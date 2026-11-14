@@ -67,7 +67,19 @@ type hostInspectManager struct {
 	batches []*hostInspectBatch
 	seq     atomic.Uint64
 	persist func([]*hostInspectBatch) // optional PG persist hook
+
+	// Coalesced persistence: mutations only mark the store dirty; one writer
+	// goroutine at a time snapshots at WRITE time and saves, at most once per
+	// persistEvery. See persistAsync.
+	persistMu      sync.Mutex
+	persistDirty   bool
+	persistRunning bool
+	persistEvery   time.Duration // 0 → hostInspectPersistEvery (tests override)
 }
+
+// hostInspectPersistEvery bounds how often the inspect store is written to the
+// KV while batches are changing.
+const hostInspectPersistEvery = 5 * time.Second
 
 func newHostInspectManager() *hostInspectManager {
 	return &hostInspectManager{}
@@ -116,16 +128,36 @@ func (m *hostInspectManager) importBatches(list []*hostInspectBatch) {
 	}
 }
 
-func (m *hostInspectManager) snapshot() []*hostInspectBatch {
+// snapshotForPersist copies the batch/item structure under the read lock but
+// shares the Report byte slices: a report is set once per item (the item is
+// replaced wholesale, never appended to in place), so the bytes are immutable
+// and need no deep copy just to be marshalled.
+func (m *hostInspectManager) snapshotForPersist() []*hostInspectBatch {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]*hostInspectBatch, len(m.batches))
-	for i, b := range m.batches {
-		out[i] = cloneInspectBatch(b)
+	out := make([]*hostInspectBatch, 0, len(m.batches))
+	for _, b := range m.batches {
+		if b == nil {
+			continue
+		}
+		cp := *b
+		cp.Items = append([]hostInspectItem(nil), b.Items...)
+		out = append(out, &cp)
 	}
 	return out
 }
 
+// persistAsync schedules a save of the inspect store.
+//
+// It used to call `go fn(m.snapshot())` on every item update: the deep copy of
+// every retained batch and report ran synchronously in the caller, once per host
+// status change (2 per host per batch), with an unbounded number of concurrent
+// writer goroutines — O(N²) copying for a large batch, several 100 MB snapshots
+// alive at once, and out-of-order writes that could leave an older "running"
+// snapshot as the final KV state (so a finished batch came back after restart as
+// 「服务重启，巡检中断」). Now a mutation only marks the store dirty; a single
+// writer snapshots at write time, at most every persistEvery, and loops until no
+// change is pending, so the last write always reflects the latest state.
 func (m *hostInspectManager) persistAsync() {
 	m.mu.RLock()
 	fn := m.persist
@@ -133,15 +165,70 @@ func (m *hostInspectManager) persistAsync() {
 	if fn == nil {
 		return
 	}
-	go fn(m.snapshot())
+	m.persistMu.Lock()
+	m.persistDirty = true
+	if m.persistRunning {
+		m.persistMu.Unlock()
+		return
+	}
+	m.persistRunning = true
+	every := m.persistEvery
+	if every <= 0 {
+		every = hostInspectPersistEvery
+	}
+	m.persistMu.Unlock()
+	safeGo("host-inspect-persist", func() {
+		exited := false
+		defer func() {
+			// Only on a panic in fn (safeGo recovers it): release the writer slot
+			// so later changes can still be saved. On a normal exit the slot was
+			// released under the lock below — resetting it here could clobber a
+			// writer started since.
+			if !exited {
+				m.persistMu.Lock()
+				m.persistRunning = false
+				m.persistMu.Unlock()
+			}
+		}()
+		for {
+			time.Sleep(every)
+			m.persistMu.Lock()
+			if !m.persistDirty {
+				m.persistRunning = false
+				exited = true
+				m.persistMu.Unlock()
+				return
+			}
+			m.persistDirty = false
+			m.persistMu.Unlock()
+			fn(m.snapshotForPersist())
+		}
+	})
 }
 
-func (m *hostInspectManager) list() []*hostInspectBatch {
+// listCompact returns every batch without report bodies, built directly from
+// the store (no deep copy of the reports that would only be thrown away).
+func (m *hostInspectManager) listCompact() []*hostInspectBatch {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]*hostInspectBatch, len(m.batches))
 	for i, b := range m.batches {
-		out[i] = cloneInspectBatch(b)
+		if b == nil {
+			continue
+		}
+		cp := *b
+		cp.Items = make([]hostInspectItem, len(b.Items))
+		for j, it := range b.Items {
+			if len(it.Report) > 0 {
+				it.HasReport = true
+				it.Report = nil
+			}
+			if len(it.FindingsBrief) > 0 {
+				it.FindingsBrief = append([]hostInspectFindingBrief(nil), it.FindingsBrief...)
+			}
+			cp.Items[j] = it
+		}
+		out[i] = &cp
 	}
 	return out
 }
@@ -243,14 +330,6 @@ func compactInspectBatch(b *hostInspectBatch) *hostInspectBatch {
 			out.Items[i].HasReport = true
 			out.Items[i].Report = nil
 		}
-	}
-	return out
-}
-
-func compactInspectBatches(list []*hostInspectBatch) []*hostInspectBatch {
-	out := make([]*hostInspectBatch, len(list))
-	for i, b := range list {
-		out[i] = compactInspectBatch(b)
 	}
 	return out
 }
@@ -439,7 +518,7 @@ func (s *Server) handleListHostInspect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Always compact list: full reports can be tens of MB across batches.
-	list := compactInspectBatches(s.inspect.list())
+	list := s.inspect.listCompact()
 	writeJSON(w, http.StatusOK, s.filterInspectBatchesForUser(r, list))
 }
 

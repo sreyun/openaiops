@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -488,16 +489,15 @@ func (pm *playbookManager) importLastRun(m map[string]int64) {
 	}
 }
 
-// ExecutionHistory returns recent playbook executions.
+// ExecutionHistory returns recent playbook executions, newest (highest ID) first.
+// The ring is not strictly chronological (rows re-hydrated from PG are appended),
+// so order by ID rather than reversing the slice.
 func (pm *playbookManager) ExecutionHistory() []PlaybookExecution {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	out := make([]PlaybookExecution, len(pm.executions))
 	copy(out, pm.executions)
-	// reverse: newest first
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ID > out[j].ID })
 	return out
 }
 
@@ -510,47 +510,69 @@ func (pm *playbookManager) exportExecutions() []PlaybookExecution {
 	return out
 }
 
-// importExecutions restores execution history from PG at startup.
-func (pm *playbookManager) importExecutions(execs []PlaybookExecution) {
+// importExecutions restores execution history at startup.
+//
+// The input order is not assumed: PG returns newest-first (ORDER BY id DESC) while
+// the legacy KV blob is oldest-first. Rows are sorted by ID before trimming so the
+// ring keeps the NEWEST history, and nextExecID is derived from the full imported
+// set — trimming first used to keep the oldest rows and restart the counter inside
+// the range already stored in PG, so new runs upserted over historical audit rows.
+//
+// It returns copies of the executions whose orphaned running/pending_approval
+// state was corrected to cancelled, so the caller can write the correction back to
+// the durable table (otherwise the PG-backed list shows them running forever).
+func (pm *playbookManager) importExecutions(execs []PlaybookExecution) []PlaybookExecution {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	pm.executions = execs
-	pm.trimExecutionsLocked()
-	// Restore nextExecID to max seen so new IDs are monotonically increasing.
-	for i := range pm.executions {
-		e := &pm.executions[i]
+	list := append([]PlaybookExecution(nil), execs...)
+	sort.SliceStable(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	for _, e := range list {
 		if e.ID >= pm.nextExecID {
 			pm.nextExecID = e.ID + 1
 		}
+	}
+	now := time.Now().Unix()
+	var corrected []PlaybookExecution
+	for i := range list {
+		e := &list[i]
 		// Process restart cannot resume in-flight runners — mark orphaned
 		// running/pending_approval as cancelled so UI is not stuck forever.
-		if e.Status == "running" || e.Status == "pending_approval" {
-			e.Status = "cancelled"
-			if e.EndTime == 0 {
-				e.EndTime = time.Now().Unix()
-			}
-			for hid, hr := range e.HostResults {
-				st := strings.TrimSpace(hr.Status)
-				if st == "pending" || st == "running" || st == "" {
-					hr.Status = "cancelled"
-					hr.Reason = "cancelled"
-					if len(hr.Steps) == 0 {
-						hr.Steps = []StepResult{{Name: "（服务重启）", Status: "cancelled", Output: "服务重启，执行中断"}}
-					} else {
-						for j := range hr.Steps {
-							if hr.Steps[j].Status == "running" || hr.Steps[j].Status == "pending" || hr.Steps[j].Status == "" {
-								hr.Steps[j].Status = "cancelled"
-								if strings.TrimSpace(hr.Steps[j].Output) == "" {
-									hr.Steps[j].Output = "服务重启，执行中断"
-								}
+		if e.Status != "running" && e.Status != "pending_approval" {
+			continue
+		}
+		e.Status = "cancelled"
+		if e.EndTime == 0 {
+			e.EndTime = now
+		}
+		hrs := make(map[string]HostExecResult, len(e.HostResults))
+		for hid, hr := range e.HostResults {
+			st := strings.TrimSpace(hr.Status)
+			if st == "pending" || st == "running" || st == "" {
+				hr.Status = "cancelled"
+				hr.Reason = "cancelled"
+				if len(hr.Steps) == 0 {
+					hr.Steps = []StepResult{{Name: "（服务重启）", Status: "cancelled", Output: "服务重启，执行中断"}}
+				} else {
+					steps := append([]StepResult(nil), hr.Steps...)
+					for j := range steps {
+						if steps[j].Status == "running" || steps[j].Status == "pending" || steps[j].Status == "" {
+							steps[j].Status = "cancelled"
+							if strings.TrimSpace(steps[j].Output) == "" {
+								steps[j].Output = "服务重启，执行中断"
 							}
 						}
 					}
-					e.HostResults[hid] = hr
+					hr.Steps = steps
 				}
 			}
+			hrs[hid] = hr
 		}
+		e.HostResults = hrs
+		corrected = append(corrected, clonePlaybookExecution(*e))
 	}
+	pm.executions = list
+	pm.trimExecutionsLocked()
+	return corrected
 }
 
 // StartExecution creates a new execution record and returns it.
@@ -602,43 +624,63 @@ func (pm *playbookManager) startExecution(pb Playbook, operator string, hosts []
 // playbookExecRingCap is the soft cap for finished executions kept in memory.
 const playbookExecRingCap = 100
 
-// trimExecutionsLocked drops the oldest *terminal* executions when the ring is
-// over capacity. Non-terminal rows (running / pending_approval) are always kept:
-// they own schedBusy / live runners and must remain addressable by ID.
+// trimExecutionsLocked drops the oldest *terminal* executions (lowest IDs) when
+// the ring is over capacity. Non-terminal rows (running / pending_approval) are
+// always kept: they own schedBusy / live runners and must remain addressable by ID.
+//
+// The remaining rows keep their existing order. Partitioning into live+done (the
+// previous implementation) moved running rows to the front, so the execution that
+// finished most recently ended up at the head of `done` and was the first one
+// evicted by the next trim — GET by-id 404'd on the run that just completed.
 //
 // Caller must hold pm.mu.
 func (pm *playbookManager) trimExecutionsLocked() {
-	if len(pm.executions) <= playbookExecRingCap {
+	excess := len(pm.executions) - playbookExecRingCap
+	if excess <= 0 {
 		return
 	}
-	var live, done []PlaybookExecution
+	doneIDs := make([]int64, 0, len(pm.executions))
 	for _, e := range pm.executions {
 		if playbookTerminalStatus(e.Status) {
-			done = append(done, e)
-		} else {
-			live = append(live, e)
+			doneIDs = append(doneIDs, e.ID)
 		}
 	}
-	budget := playbookExecRingCap - len(live)
-	if budget < 0 {
+	if len(doneIDs) == 0 {
 		// Pathological: more in-flight than the soft cap. Prefer not losing any
 		// of them over enforcing the cap (they clear as they finish).
-		pm.executions = live
 		return
 	}
-	if len(done) > budget {
-		done = done[len(done)-budget:]
+	sort.Slice(doneIDs, func(i, j int) bool { return doneIDs[i] < doneIDs[j] })
+	if excess > len(doneIDs) {
+		excess = len(doneIDs)
 	}
-	pm.executions = append(live, done...)
+	drop := make(map[int64]int, excess)
+	for _, id := range doneIDs[:excess] {
+		drop[id]++
+	}
+	kept := make([]PlaybookExecution, 0, len(pm.executions)-excess)
+	for _, e := range pm.executions {
+		if n := drop[e.ID]; n > 0 && playbookTerminalStatus(e.Status) {
+			drop[e.ID] = n - 1
+			continue
+		}
+		kept = append(kept, e)
+	}
+	pm.executions = kept
 }
 
 // SetExecutionStatus updates status (and optionally end time for terminal states).
+// A terminal status is never overwritten (cancel/reject must win over a late
+// writer); use CompareAndSetStatus for guarded workflow transitions.
 func (pm *playbookManager) SetExecutionStatus(execID int64, status string, finished bool) bool {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	for i := range pm.executions {
 		if pm.executions[i].ID != execID {
 			continue
+		}
+		if cur := pm.executions[i].Status; playbookTerminalStatus(cur) && cur != status {
+			return false
 		}
 		pm.executions[i].Status = status
 		if finished {
@@ -647,6 +689,41 @@ func (pm *playbookManager) SetExecutionStatus(execID int64, status string, finis
 		return true
 	}
 	return false
+}
+
+// CompareAndSetStatus atomically moves an execution from `from` to `to`. It
+// returns false when the execution is missing or its status is no longer `from`
+// — e.g. a second approver, or approve racing reject/cancel. Callers must treat
+// false as "someone else already decided" and must not launch a runner.
+func (pm *playbookManager) CompareAndSetStatus(execID int64, from, to string, finished bool) bool {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	for i := range pm.executions {
+		if pm.executions[i].ID != execID {
+			continue
+		}
+		if pm.executions[i].Status != from {
+			return false
+		}
+		pm.executions[i].Status = to
+		if finished {
+			pm.executions[i].EndTime = time.Now().Unix()
+		}
+		return true
+	}
+	return false
+}
+
+// executionStatus returns an execution's current status without cloning it.
+func (pm *playbookManager) executionStatus(execID int64) (string, bool) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	for i := range pm.executions {
+		if pm.executions[i].ID == execID {
+			return pm.executions[i].Status, true
+		}
+	}
+	return "", false
 }
 
 // playbookTerminalStatus reports whether an execution status is finished.

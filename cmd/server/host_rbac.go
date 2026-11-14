@@ -199,11 +199,15 @@ func (s *Server) requirePlaybookExecutionHostAccess(w http.ResponseWriter, r *ht
 	if !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return true
 	}
+	// One access closure per request: userCanAccessHost rebuilds the folder map
+	// and subtree for every call, and this runs on every compact poll of a
+	// (possibly 1000-host) execution.
+	can := s.hostAccessFor(u)
 	for hid := range exec.HostResults {
 		if strings.TrimSpace(hid) == "" {
 			continue
 		}
-		if !s.userCanAccessHost(u, hid) {
+		if !can(hid) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权访问该主机（主机组/标签授权）"})
 			return false
 		}
@@ -218,6 +222,7 @@ func (s *Server) filterPlaybookExecutionsForUser(r *http.Request, list []Playboo
 	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
 		return list
 	}
+	can := s.hostAccessFor(u) // once per request, not per host per execution
 	out := make([]PlaybookExecution, 0, len(list))
 	for _, e := range list {
 		allowed := true
@@ -225,7 +230,7 @@ func (s *Server) filterPlaybookExecutionsForUser(r *http.Request, list []Playboo
 			if strings.TrimSpace(hid) == "" {
 				continue
 			}
-			if !s.userCanAccessHost(u, hid) {
+			if !can(hid) {
 				allowed = false
 				break
 			}
@@ -688,26 +693,30 @@ func (s *Server) requireIncidentByID(w http.ResponseWriter, r *http.Request, id 
 	return inc, true
 }
 
+// lookupRemediationRun finds a run in memory, falling back to PG (the in-memory
+// ring is soft-capped; the PG table keeps full history).
+func (s *Server) lookupRemediationRun(runID int64) (RemediationRun, bool) {
+	if s == nil || s.remediation == nil || runID <= 0 {
+		return RemediationRun{}, false
+	}
+	if run, ok := s.findRemediationRun(runID); ok {
+		return run, true
+	}
+	if s.pg != nil {
+		for _, rr := range s.pg.listRemediationRuns(1000) {
+			if rr.ID == runID {
+				return rr, true
+			}
+		}
+	}
+	return RemediationRun{}, false
+}
+
 // requireRemediationRunAccess enforces host scope before approve/reject.
 // Approving a pending run launches a playbook on run.HostID — without this check,
 // a folder-scoped operator can execute change modules on out-of-scope hosts.
 func (s *Server) requireRemediationRunAccess(w http.ResponseWriter, r *http.Request, runID int64) (RemediationRun, bool) {
-	var run RemediationRun
-	found := false
-	for _, rr := range s.remediation.Runs() {
-		if rr.ID == runID {
-			run, found = rr, true
-			break
-		}
-	}
-	if !found && s.pg != nil {
-		for _, rr := range s.pg.listRemediationRuns(1000) {
-			if rr.ID == runID {
-				run, found = rr, true
-				break
-			}
-		}
-	}
+	run, found := s.lookupRemediationRun(runID)
 	if !found {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "remediation.run_not_found")})
 		return RemediationRun{}, false

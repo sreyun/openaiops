@@ -13,36 +13,71 @@ import (
 // Live playbook runs register a cancel func so operators can stop long-running
 // fleets without issuing kill scripts on hosts (pending work is dropped; in-flight
 // agent exec sessions are closed so agents cancel CommandContext).
-var (
-	pbRunMu     sync.Mutex
-	pbRunCancel = map[int64]context.CancelFunc{}
-)
-
-func (s *Server) registerPlaybookRun(execID int64) context.Context {
-	ctx, cancel := context.WithCancel(context.Background())
-	pbRunMu.Lock()
-	if old, ok := pbRunCancel[execID]; ok {
-		old()
-	}
-	pbRunCancel[execID] = cancel
-	pbRunMu.Unlock()
-	return ctx
+type pbRunEntry struct {
+	cancel context.CancelFunc
+	token  uint64
 }
 
-func (s *Server) unregisterPlaybookRun(execID int64) {
+// pbRunKey scopes live runners to their playbook manager: execution IDs are only
+// unique within one manager (several Server instances share this package-level
+// registry in tests).
+type pbRunKey struct {
+	pm *playbookManager
+	id int64
+}
+
+var (
+	pbRunMu     sync.Mutex
+	pbRunCancel = map[pbRunKey]pbRunEntry{}
+	pbRunSeq    uint64
+)
+
+func (s *Server) pbRunKey(execID int64) pbRunKey {
+	if s == nil {
+		return pbRunKey{id: execID}
+	}
+	return pbRunKey{pm: s.playbooks, id: execID}
+}
+
+// claimPlaybookRun registers the live runner of execID and returns its context
+// plus a release func that unregisters exactly this runner.
+//
+// ok=false means another runner already owns the execution (a double approve or a
+// retried request that slipped past the status check). The caller must not run:
+// the previous implementation cancelled the first runner's context instead, so the
+// execution was finalized as cancelled while the second runner kept executing
+// change modules, and the first runner's deferred unregister then deleted the
+// second runner's cancel func so Stop could no longer reach it.
+func (s *Server) claimPlaybookRun(execID int64) (context.Context, func(), bool) {
+	key := s.pbRunKey(execID)
 	pbRunMu.Lock()
-	delete(pbRunCancel, execID)
-	pbRunMu.Unlock()
+	defer pbRunMu.Unlock()
+	if _, busy := pbRunCancel[key]; busy {
+		return nil, func() {}, false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	pbRunSeq++
+	tok := pbRunSeq
+	pbRunCancel[key] = pbRunEntry{cancel: cancel, token: tok}
+	release := func() {
+		pbRunMu.Lock()
+		if cur, ok := pbRunCancel[key]; ok && cur.token == tok {
+			delete(pbRunCancel, key)
+		}
+		pbRunMu.Unlock()
+		cancel()
+	}
+	return ctx, release, true
 }
 
 // signalPlaybookCancel cancels the run context (if any) and closes tagged exec sessions.
 // Returns whether a live runner was signalled and how many sessions were aborted.
 func (s *Server) signalPlaybookCancel(execID int64) (signalled bool, sessions int) {
 	pbRunMu.Lock()
-	cancel, ok := pbRunCancel[execID]
+	ent, ok := pbRunCancel[s.pbRunKey(execID)]
 	pbRunMu.Unlock()
-	if ok && cancel != nil {
-		cancel()
+	if ok && ent.cancel != nil {
+		ent.cancel()
 		signalled = true
 	}
 	if s != nil && s.term != nil {
@@ -57,9 +92,11 @@ func (s *Server) abortPlaybookExec(execID int64) {
 	if execID <= 0 || s == nil || s.playbooks == nil {
 		return
 	}
-	s.signalPlaybookCancel(execID)
+	// Mark terminal first, then signal: a runner that registers after the signal
+	// still sees the cancelled status in its start-up check (see runPlaybookExecution).
 	s.playbooks.CancelUnfinishedHosts(execID)
 	s.playbooks.FinishExecution(execID, "cancelled")
+	s.signalPlaybookCancel(execID)
 	s.persistPlaybookExecution(execID)
 }
 
@@ -93,10 +130,17 @@ func (s *Server) handleCancelPlaybookExecution(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	signalled, nSess := s.signalPlaybookCancel(id)
+	// Terminal state first, then signal the runner: an approved run whose runner
+	// has not registered yet sees "cancelled" in its start-up check and never
+	// dispatches; one that is already registered gets its context cancelled.
 	s.playbooks.CancelUnfinishedHosts(id)
 	s.playbooks.FinishExecution(id, "cancelled")
-	s.playbooks.clearSchedBusy(exec.PlaybookID)
+	signalled, nSess := s.signalPlaybookCancel(id)
+	// schedBusy guards *scheduled* runs only. Cancelling a manual run of the same
+	// playbook must not release the guard of a scheduled run still in flight.
+	if exec.Trigger == "schedule" {
+		s.playbooks.clearSchedBusy(exec.PlaybookID)
+	}
 	s.persistPlaybookExecution(id)
 	if s.inspect != nil {
 		s.inspect.finishPlaybookBatch(playbookInspectBatchID(id))

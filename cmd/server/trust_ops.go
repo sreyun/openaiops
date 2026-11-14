@@ -105,13 +105,7 @@ func (s *Server) remoteGateCheck(hostID, actor string, highRisk bool, breakGlass
 	if s.cfg.remoteGateMode() != remoteGateModeFreezeOrHighRisk {
 		return true, ""
 	}
-	cat := ""
-	if s.store != nil {
-		if h, ok := s.store.GetHost(hostID); ok && h != nil {
-			cat = h.Category
-		}
-	}
-	_, freeze := s.cfg.activeFreezeWindow(hostID, cat, time.Now().Unix())
+	_, freeze := s.freezeWindowForHost(hostID, time.Now().Unix())
 	if !freeze && !highRisk {
 		return true, ""
 	}

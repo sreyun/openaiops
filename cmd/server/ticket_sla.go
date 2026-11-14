@@ -111,10 +111,20 @@ func (s *Server) autoAssignTicket(t *Ticket) {
 }
 
 func (s *Server) ticketSLABreaches() []map[string]any {
+	return s.ticketSLABreachesFiltered(nil)
+}
+
+// ticketSLABreachesFiltered lists SLA breaches for tickets accepted by keep (nil
+// keeps all — the background watcher). The HTTP endpoint passes the caller's
+// host-scope filter, the same one GET /api/v1/tickets applies.
+func (s *Server) ticketSLABreachesFiltered(keep func(Ticket) bool) []map[string]any {
 	policy := s.cfg.TicketSLA()
 	now := time.Now().Unix()
 	var out []map[string]any
 	for _, t := range s.tickets.List("") {
+		if keep != nil && !keep(t) {
+			continue
+		}
 		st := strings.ToLower(t.Status)
 		if st == "resolved" || st == "closed" {
 			continue
@@ -145,22 +155,51 @@ func (s *Server) ticketSLABreaches() []map[string]any {
 }
 
 func (s *Server) handleTicketSLABreaches(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"breaches": s.ticketSLABreaches(), "policy": s.cfg.TicketSLA()})
+	var keep func(Ticket) bool
+	if u, ok := s.currentUser(r); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
+		keep = func(t Ticket) bool { return s.userCanAccessTicket(u, t) }
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"breaches": s.ticketSLABreachesFiltered(keep), "policy": s.cfg.TicketSLA()})
 }
+
+// slaBreachRemindEvery re-logs a still-open breach at most once a day.
+const slaBreachRemindEvery = 24 * time.Hour
 
 func (s *Server) startTicketSLAWatcher() {
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()
+		notified := map[string]int64{}
 		for range t.C {
-			breaches := s.ticketSLABreaches()
-			for _, b := range breaches {
-				slog.Warn("ticket SLA breach", "ticket_id", b["ticket_id"], "breach", b["breach"], "title", b["title"])
-				s.store.AddLog(LogEntry{
-					Kind: KindSystem, Level: "warning", Actor: "sla-watcher",
-					Message: fmt.Sprintf("工单 SLA 违约 #%v %v (%v)", b["ticket_id"], b["title"], b["breach"]),
-				})
-			}
+			s.slaWatcherTick(notified, time.Now().Unix())
 		}
 	}()
+}
+
+// slaWatcherTick logs each SLA breach once when first detected (and as a daily
+// reminder while it stays open), not on every 5-minute tick: re-logging every
+// open breach flooded the 1000-entry activity ring within the hour and appended
+// thousands of rows a day to the PG audit chain. notified maps
+// "ticket_id|kind" → last log time and forgets breaches that are gone.
+func (s *Server) slaWatcherTick(notified map[string]int64, now int64) {
+	breaches := s.ticketSLABreaches()
+	current := make(map[string]bool, len(breaches))
+	for _, b := range breaches {
+		key := fmt.Sprintf("%v|%v", b["ticket_id"], b["breach"])
+		current[key] = true
+		if last, seen := notified[key]; seen && now-last < int64(slaBreachRemindEvery/time.Second) {
+			continue
+		}
+		notified[key] = now
+		slog.Warn("ticket SLA breach", "ticket_id", b["ticket_id"], "breach", b["breach"], "title", b["title"])
+		s.store.AddLog(LogEntry{
+			Kind: KindSystem, Level: "warning", Actor: "sla-watcher",
+			Message: fmt.Sprintf("工单 SLA 违约 #%v %v (%v)", b["ticket_id"], b["title"], b["breach"]),
+		})
+	}
+	for key := range notified {
+		if !current[key] {
+			delete(notified, key)
+		}
+	}
 }

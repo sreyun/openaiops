@@ -46,14 +46,8 @@ func (s *Server) computeRemotePreflight(r *http.Request, hostID string) RemotePr
 		breakGlass = out.BreakGlassOK && (r.URL.Query().Get("break_glass") == "1" || r.Header.Get("X-Break-Glass") == "1")
 	}
 	now := time.Now().Unix()
-	cat := ""
-	if s.store != nil {
-		if h, ok := s.store.GetHost(hostID); ok && h != nil {
-			cat = h.Category
-		}
-	}
 	if s.cfg != nil {
-		if w, ok := s.cfg.activeFreezeWindow(hostID, cat, now); ok {
+		if w, ok := s.freezeWindowForHost(hostID, now); ok {
 			out.FreezeActive = true
 			out.FreezeWindow = w.Name
 			out.FreezeNote = w.Note
