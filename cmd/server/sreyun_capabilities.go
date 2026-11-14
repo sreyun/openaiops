@@ -284,6 +284,15 @@ func (h *SreyunCore) execListDashboards(args map[string]any) (string, error) {
 	return capabilityJSON(capabilityResult{OK: true, Summary: sum, Data: out, UIActions: actions}), nil
 }
 
+// aiChatActor names the dashboard user who drove an AI-chat side effect in
+// operation logs, falling back to "ai-chat" outside a chat turn.
+func aiChatActor(args map[string]any) string {
+	if a := scopeActorFromArgs(args); a != "" {
+		return a
+	}
+	return "ai-chat"
+}
+
 func (h *SreyunCore) execCreateDashboard(args map[string]any) (string, error) {
 	prompt, _ := args["prompt"].(string)
 	name, _ := args["name"].(string)
@@ -306,7 +315,7 @@ func (h *SreyunCore) execCreateDashboard(args map[string]any) (string, error) {
 	if len(warns) > 0 {
 		sum += fmt.Sprintf("，%d 处提示", len(warns))
 	}
-	h.s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: "ai-chat", Message: "AI 对话生成看板：" + d.Name})
+	h.s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: aiChatActor(args), Message: "AI 对话生成看板：" + d.Name})
 	return capabilityJSON(capabilityResult{
 		OK:      true,
 		Summary: sum,
@@ -386,7 +395,7 @@ func (h *SreyunCore) execAnalyzeDashboard(args map[string]any) (string, error) {
 	if strings.TrimSpace(focus) != "" {
 		input += " 关注点：" + strings.TrimSpace(focus)
 	}
-	answer, err := h.s.runAssistTaskSync(context.Background(), "dashboard_analysis", input, ctxText)
+	answer, err := h.s.runAssistTaskSync(h.callContext(args), "dashboard_analysis", input, ctxText)
 	if err != nil {
 		return capabilityJSON(capabilityResult{OK: false, Error: err.Error()}), nil
 	}
@@ -410,7 +419,7 @@ func (h *SreyunCore) execOptimizeDashboard(args map[string]any) (string, error) 
 	if strings.TrimSpace(goal) != "" {
 		input += " 优化目标：" + strings.TrimSpace(goal)
 	}
-	answer, err := h.s.runAssistTaskSync(context.Background(), "dashboard_optimize", input, ctxText)
+	answer, err := h.s.runAssistTaskSync(h.callContext(args), "dashboard_optimize", input, ctxText)
 	if err != nil {
 		return capabilityJSON(capabilityResult{OK: false, Error: err.Error()}), nil
 	}
@@ -435,11 +444,8 @@ func (h *SreyunCore) execApplyDashboardOptimize(args map[string]any) (string, er
 	if !ok {
 		return capabilityJSON(capabilityResult{OK: false, Error: "看板不存在"}), nil
 	}
-	if !preview {
-		if msg, blocked := h.sreyunWriteBlocked("apply_dashboard_optimize", id+"|"+approval, args); blocked {
-			return capabilityJSON(capabilityResult{OK: false, Error: msg}), nil
-		}
-	}
+	// Validate the payload before the approval gate so a malformed request never
+	// consumes a one-shot approval.
 	spec, ok := decodeAIDashSpec(raw)
 	if !ok {
 		return capabilityJSON(capabilityResult{OK: false, Error: "未找到可解析的看板 JSON"}), nil
@@ -448,6 +454,12 @@ func (h *SreyunCore) execApplyDashboardOptimize(args map[string]any) (string, er
 	h.s.resolveAIDashPanelSources(&d, &warns)
 	if len(d.Panels) == 0 {
 		return capabilityJSON(capabilityResult{OK: false, Error: "AI 未给出有效面板"}), nil
+	}
+	if !preview {
+		// The approval hash binds dashboard_id + a digest of json (see argsHashForApproval).
+		if msg, blocked := h.sreyunWriteBlocked("apply_dashboard_optimize", id+"|"+approval, args); blocked {
+			return capabilityJSON(capabilityResult{OK: false, Error: msg}), nil
+		}
 	}
 	d.ID = cur.ID
 	d.DataSource = cur.DataSource
@@ -467,7 +479,7 @@ func (h *SreyunCore) execApplyDashboardOptimize(args map[string]any) (string, er
 	if _, err := h.s.cfg.UpsertDashboard(d); err != nil {
 		return capabilityJSON(capabilityResult{OK: false, Error: err.Error()}), nil
 	}
-	h.s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: "ai-chat", Message: "AI 对话应用看板优化：" + d.Name})
+	h.s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: aiChatActor(args), Message: "AI 对话应用看板优化：" + d.Name})
 	return capabilityJSON(capabilityResult{
 		OK: true, Summary: fmt.Sprintf("已将优化应用到看板「%s」（%d 面板）", d.Name, len(d.Panels)),
 		Data:      map[string]any{"dashboard_id": d.ID, "name": d.Name, "panels": len(d.Panels), "warnings": warns},
@@ -489,7 +501,7 @@ func (h *SreyunCore) execRunAssistTask(args map[string]any) (string, error) {
 	if strings.TrimSpace(input) == "" {
 		input = "请根据上下文进行分析并给出结论。"
 	}
-	answer, err := h.s.runAssistTaskSync(context.Background(), task, input, ctxText)
+	answer, err := h.s.runAssistTaskSync(h.callContext(args), task, input, ctxText)
 	if err != nil {
 		return capabilityJSON(capabilityResult{OK: false, Error: err.Error()}), nil
 	}
@@ -542,7 +554,7 @@ func (h *SreyunCore) execDiagnoseIncident(args map[string]any) (string, error) {
 ## 置信度
 ## 关键证据
 ## 处置建议`, inc.ID)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(h.callContext(args), 120*time.Second)
 	defer cancel()
 	reply, _, _, err := aiChatVWithFallback(ctx, cfg, []map[string]string{
 		{"role": "system", "content": sys},
@@ -561,37 +573,40 @@ func (h *SreyunCore) execDiagnoseIncident(args map[string]any) (string, error) {
 
 func (h *SreyunCore) execGetDutyContext(args map[string]any) (string, error) {
 	// Reuse the same payload the Copilot/duty UI consumes — scoped to actor.
-	hosts := h.s.store.ListHosts()
 	actor := scopeActorFromArgs(args)
-	if actor != "" {
-		if u, ok := h.s.cfg.UserByName(actor); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
-			filtered := make([]*Host, 0, len(hosts))
-			for _, ht := range hosts {
-				if ht != nil && h.s.userCanAccessHost(u, ht.ID) {
-					filtered = append(filtered, ht)
-				}
+	// One predicate for the whole call: per-alert / per-incident actorCanAccessHost
+	// would re-resolve the user and rebuild the host→folder map every time.
+	can := h.scopePredicate(actor)
+	visible := func(hostID string) bool { return hostID == "" || can == nil || can(hostID) }
+	hosts := h.s.store.ListHosts()
+	if can != nil {
+		filtered := make([]*Host, 0, len(hosts))
+		for _, ht := range hosts {
+			if ht != nil && can(ht.ID) {
+				filtered = append(filtered, ht)
 			}
-			hosts = filtered
 		}
+		hosts = filtered
 	}
 	now := time.Now().Unix()
+	offlineSec := h.s.hostOfflineAfterSec()
 	online := 0
 	for _, ht := range hosts {
-		if now-ht.LastSeen <= 60 {
+		if hostOnlineAt(ht, now, offlineSec) {
 			online++
 		}
 	}
 	alertN := 0
 	if h.s.notifier != nil {
 		for _, a := range h.s.notifier.ActiveAlerts() {
-			if a.HostID == "" || h.actorCanAccessHost(actor, a.HostID) {
+			if visible(a.HostID) {
 				alertN++
 			}
 		}
 	}
 	if h.s.checks != nil {
 		for _, a := range h.s.checks.DownAlerts() {
-			if a.HostID == "" || h.actorCanAccessHost(actor, a.HostID) {
+			if visible(a.HostID) {
 				alertN++
 			}
 		}
@@ -602,7 +617,7 @@ func (h *SreyunCore) execGetDutyContext(args map[string]any) (string, error) {
 			if inc.Status != "open" && inc.Status != "investigating" {
 				continue
 			}
-			if inc.HostID != "" && !h.actorCanAccessHost(actor, inc.HostID) {
+			if !visible(inc.HostID) {
 				continue
 			}
 			incOpen++

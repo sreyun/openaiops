@@ -501,5 +501,21 @@
   "log.alert_silence_scope": "Silenced alert: %s (%s/%s)",
   "log.custom_webhook_failed": "Custom webhook delivery failed: %s",
   "notify.custom_webhook": "Custom webhook",
-  "notify.custom_webhook_failed": "Custom webhook delivery failed"
+  "notify.custom_webhook_failed": "Custom webhook delivery failed",
+  "sreyun.suggest.alerts_root_cause": "Analyze the root cause of the %d active alerts and suggest remediation",
+  "sreyun.suggest.error_logs": "Diagnose the %d error logs from the last 30 minutes and locate the likely root cause",
+  "sreyun.suggest.host_metrics": "Show CPU / memory / disk usage of host %s",
+  "sreyun.suggest.fleet_summary": "%d hosts are managed (%d online) — summarize the overall health",
+  "sreyun.suggest.curated_1": "Which hosts are online right now, and how loaded are they?",
+  "sreyun.suggest.curated_2": "What alerts fired in the last hour? Sort them by severity and explain",
+  "sreyun.suggest.curated_3": "Find the top 3 hosts by CPU / memory / disk usage",
+  "sreyun.suggest.curated_4": "Build a dashboard showing host CPU / memory / disk at a glance",
+  "sreyun.suggest.curated_5": "List all dashboards and suggest optimizations for one of them",
+  "sreyun.suggest.curated_6": "Generate an exportable health-check report of the current infrastructure",
+  "sreyun.suggest.curated_7": "Run an AI root-cause diagnosis on the most recently opened incident",
+  "sreyun.suggest.curated_8": "Run a security diagnosis task to get host hardening advice",
+  "sreyun.suggest.curated_9": "Are there any notable anomaly patterns in the recent error logs?",
+  "sreyun.suggest.curated_10": "List the top 5 operational risks that should be handled first",
+  "sreyun.suggest.curated_11": "Compare host loads and find unbalanced resource allocation",
+  "sreyun.suggest.curated_12": "Which metrics matter most for capacity planning of this system?"
 }

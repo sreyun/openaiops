@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -154,8 +156,15 @@ func (h *aiGovHub) issueWriteApproval(actor, tool, argsHash string, ttlSec int) 
 
 // consumeWriteApproval validates a one-shot approval for tool(+optional args hash).
 func (h *aiGovHub) consumeWriteApproval(id, tool, argsHash string) bool {
+	_, ok := h.consumeWriteApprovalEx(id, tool, argsHash)
+	return ok
+}
+
+// consumeWriteApprovalEx is consumeWriteApproval that also returns the consumed
+// approval, so audit rows can name who issued it next to who used it.
+func (h *aiGovHub) consumeWriteApprovalEx(id, tool, argsHash string) (writeApproval, bool) {
 	if h == nil || strings.TrimSpace(id) == "" {
-		return false
+		return writeApproval{}, false
 	}
 	now := time.Now().Unix()
 	h.mu.Lock()
@@ -165,16 +174,16 @@ func (h *aiGovHub) consumeWriteApproval(id, tool, argsHash string) bool {
 		if a.ExpiresAt > 0 && now > a.ExpiresAt {
 			delete(h.approvals, id)
 			h.mu.Unlock()
-			return false
+			return writeApproval{}, false
 		}
 		if a.Tool != "" && !strings.EqualFold(a.Tool, tool) {
 			h.mu.Unlock()
-			return false
+			return writeApproval{}, false
 		}
 		// Fail closed: empty ArgsHash must never authorize arbitrary args.
 		if strings.TrimSpace(a.ArgsHash) == "" || strings.TrimSpace(argsHash) == "" || a.ArgsHash != argsHash {
 			h.mu.Unlock()
-			return false
+			return writeApproval{}, false
 		}
 		a.Used = true
 		a.UsedAt = now
@@ -183,14 +192,14 @@ func (h *aiGovHub) consumeWriteApproval(id, tool, argsHash string) bool {
 		if pg != nil {
 			pg.upsertWriteApproval(a)
 		}
-		return true
+		return a, true
 	}
 	h.mu.Unlock()
 	// Memory miss (e.g. after restart): try durable PG token.
 	if pg != nil {
-		return pg.consumeWriteApprovalPG(context.Background(), id, tool, argsHash)
+		return pg.consumeWriteApprovalPGEx(context.Background(), id, tool, argsHash)
 	}
-	return false
+	return writeApproval{}, false
 }
 
 // checkAndIncrMCPRate limits MCP calls per token fingerprint (per minute).
@@ -224,10 +233,34 @@ func argsHashForApproval(tool string, args map[string]any) string {
 	// Stable-ish fingerprint without full JSON marshal dependency on key order:
 	// use tool + sorted-ish fmt of common keys.
 	parts := []string{tool}
-	for _, k := range []string{"action_name", "host_id", "cluster_id", "namespace", "name", "replicas", "args"} {
+	for _, k := range []string{"action_name", "host_id", "cluster_id", "namespace", "name", "replicas", "args", "allow_zero"} {
 		if v, ok := args[k]; ok {
 			parts = append(parts, fmt.Sprintf("%s=%v", k, v))
 		}
 	}
+	// Per-tool bindings for tools whose target is not among the common keys.
+	// Without them every call of the tool hashed to the same constant, so one
+	// approval authorized ANY target with ANY payload (a universal token).
+	switch tool {
+	case "apply_dashboard_optimize":
+		id, _ := args["dashboard_id"].(string)
+		raw, _ := args["json"].(string)
+		parts = append(parts, "dashboard_id="+strings.TrimSpace(id), "json_sha256="+dashboardSpecDigest(raw))
+	}
 	return memoryContentHash(strings.Join(parts, "|"))
+}
+
+// dashboardSpecDigest fingerprints dashboard JSON for write approvals. The spec is
+// decoded and re-encoded first so the digest ignores whitespace, key order and
+// ```json fences — the model re-sending the same dashboard reproduces the hash —
+// while any change to panels, queries or names produces a different one.
+func dashboardSpecDigest(raw string) string {
+	payload := []byte(strings.TrimSpace(raw))
+	if spec, ok := decodeAIDashSpec(raw); ok {
+		if b, err := json.Marshal(spec); err == nil {
+			payload = b
+		}
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }

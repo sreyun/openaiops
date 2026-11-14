@@ -34,13 +34,19 @@ ON CONFLICT (id) DO UPDATE SET used=EXCLUDED.used, used_at=EXCLUDED.used_at`,
 }
 
 func (p *pgStore) consumeWriteApprovalPG(ctx context.Context, id, tool, argsHash string) bool {
+	_, ok := p.consumeWriteApprovalPGEx(ctx, id, tool, argsHash)
+	return ok
+}
+
+// consumeWriteApprovalPGEx consumes a durable approval and returns it (issuer included).
+func (p *pgStore) consumeWriteApprovalPGEx(ctx context.Context, id, tool, argsHash string) (writeApproval, bool) {
 	if p == nil || p.db == nil || id == "" {
-		return false
+		return writeApproval{}, false
 	}
 	now := time.Now().Unix()
 	consumed := false
+	var a writeApproval
 	err := p.withPgTx(ctx, func(tx *sql.Tx) error {
-		var a writeApproval
 		err := tx.QueryRowContext(ctx, `
 SELECT id, tool, args_hash, actor, created_at, expires_at, used FROM ai_write_approvals WHERE id=$1 FOR UPDATE`, id).
 			Scan(&a.ID, &a.Tool, &a.ArgsHash, &a.Actor, &a.CreatedAt, &a.ExpiresAt, &a.Used)
@@ -63,7 +69,11 @@ SELECT id, tool, args_hash, actor, created_at, expires_at, used FROM ai_write_ap
 		consumed = true
 		return nil
 	})
-	return err == nil && consumed
+	if err != nil || !consumed {
+		return writeApproval{}, false
+	}
+	a.Used, a.UsedAt = true, now
+	return a, true
 }
 
 func (p *pgStore) insertAIToolAudit(e aiToolAuditEntry) {

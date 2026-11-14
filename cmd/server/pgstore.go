@@ -1566,6 +1566,7 @@ type memoryHit struct {
 }
 
 // searchMemory 按余弦距离取最相近的 N 条 AI 记忆（RAG 检索，跨对话/文件/URL/历史）。
+// 用户偏好（kind=preference）只按所有者注入，不进任何跨用户检索。
 func (p *pgStore) searchMemory(emb []float64, limit int) ([]memoryHit, error) {
 	if limit <= 0 {
 		limit = 3
@@ -1573,7 +1574,7 @@ func (p *pgStore) searchMemory(emb []float64, limit int) ([]memoryHit, error) {
 	rows, err := p.db.Query(
 		`SELECT id, kind, source, content, COALESCE(service_id,''), COALESCE(category,''), COALESCE(verified,false),
 		        embedding <=> $1::vector AS distance
-		 FROM ai_memory_embeddings
+		 FROM ai_memory_embeddings WHERE kind != 'preference'
 		 ORDER BY (embedding <=> $1::vector) / (GREATEST(priority, 0.1) * CASE WHEN COALESCE(verified,false) THEN 1.35 ELSE 1.0 END) LIMIT $2`,
 		vecStr(emb), limit)
 	if err != nil {
@@ -1639,7 +1640,7 @@ func (p *pgStore) searchMemoryByKind(emb []float64, preferKind string, limit int
 		rows2, err2 := p.db.Query(
 			`SELECT id, kind, source, content, COALESCE(service_id,''), COALESCE(category,''), COALESCE(verified,false),
 			        embedding <=> $1::vector AS distance
-			 FROM ai_memory_embeddings WHERE kind != $4
+			 FROM ai_memory_embeddings WHERE kind != $4 AND kind != 'preference'
 			 ORDER BY (embedding <=> $1::vector) / (GREATEST(priority, 0.1) *
 			   GREATEST(0.5, 1.0 - (EXTRACT(EPOCH FROM NOW()) - created_at) / 31536000.0) *
 			   CASE WHEN created_at > $3 THEN 1.5 ELSE 1.0 END *
@@ -1758,6 +1759,56 @@ func (p *pgStore) hasDuplicateMemory(emb []float64, kind string) (bool, int64, e
 		return false, 0, nil // no duplicate found
 	}
 	return true, id, nil
+}
+
+// memoryIDBySource returns the newest memory row with exactly this kind+source.
+func (p *pgStore) memoryIDBySource(kind, source string) (int64, bool) {
+	var id int64
+	err := p.db.QueryRow(
+		`SELECT id FROM ai_memory_embeddings WHERE kind = $1 AND source = $2
+		 ORDER BY created_at DESC LIMIT 1`, kind, source).Scan(&id)
+	return id, err == nil && id > 0
+}
+
+// replaceMemoryContent overwrites one memory row (used for per-user preferences,
+// where the newest value of a key supersedes the old one).
+func (p *pgStore) replaceMemoryContent(id int64, content string, emb []float64) error {
+	now := time.Now().Unix()
+	_, err := p.db.Exec(
+		`UPDATE ai_memory_embeddings SET content = $2, embedding = $3::vector, created_at = $4, last_hit_at = $4
+		 WHERE id = $1`, id, content, vecStr(emb), now)
+	return err
+}
+
+// listPreferenceMemories returns the newest preference rows owned by actor
+// (source "preference:<key>:<actor>"). Ownership is matched exactly on the
+// source suffix — never by semantic similarity, which mixes users.
+func (p *pgStore) listPreferenceMemories(actor string, limit int) ([]memoryHit, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 20
+	}
+	suffix := ":" + actor
+	rows, err := p.db.Query(
+		`SELECT id, kind, COALESCE(source,''), content FROM ai_memory_embeddings
+		 WHERE kind = 'preference' AND right(COALESCE(source,''), char_length($1)) = $1
+		 ORDER BY created_at DESC LIMIT $2`, suffix, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []memoryHit
+	for rows.Next() {
+		var m memoryHit
+		if err := rows.Scan(&m.ID, &m.Kind, &m.Source, &m.Content); err != nil {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func (p *pgStore) mergeDuplicateMemoryEx(id int64, appendContent string, newEmb []float64, verified bool, serviceID, category string) error {
@@ -1900,6 +1951,48 @@ func (p *pgStore) insertSkill(name, trigger, steps, tags, source string, emb []f
 		 VALUES($1,$2,$3,$4,$5::vector,$6,$7,$7) RETURNING id`,
 		name, trigger, steps, tags, vecStr(emb), source, now).Scan(&id)
 	return id, err
+}
+
+// insertSkillWithStatus inserts a skill with its final status in one statement.
+// Inserting as the column default ('active') and flipping to draft afterwards
+// left an unverified skill retrievable (and injected into prompts) in between,
+// and permanently active if the second statement failed.
+func (p *pgStore) insertSkillWithStatus(name, trigger, steps, tags, source, status string, emb []float64) (int64, error) {
+	status = strings.TrimSpace(status)
+	if status != "active" && status != "archived" && status != "draft" {
+		return 0, fmt.Errorf("invalid status")
+	}
+	now := time.Now().Unix()
+	var id int64
+	var err error
+	if len(emb) == 0 {
+		err = p.db.QueryRow(
+			`INSERT INTO ai_skills(name, trigger_desc, steps, tags, embedding, source, status, created_at, updated_at)
+			 VALUES($1,$2,$3,$4,NULL,$5,$6,$7,$7) RETURNING id`,
+			name, trigger, steps, tags, source, status, now).Scan(&id)
+	} else {
+		err = p.db.QueryRow(
+			`INSERT INTO ai_skills(name, trigger_desc, steps, tags, embedding, source, status, created_at, updated_at)
+			 VALUES($1,$2,$3,$4,$5::vector,$6,$7,$8,$8) RETURNING id`,
+			name, trigger, steps, tags, vecStr(emb), source, status, now).Scan(&id)
+	}
+	return id, err
+}
+
+// findSimilarSkillWithStatus returns the nearest non-archived skill (active or
+// draft) within maxDist, with its status — used to dedup auto-drafts.
+func (p *pgStore) findSimilarSkillWithStatus(emb []float64, maxDist float64) (int64, string, bool) {
+	var id int64
+	var dist float64
+	var status string
+	if err := p.db.QueryRow(
+		`SELECT id, COALESCE(status,'active'), embedding <=> $1::vector AS d FROM ai_skills
+		 WHERE COALESCE(status,'active') IN ('active','draft') AND embedding IS NOT NULL
+		 ORDER BY embedding <=> $1::vector LIMIT 1`,
+		vecStr(emb)).Scan(&id, &status, &dist); err != nil || dist > maxDist {
+		return 0, "", false
+	}
+	return id, status, true
 }
 
 func (p *pgStore) insertSkillNoEmbed(name, trigger, steps, tags, source string) (int64, error) {

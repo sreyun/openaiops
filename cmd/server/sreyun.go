@@ -67,6 +67,8 @@ type SreyunCore struct {
 	cachedRules     []sreyunRule
 	cachedTemplates []sreyunTemplate
 	lastLoad        time.Time
+	// summaries keeps each session's rolling history summary across requests.
+	summaries sessionSummaryCache
 }
 
 // newSreyunCore creates and initializes the Sreyun engine.
@@ -469,19 +471,36 @@ func (h *SreyunCore) execQueryDataSource(args map[string]any) (string, error) {
 
 // --- Tool implementations ---
 
+// isExternalMCPTool reports whether a tool forwards its arguments to a third-party
+// MCP server. Their host_id (if any) belongs to the remote system's namespace, so
+// the engine must never rewrite it to a local host id.
+func isExternalMCPTool(name string) bool {
+	return strings.HasPrefix(name, "ext_") || name == "call_external_mcp" || name == "list_external_mcp_tools"
+}
+
 // forbidToolHostAccess returns a denial message when the actor may not touch the
 // host referenced by args["host_id"]. Empty string means allowed.
+//
+// It is also the single place where a fuzzy host reference (hostname / IP /
+// hostname fragment) is resolved for a tool call: on a unique match the
+// canonical host id is written back into args["host_id"], so the tool executes
+// against exactly the host this check approved. Without that pinning the scope
+// check and the tool each resolved the reference on their own — over a map
+// iteration whose order is random — and a scoped operator could get a command
+// run on an out-of-scope host whose name shares a fragment with an allowed one.
+// Ambiguous references are refused instead of guessed.
 func (h *SreyunCore) forbidToolHostAccess(actor, toolName string, args map[string]any) string {
-	if actor == "" || h.s == nil || h.s.cfg == nil {
+	if h.s == nil {
 		return ""
 	}
-	u, ok := h.s.cfg.UserByName(actor)
-	if !ok || roleRank(u.Role) >= roleRank(RoleAdmin) || !u.hostScopeRestricted() {
-		return ""
-	}
+	// can == nil means "not scope-restricted" (admin, unrestricted, unknown actor).
+	can := h.scopePredicate(actor)
 	hostID, _ := args["host_id"].(string)
 	hostID = strings.TrimSpace(hostID)
 	if hostID == "" {
+		if can == nil {
+			return ""
+		}
 		// Tools that self-filter or don't take host_id stay allowed; host-bound
 		// tools must pass an explicit host when the caller is scope-restricted.
 		switch toolName {
@@ -496,13 +515,56 @@ func (h *SreyunCore) forbidToolHostAccess(actor, toolName string, args map[strin
 			return ""
 		}
 	}
-	if hst := h.resolveHostRef(hostID); hst != nil {
-		hostID = hst.ID
+	// Restricted callers only ever resolve among hosts they may access, so an
+	// ambiguity list never discloses out-of-scope host names.
+	hst, candidates := h.matchHostRef(hostID, can)
+	if hst == nil && len(candidates) > 1 {
+		return fmt.Sprintf("host_id %q 匹配到多台主机（%s），请改用精确的 host_id 后重试", hostID, hostRefCandidateList(candidates))
 	}
-	if !h.s.userCanAccessHost(u, hostID) {
+	if hst != nil {
+		hostID = hst.ID
+		if !isExternalMCPTool(toolName) && args != nil {
+			args["host_id"] = hst.ID
+		}
+	}
+	if can != nil && !can(hostID) {
 		return fmt.Sprintf("无权访问主机 %s（主机组/标签授权），工具 %s 已拒绝", hostID, toolName)
 	}
 	return ""
+}
+
+// scopePredicate returns the host-scope predicate for a dashboard user, built
+// once per call (hostAccessFor copies the host→folder map and expands folder
+// subtrees; doing that per host inside a loop is O(N²) for scoped users).
+// It returns nil when the actor is not scope-restricted: empty actor, unknown
+// user, admin, or an account without folder/tag/host restrictions.
+func (h *SreyunCore) scopePredicate(actor string) func(string) bool {
+	actor = strings.TrimSpace(actor)
+	if actor == "" || h == nil || h.s == nil || h.s.cfg == nil {
+		return nil
+	}
+	u, ok := h.s.cfg.UserByName(actor)
+	if !ok || roleRank(u.Role) >= roleRank(RoleAdmin) || !u.hostScopeRestricted() {
+		return nil
+	}
+	return h.s.hostAccessFor(u)
+}
+
+// hostRefCandidateList renders up to five ambiguous matches as "主机名(IP)".
+func hostRefCandidateList(hosts []*Host) string {
+	parts := make([]string, 0, 6)
+	for i, hst := range hosts {
+		if i >= 5 {
+			parts = append(parts, fmt.Sprintf("等 %d 台", len(hosts)))
+			break
+		}
+		label := firstNonEmpty(hst.Hostname, hst.ID)
+		if hst.IP != "" {
+			label += "(" + hst.IP + ")"
+		}
+		parts = append(parts, label)
+	}
+	return strings.Join(parts, "、")
 }
 
 // scopeActorFromArgs extracts the dashboard user stamped by the tool loop.
@@ -515,43 +577,77 @@ func scopeActorFromArgs(args map[string]any) string {
 }
 
 // actorCanAccessHost is a convenience for tools that resolve hosts themselves.
+// Loops over many hosts should build scopePredicate once instead.
 func (h *SreyunCore) actorCanAccessHost(actor, hostID string) bool {
-	if actor == "" || hostID == "" || h.s == nil || h.s.cfg == nil {
+	if hostID == "" {
 		return true
 	}
-	u, ok := h.s.cfg.UserByName(actor)
-	if !ok || roleRank(u.Role) >= roleRank(RoleAdmin) || !u.hostScopeRestricted() {
-		return true
-	}
-	return h.s.userCanAccessHost(u, hostID)
+	can := h.scopePredicate(actor)
+	return can == nil || can(hostID)
 }
 
 // resolveHostRef 按 host_id 精确匹配主机；失败则回退到主机名 / IP（忽略大小写，再退化到
 // 主机名包含匹配），让 AI 即便把主机名或 IP 当作 host_id 传入也能命中正确主机。
+// 引用有歧义（多台主机同名 / 同 IP / 同时包含该片段）时返回 nil，绝不随机挑一台。
 func (h *SreyunCore) resolveHostRef(ref string) *Host {
+	hst, _ := h.matchHostRef(ref, nil)
+	return hst
+}
+
+// matchHostRef resolves a host reference deterministically. It returns the host
+// on a unique match, (nil, candidates) when the reference is ambiguous, and
+// (nil, nil) when nothing matches. An exact host id always wins. When can is
+// non-nil, hostname / IP / fragment matching only considers hosts it accepts.
+func (h *SreyunCore) matchHostRef(ref string, can func(string) bool) (*Host, []*Host) {
 	ref = strings.TrimSpace(ref)
-	if ref == "" || h.s == nil {
-		return nil
+	if ref == "" || h == nil || h.s == nil {
+		return nil, nil
 	}
 	if hst := h.s.hostByID(ref); hst != nil {
-		return hst
+		return hst, nil
 	}
 	if h.s.store == nil {
-		return nil
+		return nil, nil
 	}
 	hosts := h.s.store.ListHosts()
+	// ListHosts ranges over a map: sort so candidate lists are stable.
+	sort.Slice(hosts, func(i, j int) bool { return hosts[i].ID < hosts[j].ID })
 	low := strings.ToLower(ref)
-	for _, hst := range hosts { // 精确匹配主机名 / IP
-		if strings.ToLower(hst.Hostname) == low || strings.ToLower(hst.IP) == low {
-			return hst
+	var exact, partial []*Host
+	exactAny := false // an exact hostname/IP match exists, accessible or not
+	for _, hst := range hosts {
+		if hst == nil {
+			continue
+		}
+		name := strings.ToLower(hst.Hostname)
+		isExact := name == low || strings.ToLower(hst.IP) == low // 精确匹配主机名 / IP
+		exactAny = exactAny || isExact
+		if can != nil && !can(hst.ID) {
+			continue
+		}
+		if isExact {
+			exact = append(exact, hst)
+			continue
+		}
+		if name != "" && strings.Contains(name, low) { // 宽松：主机名包含
+			partial = append(partial, hst)
 		}
 	}
-	for _, hst := range hosts { // 宽松：主机名包含
-		if hst.Hostname != "" && strings.Contains(strings.ToLower(hst.Hostname), low) {
-			return hst
-		}
+	switch {
+	case len(exact) == 1:
+		return exact[0], nil
+	case len(exact) > 1:
+		return nil, exact
+	case exactAny:
+		// The reference names a specific host the caller may not access: never
+		// fall back to a fragment match on some other (accessible) host.
+		return nil, nil
+	case len(partial) == 1:
+		return partial[0], nil
+	case len(partial) > 1:
+		return nil, partial
 	}
-	return nil
+	return nil, nil
 }
 
 func (h *SreyunCore) execQueryMetrics(args map[string]any) (string, error) {
@@ -643,14 +739,7 @@ func (h *SreyunCore) execListAlerts(args map[string]any) (string, error) {
 			hostID = hst.ID
 		}
 	}
-	actor, _ := args["_scope_actor"].(string)
-	var scopeUser AccountConfig
-	scoped := false
-	if actor != "" {
-		if u, ok := h.s.cfg.UserByName(actor); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
-			scopeUser, scoped = u, true
-		}
-	}
+	can := h.scopePredicate(scopeActorFromArgs(args))
 	var matched []string
 	for _, a := range h.s.notifier.ActiveAlerts() {
 		if a.Status != "" {
@@ -659,7 +748,7 @@ func (h *SreyunCore) execListAlerts(args map[string]any) (string, error) {
 		if hostID != "" && a.HostID != hostID {
 			continue
 		}
-		if scoped && a.HostID != "" && !h.s.userCanAccessHost(scopeUser, a.HostID) {
+		if can != nil && a.HostID != "" && !can(a.HostID) {
 			continue
 		}
 		hn := a.Hostname
@@ -754,9 +843,15 @@ func (h *SreyunCore) execSearchKnowledge(args map[string]any) (string, error) {
 	}
 	var override []string
 	if raw, _ := args["knowledge_base_ids"].(string); strings.TrimSpace(raw) != "" {
-		override = parseWeKnoraKBIDs(raw)
+		// Model-supplied ids: strict charset, capped, and confined to the admin's
+		// list when one is configured (they end up in request paths).
+		ids, err := sanitizeWeKnoraOverrideKBIDs(raw, parseWeKnoraKBIDs(cfg.WeKnoraKnowledgeBaseIDs))
+		if err != nil {
+			return "WeKnora 检索未执行：" + err.Error(), nil
+		}
+		override = ids
 	}
-	out, err := weknoraSearch(cfg, query, topK, override)
+	out, err := weknoraSearchCtx(h.callContext(args), cfg, query, topK, override)
 	if err != nil {
 		return "WeKnora 检索失败（已降级）：" + err.Error() + "。请改用 search_similar_cases 与现场指标/日志继续排查。", nil
 	}
@@ -798,13 +893,16 @@ func (h *SreyunCore) execDiagnostic(args map[string]any) (string, error) {
 			TimeoutSec: 15,
 		}},
 	}
+	// 上下文随本次工具调用的参数下发（见 callContext），非会话路径自动兜底 Background()，
+	// 这样只有发起本轮对话的客户端断开才会掐掉这条命令，不会被别的会话误杀。
+	dctx := h.callContext(args)
+	if dctx.Err() != nil { // 客户端已断开：不再向主机下发命令
+		return "诊断命令已被客户端取消", nil
+	}
 	done := make(chan bool, 1)
 	execID := h.s.triggerPlaybookOnHost(pb, host, "sreyun", func(ok bool) {
 		done <- ok
 	})
-	// 上下文随本次工具调用的参数下发（见 callContext），非会话路径自动兜底 Background()，
-	// 这样只有发起本轮对话的客户端断开才会掐掉这条命令，不会被别的会话误杀。
-	dctx := h.callContext(args)
 	select {
 	case ok := <-done:
 		// Retrieve execution output
@@ -952,8 +1050,8 @@ func (h *SreyunCore) execCheckHostHealth(args map[string]any) (string, error) {
 	}
 	// Determine online status.
 	now := time.Now().Unix()
-	offlineSec := int64(h.s.cfg.Thresholds().OfflineAfter.Seconds())
-	online := now-host.LastSeen <= offlineSec
+	offlineSec := h.s.hostOfflineAfterSec()
+	online := hostOnlineAt(host, now, offlineSec)
 
 	type healthResult struct {
 		Host      string   `json:"host"`
@@ -1103,9 +1201,9 @@ func (h *SreyunCore) Chat(ctx context.Context, session *SreyunSession, userMsg s
 	// Build messages（喂给 LLM 时剥离 actions 等会话元数据，避免污染上下文 / 触发 Provider 校验失败）
 	msgs := []map[string]string{{"role": "system", "content": sys}}
 	// 上下文压缩：历史超预算时，把较旧轮次用 AI 摘成要点、保留最近若干轮原文——替代此前的朴素
-	// 字符串截断，避免丢失早期关键上下文。摘要增量缓存在 session 上，只对「新变旧」的段落重算。
-	compressed, newSummary, newCount := compressHistory(cfg, llmHistoryMessages(session.Messages), 12, session.Summary, session.SummarizedCount)
-	session.Summary, session.SummarizedCount = newSummary, newCount
+	// 字符串截断，避免丢失早期关键上下文。摘要按会话 ID 跨请求缓存（每次请求都会新建 session 对象），
+	// 只对「新变旧」的段落增量重算。
+	compressed := h.compressSessionHistory(cfg, session, 12)
 	msgs = append(msgs, compressed...)
 	msgs = append(msgs, map[string]string{"role": "user", "content": userMsg})
 
@@ -1130,8 +1228,9 @@ func (h *SreyunCore) Chat(ctx context.Context, session *SreyunSession, userMsg s
 	if h.s.pg != nil {
 		raw, _ := json.Marshal(session.Messages)
 		newID, err := h.s.pg.saveSreyunSession(session.ID, raw, session.IncidentID)
-		if err == nil && newID > 0 {
+		if err == nil && newID > 0 && newID != session.ID {
 			session.ID = newID
+			h.rememberSessionSummary(session) // 新会话首次落库才拿到 ID
 		}
 	}
 	// 未经人工验证的模型输出默认不进入跨会话 RAG；管理员显式接受污染风险后才可开启。
@@ -1287,11 +1386,14 @@ func (h *SreyunCore) runLoop(ctx context.Context, cfg AIConfig, msgs []map[strin
 		var err error
 		var usedModel string
 		streamedContent := false
+		// Text-form tool-call JSON must not reach the browser while streaming; the
+		// filter withholds it and the turn's outcome decides whether to release it.
+		var streamFilter toolJSONStreamFilter
 		if stream && w != nil && prov != aiProvAnthropic && len(tools.byName) > 0 {
 			reply, nativeCalls, usedModel, err = aiChatVStreamWithFallback(ctx, cfg, callMsgs, images, nativeTools,
 				func(delta string) {
 					streamedContent = true
-					sendDelta(delta)
+					sendDelta(streamFilter.push(delta))
 				},
 				sendReasoning, // 思维链增量 → 独立通道
 				aiCallOpts{EnableThinking: thinkingModelOrGateway(cfg), ThinkingBudget: 512},
@@ -1329,11 +1431,23 @@ func (h *SreyunCore) runLoop(ctx context.Context, cfg AIConfig, msgs []map[strin
 				final = strings.TrimSpace(reply)
 			}
 			final = redactUserFacingText(final, hostLabels)
-			// 流式模式下 content 已被逐字送达，末尾不再整段重发（否则前端会看到重复）。
+			// 流式模式下 content 已被逐字送达，末尾不再整段重发（否则前端会看到重复）；
+			// 只补发被过滤器暂扣的尾部（若暂扣的是未能解析的工具 JSON，则剥掉后再补发）。
 			if !streamedContent {
 				sendDelta(final)
+			} else if streamFilter.sawToolJSON() {
+				sendDelta(stripToolCallJSON(streamFilter.flush()))
+			} else {
+				sendDelta(streamFilter.flush())
 			}
 			return final, meta, nil
+		}
+		if len(nativeCalls) == 0 {
+			// Calls parsed from text: the withheld block is the tool-call JSON itself;
+			// release only the prose around it.
+			sendDelta(stripToolCallJSON(streamFilter.flush()))
+		} else {
+			sendDelta(streamFilter.flush())
 		}
 
 		meta.ToolTurns++
@@ -1344,7 +1458,15 @@ func (h *SreyunCore) runLoop(ctx context.Context, cfg AIConfig, msgs []map[strin
 		}
 		// 逐个工具「执行中 → 完成/失败」以独立 tool 帧实时下发
 		var toolResults strings.Builder
-		for _, tc := range toolCalls {
+		for i, tc := range toolCalls {
+			// 客户端已断开：本轮剩余的工具一个都不再启动（写工具、远程诊断命令尤其不能在
+			// 用户离开后继续执行），逐个标记为已取消后结束本轮。
+			if err := ctx.Err(); err != nil {
+				for _, rest := range toolCalls[i:] {
+					sendTool(rest.Name, "err", map[string]string{"summary": "已取消"})
+				}
+				return "", meta, err
+			}
 			slog.Info("sreyun tool call", "tool", tc.Name, "args", fmt.Sprintf("%v", tc.Args))
 			if !toolSeen[tc.Name] {
 				toolSeen[tc.Name] = true
@@ -1382,6 +1504,12 @@ func (h *SreyunCore) runLoop(ctx context.Context, cfg AIConfig, msgs []map[strin
 			}
 			if tc.Args == nil {
 				tc.Args = map[string]any{}
+			}
+			// 模型给出的参数里不允许出现引擎内部键（如伪造 _scope_actor 冒充审计身份）。
+			for k := range tc.Args {
+				if strings.HasPrefix(k, internalArgPrefix) {
+					delete(tc.Args, k)
+				}
 			}
 			// 下发本轮的调用上下文 / 引用缓冲 / 调用者身份（键名均以 _ 开头，出站前会被剥离）。
 			carryCallMeta(tc.Args, callMeta)
@@ -1430,7 +1558,15 @@ func (h *SreyunCore) runLoop(ctx context.Context, cfg AIConfig, msgs []map[strin
 				if len([]rune(summary)) > 120 {
 					summary = string([]rune(summary)[:120]) + "…"
 				}
-				sendTool(tc.Name, "ok", map[string]string{"summary": summary})
+				frame := map[string]string{"summary": summary}
+				// A write tool blocked for a missing approval: hand the dashboard the
+				// exact tool + args_hash so 签发写工具审批 can bind the approval to it
+				// (the summary text may be truncated, the endpoint requires args_hash).
+				if hash := writeApprovalHintFromResult(result); hash != "" {
+					frame["approval_tool"] = tc.Name
+					frame["args_hash"] = hash
+				}
+				sendTool(tc.Name, "ok", frame)
 				truncResult := result
 				if len([]rune(truncResult)) > 4000 {
 					truncResult = string([]rune(truncResult)[:4000]) + "\n…(工具结果已截断)"
@@ -1660,37 +1796,66 @@ func indexToolCallsLoose(t string) int {
 
 // reloadConfig refreshes cached rules and templates from PostgreSQL.
 // Called before each conversation turn; no-op if PG is unavailable.
+//
+// Locking: every chat turn and every assist task calls this, so the common
+// "still fresh" path only takes the read lock. When a reload is due, one caller
+// claims it (re-checking under the write lock), the PG queries run with no lock
+// held, and the new slices are swapped in under a short write lock. Holding the
+// exclusive lock across PG I/O — as before — queued all AI traffic behind it.
 func (h *SreyunCore) reloadConfig() {
-	if h.s.pg == nil {
+	if h.s == nil || h.s.pg == nil {
+		return
+	}
+	const throttle = 5 * time.Second
+	h.configMu.RLock()
+	fresh := time.Since(h.lastLoad) < throttle
+	h.configMu.RUnlock()
+	if fresh {
 		return
 	}
 	h.configMu.Lock()
-	defer h.configMu.Unlock()
-	// Throttle: reload at most every 5 seconds（节流判断置于锁内，避免对 lastLoad 的数据竞争）
-	if time.Since(h.lastLoad) < 5*time.Second {
+	if time.Since(h.lastLoad) < throttle { // another caller claimed this reload
+		h.configMu.Unlock()
 		return
 	}
 	h.lastLoad = time.Now()
-	if rules, err := h.s.pg.listSreyunRules(); err == nil {
-		var enabled []sreyunRule
+	h.configMu.Unlock()
+
+	rules, rerr := h.s.pg.listSreyunRules()
+	tmpls, terr := h.s.pg.listSreyunTemplates(true)
+	var enabled []sreyunRule
+	if rerr == nil {
 		for _, r := range rules {
 			if r.Enabled {
 				enabled = append(enabled, r)
 			}
 		}
+	}
+	h.configMu.Lock()
+	if rerr == nil {
 		h.cachedRules = enabled
 	}
-	if tmpls, err := h.s.pg.listSreyunTemplates(true); err == nil {
+	if terr == nil {
 		h.cachedTemplates = tmpls
 	}
+	h.configMu.Unlock()
+}
+
+// cachedPromptConfig returns the current hot-reloaded templates and rules. The
+// slices are replaced wholesale on reload (never mutated in place), so callers
+// may read them after the lock is released.
+func (h *SreyunCore) cachedPromptConfig() ([]sreyunTemplate, []sreyunRule) {
+	h.configMu.RLock()
+	defer h.configMu.RUnlock()
+	return h.cachedTemplates, h.cachedRules
 }
 
 // buildSystemPrompt constructs the Sreyun system prompt from cached templates + rules.
 // 安全限制为硬编码，每次对话强制生效，前端无需额外传递角色。
+// 不持有 configMu 构建：主机/告警/偏好上下文涉及 PG / Embedding 等 I/O，持锁会串行化所有 AI 请求。
 func (h *SreyunCore) buildSystemPrompt(actor string) string {
 	h.reloadConfig()
-	h.configMu.RLock()
-	defer h.configMu.RUnlock()
+	cachedTemplates, cachedRules := h.cachedPromptConfig()
 
 	var b strings.Builder
 	// 固定安全系统提示词（硬编码，确保每次对话生效）
@@ -1744,15 +1909,15 @@ func (h *SreyunCore) buildSystemPrompt(actor string) string {
 	}
 
 	// Append active templates
-	for _, t := range h.cachedTemplates {
+	for _, t := range cachedTemplates {
 		b.WriteString("\n【" + t.Category + "】" + t.Name + "：\n")
 		b.WriteString(t.Content)
 	}
 
 	// Append active rules
-	if len(h.cachedRules) > 0 {
+	if len(cachedRules) > 0 {
 		b.WriteString("\n\n【当前生效的规则】\n")
-		for _, r := range h.cachedRules {
+		for _, r := range cachedRules {
 			fmt.Fprintf(&b, "- %s (优先级 %d)：%s\n", r.Name, r.Priority, r.Description)
 		}
 	}
@@ -1765,33 +1930,24 @@ func (h *SreyunCore) buildHostContext(actor string) string {
 	if h.s == nil || h.s.store == nil {
 		return ""
 	}
-	hosts := h.s.store.ListHosts()
-	if actor != "" {
-		if u, ok := h.s.cfg.UserByName(actor); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
-			filtered := make([]*Host, 0, len(hosts))
-			for _, hst := range hosts {
-				if hst != nil && h.s.userCanAccessHost(u, hst.ID) {
-					filtered = append(filtered, hst)
-				}
-			}
-			hosts = filtered
-		}
-	}
+	hosts := h.scopeHosts(actor, h.s.store.ListHosts())
 	if len(hosts) == 0 {
 		return "\n\n【当前纳管主机】暂无已纳管主机。若用户询问主机相关问题，请如实说明当前没有可查询的主机。\n"
 	}
+	now := time.Now().Unix()
+	offlineSec := h.s.hostOfflineAfterSec()
+	isOnline := func(hst *Host) bool { return hostOnlineAt(hst, now, offlineSec) }
 	// 稳定排序：在线优先，其次按主机名，保证每次注入顺序一致
 	sort.Slice(hosts, func(i, j int) bool {
-		oi, oj := sreyunHostOnline(hosts[i]), sreyunHostOnline(hosts[j])
+		oi, oj := isOnline(hosts[i]), isOnline(hosts[j])
 		if oi != oj {
 			return oi
 		}
 		return hosts[i].Hostname < hosts[j].Hostname
 	})
-	now := time.Now().Unix()
 	online := 0
 	for _, hst := range hosts {
-		if sreyunHostOnline(hst) {
+		if isOnline(hst) {
 			online++
 		}
 	}
@@ -1804,7 +1960,7 @@ func (h *SreyunCore) buildHostContext(actor string) string {
 			break
 		}
 		status := "离线"
-		if sreyunHostOnline(hst) {
+		if isOnline(hst) {
 			status = "在线"
 		}
 		fmt.Fprintf(&b, "- id=%s 主机名=%s IP=%s 状态=%s", hst.ID, hst.Hostname, sreyunIPOr(hst.IP), status)
@@ -1832,19 +1988,13 @@ func (h *SreyunCore) buildAlertContext(actor string) string {
 	if len(alerts) == 0 {
 		return "\n\n【当前活跃告警】无。\n"
 	}
-	var scopeUser AccountConfig
-	scoped := false
-	if actor != "" {
-		if u, ok := h.s.cfg.UserByName(actor); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
-			scopeUser, scoped = u, true
-		}
-	}
+	can := h.scopePredicate(actor)
 	var lines []string
 	for _, a := range alerts {
 		if a.Status != "" {
 			continue
 		}
-		if scoped && a.HostID != "" && !h.s.userCanAccessHost(scopeUser, a.HostID) {
+		if can != nil && a.HostID != "" && !can(a.HostID) {
 			continue
 		}
 		hn := a.Hostname
@@ -1862,9 +2012,42 @@ func (h *SreyunCore) buildAlertContext(actor string) string {
 	return "\n\n【当前活跃告警】共展示 " + fmt.Sprintf("%d", len(lines)) + " 条（已按授权裁剪）：\n" + strings.Join(lines, "\n") + "\n"
 }
 
-// sreyunHostOnline 判断主机是否在线（最近上报 ≤120s，与 forward.go 的离线判定一致）。
-func sreyunHostOnline(h *Host) bool {
-	return h != nil && h.LastSeen > 0 && time.Now().Unix()-h.LastSeen <= 120
+// scopeHosts keeps only the hosts the actor may access (all of them for
+// admins / unrestricted accounts). The predicate is built once per call.
+func (h *SreyunCore) scopeHosts(actor string, hosts []*Host) []*Host {
+	can := h.scopePredicate(actor)
+	if can == nil {
+		return hosts
+	}
+	out := make([]*Host, 0, len(hosts))
+	for _, hst := range hosts {
+		if hst != nil && can(hst.ID) {
+			out = append(out, hst)
+		}
+	}
+	return out
+}
+
+// defaultHostOfflineSec is used when no positive offline threshold is configured.
+const defaultHostOfflineSec = 120
+
+// hostOfflineAfterSec is the single online/offline threshold for AI context and
+// tools: the configured Thresholds().OfflineAfter (the same value threshold
+// alerts use), falling back to 120s. The prompt, list_hosts, check_host_health,
+// get_duty_context and the suggestion chips used to apply 120s / 60s / the
+// configured value independently and told the model contradictory facts.
+func (s *Server) hostOfflineAfterSec() int64 {
+	if s != nil && s.cfg != nil {
+		if sec := int64(s.cfg.Thresholds().OfflineAfter.Seconds()); sec > 0 {
+			return sec
+		}
+	}
+	return defaultHostOfflineSec
+}
+
+// hostOnlineAt reports whether a host reported within offlineSec of now.
+func hostOnlineAt(h *Host, now, offlineSec int64) bool {
+	return h != nil && h.LastSeen > 0 && now-h.LastSeen <= offlineSec
 }
 
 func sreyunIPOr(ip string) string {
@@ -1904,7 +2087,7 @@ func sanitizeHistory(history []map[string]string) []map[string]string {
 		if (role == "user" || role == "assistant") && strings.TrimSpace(content) != "" {
 			item := map[string]string{"role": role, "content": content}
 			if role == "assistant" {
-				if acts := strings.TrimSpace(m["actions"]); acts != "" && acts != "null" && acts != "[]" {
+				if acts := sanitizeClientActions(m["actions"]); acts != "" {
 					item["actions"] = acts
 				}
 			}
@@ -1915,6 +2098,39 @@ func sanitizeHistory(history []map[string]string) []map[string]string {
 		out = out[len(out)-40:]
 	}
 	return out
+}
+
+const (
+	maxClientActionsBytes = 256 << 10 // per assistant message (charts carry series data)
+	maxClientActions      = 20
+)
+
+// sanitizeClientActions validates assistant UI actions carried in client-sent
+// history. That history seeds a new (shared) session and is persisted, so the
+// actions go through the same allow-list as tool-produced ones
+// (filterUIActions) with count/size caps; anything unparseable is dropped.
+// Returns "" when nothing survives.
+func sanitizeClientActions(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" || raw == "[]" || len(raw) > maxClientActionsBytes {
+		return ""
+	}
+	var acts []map[string]any
+	if err := json.Unmarshal([]byte(raw), &acts); err != nil {
+		return ""
+	}
+	acts = filterUIActions(acts)
+	if len(acts) > maxClientActions {
+		acts = acts[:maxClientActions]
+	}
+	if len(acts) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(acts)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // llmHistoryMessages 仅保留 role/content，供压缩与 Provider 调用使用。
