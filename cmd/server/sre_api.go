@@ -4598,13 +4598,6 @@ func (s *Server) handleSreyunChat(w http.ResponseWriter, r *http.Request) {
 	defer endAIUsageSlot(usageSlot)
 	start := time.Now()
 	reply, loopMeta, chatErr := s.sreyun.Chat(chatCtx, session, msg, images, true, w)
-	// A session created by this turn belongs to the caller (list / load / undo /
-	// continue are owner-only, see requireSreyunSessionAccess).
-	if s.pg != nil && req.SessionID <= 0 && session.ID > 0 && session.ActorUsername != "" {
-		if err := s.pg.claimSreyunSession(session.ID, session.ActorUsername); err != nil {
-			slog.Warn("记录 Sreyun 会话所有者失败", "session", session.ID, "err", err)
-		}
-	}
 	errStr := ""
 	if chatErr != nil {
 		errStr = chatErr.Error()
@@ -4756,7 +4749,7 @@ func (s *Server) handleSreyunSessionUndo(w http.ResponseWriter, r *http.Request)
 		msgs = msgs[:n-1]
 	}
 	out, _ := json.Marshal(msgs)
-	if _, err := s.pg.saveSreyunSession(id, out, 0); err != nil {
+	if _, err := s.pg.saveSreyunSession(id, out, 0, ""); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

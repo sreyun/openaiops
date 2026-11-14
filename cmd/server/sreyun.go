@@ -1227,7 +1227,7 @@ func (h *SreyunCore) Chat(ctx context.Context, session *SreyunSession, userMsg s
 	// Persist to PG
 	if h.s.pg != nil {
 		raw, _ := json.Marshal(session.Messages)
-		newID, err := h.s.pg.saveSreyunSession(session.ID, raw, session.IncidentID)
+		newID, err := h.s.pg.saveSreyunSession(session.ID, raw, session.IncidentID, session.ActorUsername)
 		if err == nil && newID > 0 && newID != session.ID {
 			session.ID = newID
 			h.rememberSessionSummary(session) // 新会话首次落库才拿到 ID

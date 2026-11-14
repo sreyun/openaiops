@@ -265,14 +265,3 @@ func (p *pgStore) sreyunSessionOwner(id int64) (string, bool, error) {
 	}
 	return owner.String, true, nil
 }
-
-// claimSreyunSession records owner on a session that has none yet (the session
-// row is created by the chat loop; ownership is attached right after).
-func (p *pgStore) claimSreyunSession(id int64, owner string) error {
-	owner = strings.TrimSpace(owner)
-	if id <= 0 || owner == "" {
-		return nil
-	}
-	_, err := p.db.Exec(`UPDATE hermes_sessions SET owner=$1 WHERE id=$2 AND COALESCE(owner,'')=''`, owner, id)
-	return err
-}

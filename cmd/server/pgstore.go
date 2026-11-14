@@ -2732,13 +2732,18 @@ func (p *pgStore) loadSreyunSession(id int64) ([]byte, error) {
 	return raw, err
 }
 
-func (p *pgStore) saveSreyunSession(id int64, messages []byte, incidentID int64) (int64, error) {
+// saveSreyunSession updates session id, or inserts a new one owned by owner
+// (list / load / undo / continue are owner-only, see requireSreyunSessionAccess).
+// The owner is written by the INSERT itself, so a new session is never visible
+// without one. An empty owner (system-initiated turn) stays NULL = admin-only.
+func (p *pgStore) saveSreyunSession(id int64, messages []byte, incidentID int64, owner string) (int64, error) {
 	if id > 0 {
 		_, err := p.db.Exec(`UPDATE hermes_sessions SET messages=$1,updated_at=NOW() WHERE id=$2`, messages, id)
 		return id, err
 	}
 	var newID int64
-	err := p.db.QueryRow(`INSERT INTO hermes_sessions(incident_id,messages) VALUES($1,$2) RETURNING id`, incidentID, messages).Scan(&newID)
+	err := p.db.QueryRow(`INSERT INTO hermes_sessions(incident_id,messages,owner) VALUES($1,$2,NULLIF($3,'')) RETURNING id`,
+		incidentID, messages, strings.TrimSpace(owner)).Scan(&newID)
 	return newID, err
 }
 
