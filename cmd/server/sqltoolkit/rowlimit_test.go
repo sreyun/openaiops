@@ -112,3 +112,57 @@ func TestHasOuterRowLimit(t *testing.T) {
 		}
 	}
 }
+
+// PostgreSQL 的 `LIMIT ALL` / `OFFSET m LIMIT n` / `FETCH … WITH TIES` 已经是外层行数子句，
+// 再追加一个 LIMIT 就是语法错误（multiple LIMIT clauses not allowed）。
+func TestApplyRowLimitPostgresTailForms(t *testing.T) {
+	cases := []string{
+		"SELECT * FROM t ORDER BY id LIMIT ALL",
+		"SELECT * FROM t ORDER BY id limit all offset 10",
+		"SELECT * FROM t LIMIT NULL",
+		"SELECT * FROM t ORDER BY id OFFSET 10 LIMIT 5",
+		"SELECT * FROM t ORDER BY id OFFSET 10 ROWS LIMIT ALL",
+		"SELECT * FROM t LIMIT 5 OFFSET 10 ROWS",
+		"SELECT * FROM t ORDER BY score DESC FETCH FIRST 3 ROWS WITH TIES",
+	}
+	for _, in := range cases {
+		got, applied := ApplyRowLimit(in, 201, 0)
+		if applied || got != in {
+			t.Errorf("ApplyRowLimit(%q) = %q (applied=%v), want unchanged", in, got, applied)
+		}
+		if got, applied := ApplyRowLimitDialect(in, 201, 0, DialectPostgres); applied || got != in {
+			t.Errorf("ApplyRowLimitDialect(%q) = %q (applied=%v), want unchanged", in, got, applied)
+		}
+	}
+	// A LIMIT ALL inside a subquery does not bound the outer result.
+	if _, applied := ApplyRowLimit("SELECT * FROM (SELECT * FROM t LIMIT ALL) x", 201, 0); !applied {
+		t.Error("inner LIMIT ALL must not count as an outer limit")
+	}
+}
+
+// 按引擎自己的词法判断语句尾部：PostgreSQL 的 '#' 是运算符、$$…$$ 是字符串，
+// MySQL 的 "…" 是带反斜杠转义的字符串。
+func TestApplyRowLimitDialect(t *testing.T) {
+	cases := []struct {
+		in      string
+		d       Dialect
+		applied bool
+	}{
+		{"SELECT a # b AS x FROM t LIMIT 5", DialectPostgres, false},
+		{"SELECT $$ LIMIT 5 $$ AS x FROM t", DialectPostgres, true},
+		{"SELECT 'C:\\' AS p FROM t LIMIT 5", DialectPostgres, false},
+		{`SELECT * FROM t WHERE a = "x\"" LIMIT 5`, DialectMySQL80, false},
+		{"SELECT a.id, b.id FROM a JOIN b ON a.k = b.k", DialectMySQL80, true},
+		{"SHOW search_path", DialectPostgres, false},
+		{"SHOW TABLES", DialectMySQL80, false},
+	}
+	for _, c := range cases {
+		got, applied := ApplyRowLimitDialect(c.in, 200, 0, c.d)
+		if applied != c.applied {
+			t.Errorf("ApplyRowLimitDialect(%q, %s) applied=%v (%q), want %v", c.in, c.d, applied, got, c.applied)
+		}
+		if applied && got != c.in+"\nLIMIT 200" {
+			t.Errorf("ApplyRowLimitDialect(%q) = %q", c.in, got)
+		}
+	}
+}

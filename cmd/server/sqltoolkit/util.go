@@ -6,119 +6,20 @@ import (
 	"unicode"
 )
 
-// StripCommentsAndStrings replaces string/comment contents with spaces (length-preserving
-// for position-insensitive scans). Used by audit/optimize heuristics and by the
-// read-only SQL gates (ForbiddenWrite / StrictReadOnly*).
+// StripCommentsAndStrings replaces string/comment contents with spaces (rune-count
+// preserving for position-insensitive scans). Used by the audit / optimize /
+// row-limit heuristics, FirstKeyword and the dialect-neutral ForbiddenWrite.
+//
+// The engine-specific read-only gates (StrictReadOnlyMySQL / StrictReadOnlyPostgres)
+// do not rely on these rules alone: they lex with that engine's own comment and
+// string rules (see lexMode), because any disagreement about where a literal ends
+// lets executable text hide inside it.
 //
 // MySQL executable versioned comments (`/*! … */` / `/*!NNNNN … */`) keep their
 // body: the server runs that text, so blanking it would hide INTO OUTFILE / SLEEP
 // / FOR UPDATE from every denylist that scans the stripped form.
 func StripCommentsAndStrings(sql string) string {
-	var b strings.Builder
-	b.Grow(len(sql))
-	runes := []rune(sql)
-	n := len(runes)
-	for i := 0; i < n; {
-		// line comment --
-		if i+1 < n && runes[i] == '-' && runes[i+1] == '-' {
-			for i < n && runes[i] != '\n' {
-				b.WriteByte(' ')
-				i++
-			}
-			continue
-		}
-		// line comment #
-		if runes[i] == '#' {
-			for i < n && runes[i] != '\n' {
-				b.WriteByte(' ')
-				i++
-			}
-			continue
-		}
-		// block comment /* */ — but MySQL "versioned" comments /*!…*/ (and
-		// /*!NNNNN …*/) are *executable*: the server strips the wrapper and runs
-		// the body. Blanking them here lets ForbiddenWrite / StrictReadOnly miss
-		// INTO OUTFILE / SLEEP / FOR UPDATE hidden inside the wrapper.
-		if i+1 < n && runes[i] == '/' && runes[i+1] == '*' {
-			if i+2 < n && runes[i+2] == '!' {
-				// Keep the executable body; drop only the /*! [version] */ wrapper.
-				i += 3
-				for i < n && runes[i] >= '0' && runes[i] <= '9' {
-					i++
-				}
-				for i+1 < n && !(runes[i] == '*' && runes[i+1] == '/') {
-					b.WriteRune(runes[i])
-					i++
-				}
-				if i+1 < n {
-					i += 2
-				}
-				continue
-			}
-			b.WriteByte(' ')
-			b.WriteByte(' ')
-			i += 2
-			for i+1 < n && !(runes[i] == '*' && runes[i+1] == '/') {
-				if runes[i] == '\n' {
-					b.WriteRune('\n')
-				} else {
-					b.WriteByte(' ')
-				}
-				i++
-			}
-			if i+1 < n {
-				b.WriteByte(' ')
-				b.WriteByte(' ')
-				i += 2
-			}
-			continue
-		}
-		// single-quoted string
-		if runes[i] == '\'' {
-			b.WriteByte(' ')
-			i++
-			for i < n {
-				if runes[i] == '\\' && i+1 < n {
-					b.WriteByte(' ')
-					b.WriteByte(' ')
-					i += 2
-					continue
-				}
-				if runes[i] == '\'' {
-					b.WriteByte(' ')
-					i++
-					if i < n && runes[i] == '\'' { // escaped ''
-						b.WriteByte(' ')
-						i++
-						continue
-					}
-					break
-				}
-				b.WriteByte(' ')
-				i++
-			}
-			continue
-		}
-		// double-quoted / backtick identifier — keep backticks content as X for word scans
-		if runes[i] == '"' || runes[i] == '`' {
-			q := runes[i]
-			b.WriteByte(' ')
-			i++
-			for i < n {
-				if runes[i] == q {
-					b.WriteByte(' ')
-					i++
-					break
-				}
-				b.WriteByte('x')
-				i++
-			}
-			continue
-		}
-		b.WriteRune(runes[i])
-		i++
-	}
-	return b.String()
+	return lexSQL(sql, legacyLex).code
 }
 
 func compactSpaces(s string) string {
@@ -191,36 +92,47 @@ func IsReadOnlyQuery(sql string) bool {
 	}
 }
 
+// forbiddenWritePatterns are matched against " " + flattened code + " ".
+var forbiddenWritePatterns = []string{
+	" insert ", " update ", " delete ", " drop ", " alter ", " create ",
+	" truncate ", " replace ", " grant ", " revoke ", " rename ",
+	// Bare " into " catches PostgreSQL `SELECT … INTO new_table` (CREATE TABLE AS)
+	// and MySQL `SELECT … INTO @var`. OUTFILE/DUMPFILE are listed too for clarity;
+	// they are already matched by the bare form.
+	" into ", " into outfile", " into dumpfile", " load data", " call ",
+	" lock tables", " unlock tables", " set global", " set @@",
+	" copy ", " \\copy ", " execute ", " prepare ", " deallocate ",
+	" do ", " listen ", " notify ", " vacuum ", " reindex ",
+}
+
 // ForbiddenWrite reports DDL/DML/file ops that must never hit the connection.
+//
+// It is dialect-neutral (legacy lexing rules). Engine-specific gates use
+// StrictReadOnlyMySQL / StrictReadOnlyPostgres, which lex with the engine's rules.
 func ForbiddenWrite(sql string) bool {
-	s := strings.ToLower(compactSpaces(StripCommentsAndStrings(sql)))
-	bad := []string{
-		" insert ", " update ", " delete ", " drop ", " alter ", " create ",
-		" truncate ", " replace ", " grant ", " revoke ", " rename ",
-		// Bare " into " catches PostgreSQL `SELECT … INTO new_table` (CREATE TABLE AS)
-		// and MySQL `SELECT … INTO @var`. OUTFILE/DUMPFILE are listed too for clarity;
-		// they are already matched by the bare form.
-		" into ", " into outfile", " into dumpfile", " load data", " call ",
-		" lock tables", " unlock tables", " set global", " set @@",
-		" copy ", " \\copy ", " execute ", " prepare ", " deallocate ",
-		" do ", " listen ", " notify ", " vacuum ", " reindex ",
-		" pg_sleep(", " sleep(", " benchmark(", " get_lock(",
+	lx := lexSQL(sql, legacyLex)
+	if lx.ambiguous {
+		// An executable comment whose end the server may place elsewhere.
+		return true
 	}
-	padded := " " + s + " "
-	for _, b := range bad {
+	flat := strings.ToLower(compactSpaces(lx.code))
+	return forbiddenWriteLexed(flat, strings.ToLower(compactSpaces(lx.calls)), firstWord(flat))
+}
+
+// forbiddenWriteLexed is ForbiddenWrite over already-lexed text: flat is the
+// lower-cased, space-compacted code view, calls the matching function-name view
+// and kw its first word.
+func forbiddenWriteLexed(flat, calls, kw string) bool {
+	padded := " " + flat + " "
+	for _, b := range forbiddenWritePatterns {
 		if strings.Contains(padded, b) {
 			return true
 		}
 	}
-	// SELECT-shaped wrappers that still execute arbitrary SQL / mutate state.
-	// Matched with optional whitespace before '(' and optional schema qualifier
-	// (pg_catalog.query_to_xml / public.dblink_exec).
-	for _, fn := range mutatingSelectFuncs {
-		if containsFuncCall(s, fn) {
-			return true
-		}
+	// SELECT-shaped calls that still execute arbitrary SQL / mutate state / block.
+	if sideEffectCall(calls) != "" {
+		return true
 	}
-	kw := FirstKeyword(sql)
 	switch kw {
 	case "insert", "update", "delete", "drop", "alter", "create", "truncate", "replace", "grant", "revoke", "call", "load",
 		"copy", "execute", "prepare", "do", "vacuum", "reindex":
@@ -230,47 +142,97 @@ func ForbiddenWrite(sql string) bool {
 }
 
 // mutatingSelectFuncs look like read-only SELECT calls but execute attacker-chosen
-// SQL or mutate server state. Used by ForbiddenWrite and StrictReadOnly*.
+// SQL, mutate server/session state, kill sessions, block, or touch server files.
+// A read-only transaction does not stop most of these (dblink runs on its own
+// connection, pg_terminate_backend / pg_sleep / advisory locks are not writes),
+// so they are rejected by name. Used by ForbiddenWrite and StrictReadOnly*.
 var mutatingSelectFuncs = []string{
-	"query_to_xml", // runs the query text argument
-	"dblink_exec",  // executes a command string
-	"dblink",       // can run any SQL on the linked connection
-	"setval",       // mutates sequence state
+	// PostgreSQL: run the query text argument / mutate state.
+	"setval", "set_config",
+	"lo_import", "lo_export", "lo_unlink", "lo_create", "lo_creat", "lo_put", "lo_from_bytea", "lowrite", "lo_truncate",
+	// PostgreSQL: other sessions / server state.
+	"pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile",
+	"pg_switch_wal", "pg_switch_xlog", "pg_promote", "pg_create_restore_point",
+	"pg_wal_replay_pause", "pg_wal_replay_resume", "pg_notify", "pg_stat_statements_reset",
+	"pg_create_physical_replication_slot", "pg_create_logical_replication_slot",
+	"pg_drop_replication_slot", "pg_replication_slot_advance", "pg_copy_physical_replication_slot",
+	"pg_copy_logical_replication_slot", "pg_logical_emit_message",
+	// PostgreSQL: server file contents / writes (the MySQL load_file counterpart).
+	// Directory listings (pg_ls_dir, pg_ls_waldir, pg_stat_file) stay allowed:
+	// monitoring panels count WAL files with them.
+	"pg_read_file", "pg_read_binary_file", "pg_file_write", "pg_file_rename", "pg_file_unlink",
+	// MySQL / MariaDB: sleep / lock / wait / file access / command-execution UDFs.
+	"sleep", "benchmark", "get_lock", "load_file",
+	"master_pos_wait", "source_pos_wait", "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids",
+	"sys_exec", "sys_eval",
+}
+
+// mutatingSelectFuncPrefixes block whole families by name prefix: every dblink_*
+// call (dblink, dblink_exec, dblink_send_query / dblink_get_result, dblink_open /
+// dblink_fetch …) reaches a separate connection, query_to_xml* runs its argument,
+// pg_sleep* sleeps, advisory locks block, pg_stat_reset* wipes statistics.
+var mutatingSelectFuncPrefixes = []string{
+	"dblink", "query_to_xml", "pg_sleep", "pg_advisory_", "pg_try_advisory_",
+	"pg_stat_reset", "pg_logical_slot_", "pg_replication_origin_",
+}
+
+// sideEffectCall returns the denylisted function called in calls (the lower-cased,
+// space-compacted function-name view), or "".
+func sideEffectCall(calls string) string {
+	for _, fn := range mutatingSelectFuncs {
+		if containsFuncCall(calls, fn) {
+			return fn
+		}
+	}
+	for _, p := range mutatingSelectFuncPrefixes {
+		if containsFuncCallPrefix(calls, p) {
+			return p + "*"
+		}
+	}
+	return ""
 }
 
 // containsFuncCall reports whether flat (already lowercased / comment-stripped /
 // space-compacted) contains a call to funcName, allowing an optional schema
 // qualifier and optional whitespace before '('.
 func containsFuncCall(flat, funcName string) bool {
-	name := strings.ToLower(funcName)
+	return findFuncCall(flat, strings.ToLower(funcName), false)
+}
+
+// containsFuncCallPrefix is containsFuncCall for any function whose name starts
+// with prefix.
+func containsFuncCallPrefix(flat, prefix string) bool {
+	return findFuncCall(flat, strings.ToLower(prefix), true)
+}
+
+func findFuncCall(flat, name string, prefix bool) bool {
 	flat = strings.ToLower(flat)
 	idx := 0
-	for {
+	for idx < len(flat) {
 		i := strings.Index(flat[idx:], name)
 		if i < 0 {
 			return false
 		}
 		i += idx
-		if i > 0 {
-			prev := flat[i-1]
-			// Allow schema.func; reject identifier prefixes (my_query_to_xml).
-			if isIdentByte(prev) {
-				idx = i + len(name)
-				continue
-			}
+		idx = i + len(name)
+		// Allow schema.func; reject identifier prefixes (my_query_to_xml).
+		if i > 0 && isIdentByte(flat[i-1]) {
+			continue
 		}
 		after := i + len(name)
+		if prefix {
+			for after < len(flat) && (isIdentByte(flat[after]) || flat[after] == '$') {
+				after++
+			}
+		}
 		for after < len(flat) && flat[after] == ' ' {
 			after++
 		}
 		if after < len(flat) && flat[after] == '(' {
 			return true
 		}
-		idx = i + len(name)
-		if idx >= len(flat) {
-			return false
-		}
 	}
+	return false
 }
 
 // IsAllowedIndexDDL reports whether sql is a single, narrowly-scoped index DDL
