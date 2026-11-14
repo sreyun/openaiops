@@ -185,10 +185,11 @@ func (s *Server) requireIncidentAccess(w http.ResponseWriter, r *http.Request, h
 	return s.requireHostAccess(w, r, hostID)
 }
 
-// requirePlaybookExecutionHostAccess denies approve/reject when any host recorded
-// on the pending execution is outside the caller's scope. Manual execute already
-// filters via filterHostsForUser; schedule-approval previously launched the full
-// unfiltered online target set.
+// requirePlaybookExecutionHostAccess denies get/cancel/approve/reject when any host
+// recorded on the execution is outside the caller's scope. Manual execute already
+// filters via filterHostsForUser; previously list/get/cancel returned full
+// HostResults (including command Output) for foreign hosts, and schedule-approval
+// launched the full unfiltered online target set.
 func (s *Server) requirePlaybookExecutionHostAccess(w http.ResponseWriter, r *http.Request, exec PlaybookExecution) bool {
 	u, ok := s.currentUser(r)
 	if !ok {
@@ -208,6 +209,32 @@ func (s *Server) requirePlaybookExecutionHostAccess(w http.ResponseWriter, r *ht
 		}
 	}
 	return true
+}
+
+// filterPlaybookExecutionsForUser drops executions that touch any out-of-scope host.
+// Partial redaction would still leak that foreign hosts were targeted; hide the row.
+func (s *Server) filterPlaybookExecutionsForUser(r *http.Request, list []PlaybookExecution) []PlaybookExecution {
+	u, ok := s.currentUser(r)
+	if !ok || !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin) {
+		return list
+	}
+	out := make([]PlaybookExecution, 0, len(list))
+	for _, e := range list {
+		allowed := true
+		for hid := range e.HostResults {
+			if strings.TrimSpace(hid) == "" {
+				continue
+			}
+			if !s.userCanAccessHost(u, hid) {
+				allowed = false
+				break
+			}
+		}
+		if allowed {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // filterIncidentsForUser drops host-bound incidents outside the caller's scope.
