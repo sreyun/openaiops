@@ -253,7 +253,7 @@ func (h *aiGovHub) consumeWriteApprovalEx(id, tool, argsHash string) (writeAppro
 	if ok {
 		if a.Used {
 			h.mu.Unlock()
-			return false
+			return writeApproval{}, false
 		}
 		if a.ExpiresAt > 0 && now > a.ExpiresAt {
 			delete(h.approvals, id)
@@ -275,7 +275,7 @@ func (h *aiGovHub) consumeWriteApprovalEx(id, tool, argsHash string) (writeAppro
 		h.mu.Unlock()
 		if pg != nil {
 			if won, err := pg.markWriteApprovalUsedPG(a); err == nil && !won {
-				return false // another instance consumed it first
+				return writeApproval{}, false // another instance consumed it first
 			}
 		}
 		return a, true
