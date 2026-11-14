@@ -45,6 +45,45 @@ type limitedReadCloser struct {
 func (l limitedReadCloser) Read(p []byte) (int, error) { return l.r.Read(p) }
 func (l limitedReadCloser) Close() error               { return l.c.Close() }
 
+const (
+	// agentHostIDMaxLen bounds a newly registered host id. Agents mint 32 hex chars.
+	agentHostIDMaxLen = 128
+	// agentHostnameMaxRunes is the DNS name limit; anything longer is noise that
+	// would only bloat the store and the database.
+	agentHostnameMaxRunes = 253
+)
+
+// validAgentHostID reports whether id is acceptable for a NEW host record:
+// 1..128 bytes of [A-Za-z0-9._:-]. The id is a path segment in /api/v1/hosts/{id}
+// and a label in the time-series store, so separators, whitespace and control
+// characters would make the host unaddressable.
+func validAgentHostID(id string) bool {
+	if id == "" || len(id) > agentHostIDMaxLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == ':', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// capAgentHostname trims an agent-reported hostname to agentHostnameMaxRunes.
+func capAgentHostname(name string) string {
+	if len(name) <= agentHostnameMaxRunes {
+		return name
+	}
+	if rs := []rune(name); len(rs) > agentHostnameMaxRunes {
+		return string(rs[:agentHostnameMaxRunes])
+	}
+	return name
+}
+
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	body, err := decompressBody(r)
 	if err != nil {
@@ -96,6 +135,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "agent.fingerprint_required")})
 		return
 	}
+	req.Hostname = capAgentHostname(req.Hostname)
 	// 规范身份对齐：重装后 Agent 会带着**新的随机 host_id** 来注册。直接收下就多出
 	// 一条记录，而平台里所有数据都按 host_id 存（VM 指标 host 标签、日志、告警、
 	// 硬件快照/变更、Flow 明细…），这台机器的历史会被劈成两半。
@@ -106,11 +146,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			"claimed", shortID(req.HostID), "canonical", shortID(canonical), "hostname", req.Hostname)
 		hostID = canonical
 	}
+	if strings.TrimSpace(hostID) == "" {
+		// 空 id 的主机永远上报不进来（handleReport 拒绝空 host_id），/hosts/{id} 也寻址
+		// 不到它——只会留下一张永久离线的幽灵卡片。
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.host_required")})
+		return
+	}
 	// Count install-token uses only for truly new hosts (not fingerprint rejoin).
 	isNew := false
 	allowFPRebind := false
 	if existing, existed := s.store.GetHost(hostID); !existed {
 		isNew = true
+		// 只约束**新**登记的 id：库里已有的历史 id 不论长什么样都照常放行，免得一次
+		// 收紧把老主机挡在门外。
+		if !validAgentHostID(hostID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "agent.host_id_invalid")})
+			return
+		}
 	} else if existing.Fingerprint != "" && existing.Fingerprint != req.Fingerprint {
 		// Fingerprint formula upgrades (e.g. drop flapping NIC MAC on Win11) keep
 		// the same host_id but present a new fp. A valid install token authorizes
@@ -126,13 +178,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 新主机在登记**之前**原子地占用一次令牌名额。原来是「先 ValidInstallToken 读计数，
+	// 登记完再 ConsumeInstallTokenUse 加一」，两步之间没有锁：max_uses=1 的令牌被 20 个
+	// 并发注册同时打进来，20 个都能通过校验，策略形同虚设。
+	if isNew {
+		if s.cfg.AgentTokenRequired() {
+			if !s.cfg.TryConsumeInstallToken(req.Token) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": Tr(r, "agent.invalid_token")})
+				return
+			}
+		} else if req.Token != "" {
+			s.cfg.ConsumeInstallTokenUse(req.Token)
+		}
+	}
 	if allowFPRebind {
 		s.store.RegisterHostRebindFP(hostID, req.Hostname, req.Fingerprint)
 	} else {
 		s.store.RegisterHost(hostID, req.Hostname, req.Fingerprint)
-	}
-	if isNew && req.Token != "" {
-		s.cfg.ConsumeInstallTokenUse(req.Token)
 	}
 	resp := map[string]any{
 		"status": "ok",

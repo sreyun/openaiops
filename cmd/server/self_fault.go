@@ -249,6 +249,13 @@ func (s *Server) raisePlatformFaultIncident(f PlatformFault) {
 
 // handlePlatformFaults 返回聚合后的自身故障。只读，viewer 也能看——「平台自己有没有
 // 毛病」不该是需要权限才能知道的事。
+//
+// 但「能看到」有两条边界：
+//   - 主机范围：按主机组/标签受限的账号只看得到自己范围内主机的故障（不带主机的平台级
+//     故障照常可见），edge_proxy 的逐主机判定同理；
+//   - 证据：Evidence 里是 panic 的完整 goroutine 堆栈、升级助手的现场日志，会暴露内部
+//     路径与运行时数据，只给管理员。其他角色要看某台主机的助手证据，走按主机鉴权的
+//     /agents/update/evidence。
 func (s *Server) handlePlatformFaults(w http.ResponseWriter, r *http.Request) {
 	limit := 100
 	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
@@ -256,7 +263,28 @@ func (s *Server) handlePlatformFaults(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	list := s.faults.snapshot(limit)
+	var can func(string) bool
+	showEvidence := true
+	if u, ok := s.currentUser(r); ok && roleRank(u.Role) < roleRank(RoleAdmin) {
+		showEvidence = false
+		if u.hostScopeRestricted() {
+			can = s.hostAccessFor(u)
+		}
+	}
+	all := s.faults.snapshot(0)
+	list := make([]PlatformFault, 0, min(limit, len(all)))
+	for _, f := range all {
+		if can != nil && f.HostID != "" && !can(f.HostID) {
+			continue
+		}
+		if !showEvidence {
+			f.Evidence = ""
+		}
+		list = append(list, f)
+		if len(list) >= limit {
+			break
+		}
+	}
 	open := 0
 	for _, f := range list {
 		if f.IncidentID != 0 {
@@ -271,7 +299,17 @@ func (s *Server) handlePlatformFaults(w http.ResponseWriter, r *http.Request) {
 		"with_incident": open,
 		"threshold":     platformFaultIncidentThreshold,
 	}
-	if v := edgeProxyDiagState.snapshot(); len(v) > 0 {
+	v := edgeProxyDiagState.snapshot()
+	if can != nil {
+		kept := v[:0]
+		for _, e := range v {
+			if can(e.HostID) {
+				kept = append(kept, e)
+			}
+		}
+		v = kept
+	}
+	if len(v) > 0 {
 		if len(v) > limit {
 			v = v[:limit]
 		}

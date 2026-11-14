@@ -22,9 +22,12 @@ import (
 // optional — an empty value simply means the script falls back to fetching
 // /dl/$bin.sha256 and must then insist on a valid server certificate.
 func buildLegacyAgentUpdateCommand(goos, serverURL, bin, sha string, force bool) string {
-	serverURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	// Both values end up inside a root/SYSTEM script. serverURL may originate from
+	// an agent report (see agentReportedDownloadBase), so the sink validates again
+	// instead of trusting every caller: an unusable value yields no script at all.
+	serverURL = sanitizeDownloadBaseURL(serverURL)
 	bin = strings.TrimSpace(bin)
-	if serverURL == "" || bin == "" {
+	if serverURL == "" || !scriptSafeDistName(bin) {
 		return ""
 	}
 	_ = force
@@ -56,6 +59,31 @@ func sanitizeSHA256Hex(v string) string {
 		}
 	}
 	return v
+}
+
+// scriptSafeDistName reports whether bin is a plain /dl artifact file name
+// (letters, digits, '.', '_', '-'; no path separators, no "..").
+func scriptSafeDistName(bin string) bool {
+	if bin == "" || len(bin) > 128 || strings.Contains(bin, "..") {
+		return false
+	}
+	for i := 0; i < len(bin); i++ {
+		c := bin[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// shSingleQuote renders s as one POSIX single-quoted word. Nothing is expanded
+// inside single quotes ($, `, \ and " are literal); an embedded ' is closed,
+// escaped and reopened.
+func shSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // legacyRestartHelperSh is the body of the *detached* restart helper written by
@@ -283,10 +311,13 @@ if [ "$RESTARTED" -eq 0 ]; then
 fi
 `
 	}
+	// SERVER/BIN/PINNED are single-quoted, never Go %q: %q only escapes " and \,
+	// so inside a POSIX double-quoted assignment $(...) and backticks would still
+	// run. Callers validate these values too; this is the last line of defence.
 	return fmt.Sprintf(`set -e
-SERVER=%q
-BIN=%q
-PINNED=%q
+SERVER=%s
+BIN=%s
+PINNED=%s
 DIR=""
 for d in /opt/aiops-agent "$HOME/.aiops-agent" /usr/local/aiops-agent; do
   if [ -x "$d/aiops-agent" ]; then DIR="$d"; break; fi
@@ -360,7 +391,7 @@ mv -f "$NEW" aiops-agent
 chmod +x aiops-agent
 %s
 echo "legacy agent update ok sha=$ACTUAL"
-`, server, bin, sanitizeSHA256Hex(sha), restart)
+`, shSingleQuote(server), shSingleQuote(bin), shSingleQuote(sanitizeSHA256Hex(sha)), restart)
 }
 
 // windowsUpdateHelperPS is the COMPLETE Windows update helper: it locates the
@@ -955,6 +986,15 @@ func legacyWindowsAgentUpdateScript(server, bin, sha string) string {
 	// 一次是安全的——摘要对不上照样 throw。老 Windows 的根证书库里没有 ISRG Root X1
 	// 这类新根，HTTPS 域名部署下这一步曾是整条兜底链路的第一个死点。回调只影响本进程，
 	// 而本进程紧接着就退出了；真正下载二进制的助手在另一个进程里，自行判断是否降级。
+	//
+	// 注入：$S/$B 最终会被拼进 `$Ar` 并写进一个由 schtasks 以 SYSTEM 身份执行的 .cmd——
+	// 那一层是 cmd.exe 语法，PowerShell 的单引号转义管不到它，一个 `"` 就能闭合
+	// -Server "…" 再用 `&` 接上任意命令。调用方（buildLegacyAgentUpdateCommand）已做过
+	// 白名单校验，这里再把 cmd/PowerShell 元字符挡一次：宁可不出脚本，也不出一份语义能被
+	// 改写的脚本。
+	if strings.ContainsAny(server+bin, "\"'%&|^<>`$;\r\n") {
+		return ""
+	}
 	ps := fmt.Sprintf(`$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 foreach($v in @(3072,12288)){try{[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor $v}catch{}}
 $S='%s';$B='%s';$D='%s';$H='%s';$T='AIOpsAgentLegacyUpdate';$N='aiops-agent-update'

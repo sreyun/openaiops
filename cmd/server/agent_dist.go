@@ -296,22 +296,26 @@ func isComparableAgentVer(v string) bool {
 	return unicode.IsDigit(rune(v[0]))
 }
 
-// compareAgentVer returns -1 if a<b, 0 if equal, 1 if a>b (numeric dotted parts).
+// compareAgentVer returns -1 if a<b, 0 if equal, 1 if a>b.
+//
+// The numeric core ("1.2.3") is compared part by part; build metadata ("+meta")
+// is ignored; a pre-release ranks below the plain release and pre-releases are
+// ordered per semver §11, except that alphanumeric identifiers compare
+// naturally (rc9 < rc10) — see compareVerIdent.
+//
+// 核心部分必须先把 -pre / +meta 切掉再按点分：原来整串按 "." 切，1.2.3-rc.1 会多出
+// 一个数字段 1，从而被判成**比 1.2.3 正式版还新**，这台机器永远收不到正式版。
 func compareAgentVer(a, b string) int {
-	a, b = normalizeAgentVer(a), normalizeAgentVer(b)
-	ap := strings.Split(a, ".")
-	bp := strings.Split(b, ".")
-	n := len(ap)
-	if len(bp) > n {
-		n = len(bp)
-	}
+	ac, apre := splitAgentVer(a)
+	bc, bpre := splitAgentVer(b)
+	n := max(len(ac), len(bc))
 	for i := 0; i < n; i++ {
 		ai, bi := 0, 0
-		if i < len(ap) {
-			ai = verNumericPrefix(ap[i])
+		if i < len(ac) {
+			ai = ac[i]
 		}
-		if i < len(bp) {
-			bi = verNumericPrefix(bp[i])
+		if i < len(bc) {
+			bi = bc[i]
 		}
 		if ai < bi {
 			return -1
@@ -323,7 +327,6 @@ func compareAgentVer(a, b string) int {
 	// Equal numeric parts: a pre-release ranks below the plain release (semver
 	// §11), so an agent sitting on v1.2.3-rc1 is still behind v1.2.3 — without
 	// this it would compare equal and never receive the GA build.
-	apre, bpre := agentVerPreRelease(a), agentVerPreRelease(b)
 	switch {
 	case apre == bpre:
 		return 0
@@ -331,20 +334,125 @@ func compareAgentVer(a, b string) int {
 		return 1
 	case bpre == "":
 		return -1
-	case apre < bpre:
+	}
+	ai, bi := strings.Split(apre, "."), strings.Split(bpre, ".")
+	for i := 0; i < len(ai) && i < len(bi); i++ {
+		if c := compareVerIdent(ai[i], bi[i]); c != 0 {
+			return c
+		}
+	}
+	switch {
+	case len(ai) < len(bi):
+		return -1
+	case len(ai) > len(bi):
+		return 1
+	}
+	return 0
+}
+
+// splitAgentVer splits a version into its numeric core and pre-release tail.
+// Build metadata after '+' carries no precedence and is dropped.
+func splitAgentVer(v string) (core []int, pre string) {
+	v = agentVerSansBuild(v)
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		v, pre = v[:i], v[i+1:]
+	}
+	for _, p := range strings.Split(v, ".") {
+		core = append(core, verNumericPrefix(p))
+	}
+	return core, pre
+}
+
+// agentVerSansBuild normalises v and strips "+build" metadata.
+func agentVerSansBuild(v string) string {
+	v = normalizeAgentVer(v)
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		v = v[:i]
+	}
+	return v
+}
+
+// agentVerPreRelease returns the semver pre-release tail ("rc1" for 1.2.3-rc1),
+// or "" for a plain release. Build metadata is not a pre-release.
+func agentVerPreRelease(v string) string {
+	_, pre := splitAgentVer(v)
+	return pre
+}
+
+// compareVerIdent orders two dot-separated pre-release identifiers. Numeric
+// identifiers compare numerically and rank below alphanumeric ones (semver §11).
+// Alphanumeric identifiers compare "naturally": digit runs numerically, the rest
+// by ASCII — so rc9 < rc10, which plain semver would order the other way round
+// and which is how these builds are actually named.
+func compareVerIdent(a, b string) int {
+	an, bn := isAllDigits(a), isAllDigits(b)
+	switch {
+	case an && bn:
+		return compareDigitRuns(a, b)
+	case an:
+		return -1
+	case bn:
+		return 1
+	}
+	for a != "" && b != "" {
+		ra, rb := leadingRun(a), leadingRun(b)
+		var c int
+		if isAllDigits(ra) && isAllDigits(rb) {
+			c = compareDigitRuns(ra, rb)
+		} else {
+			c = strings.Compare(ra, rb)
+		}
+		if c != 0 {
+			return c
+		}
+		a, b = a[len(ra):], b[len(rb):]
+	}
+	switch {
+	case a == "" && b == "":
+		return 0
+	case a == "":
 		return -1
 	default:
 		return 1
 	}
 }
 
-// agentVerPreRelease returns the semver pre-release tail ("rc1" for 1.2.3-rc1),
-// or "" for a plain release.
-func agentVerPreRelease(v string) string {
-	if i := strings.IndexAny(v, "-+"); i >= 0 {
-		return v[i+1:]
+// leadingRun returns the maximal prefix of s made only of digits or only of
+// non-digits.
+func leadingRun(s string) string {
+	if s == "" {
+		return ""
 	}
-	return ""
+	digit := s[0] >= '0' && s[0] <= '9'
+	i := 1
+	for i < len(s) && (s[i] >= '0' && s[i] <= '9') == digit {
+		i++
+	}
+	return s[:i]
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// compareDigitRuns compares two decimal strings numerically without overflow.
+func compareDigitRuns(a, b string) int {
+	a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
 }
 
 func verNumericPrefix(s string) int {

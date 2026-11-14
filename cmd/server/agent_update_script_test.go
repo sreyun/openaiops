@@ -423,7 +423,7 @@ func TestLegacyScriptsCarryTheServerPinnedDigest(t *testing.T) {
 	}
 
 	sh := legacyUnixAgentUpdateScript("https://mon.example", "aiops-agent-linux-amd64", testPinSHA, false)
-	if !strings.Contains(sh, `PINNED="`+testPinSHA+`"`) {
+	if !strings.Contains(sh, `PINNED='`+testPinSHA+`'`) {
 		t.Fatal("unix script does not carry the server-computed artifact digest")
 	}
 	if !strings.Contains(sh, `EXPECTED="$PINNED"`) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -58,13 +59,23 @@ func renderScriptWithAudit(tmpl, server, token, category, folderID, serversJSON,
 	}
 	windows := strings.Contains(tmpl, "$ErrorActionPreference")
 	cfgB64 := installConfigB64(server, token, category, folderID, serversJSON, logPaths, audit, windows)
+	// __SERVERS_JSON__ / __LOG_PATHS__ land in PowerShell single-quoted literals
+	// ($ServersJson = '...'). The sanitizers already keep ' out of both, but json.Marshal
+	// does not escape it, so double it here as well: inside '...' the only special
+	// character is ', and '' is its literal form. The sh template does not use them.
+	scriptServersJSON, scriptLogPaths := serversJSON, logPaths
+	if windows {
+		scriptServersJSON = strings.ReplaceAll(serversJSON, "'", "''")
+		scriptLogPaths = strings.ReplaceAll(logPaths, "'", "''")
+	}
 	return strings.NewReplacer(
 		"__SERVER__", server,
 		"__TOKEN__", token,
 		"__CATEGORY__", category,
 		"__FOLDER_ID__", folderID,
-		"__SERVERS_JSON__", serversJSON,
-		"__LOG_PATHS__", logPaths,
+		"__SERVERS_JSON__", scriptServersJSON,
+		"__LOG_PATHS__", scriptLogPaths,
+		"__AUDIT_QUERY__", installAuditReinvokeQuery(audit),
 		"__CONFIG_B64__", cfgB64,
 		"__SNI_ENABLED__", strconv.FormatBool(audit.SNIEnabled || audit.ContentAudit),
 		"__SNI_INTERFACE__", audit.SNIInterface,
@@ -77,6 +88,71 @@ func renderScriptWithAudit(tmpl, server, token, category, folderID, serversJSON,
 		"__CONTENT_AUDIT_EXCLUDE_PATHS__", audit.ContentAuditExcludePaths,
 		"__CONTENT_AUDIT_MAX_EVENTS__", strconv.Itoa(audit.ContentAuditMaxEventsPerMin),
 	).Replace(tmpl)
+}
+
+// installAuditReinvokeQuery re-encodes the (already sanitized and defaulted)
+// network-audit options as /install.ps1 query parameters, so the elevated relaunch
+// in Request-AiopsElevatedInstall asks for exactly the configuration the operator
+// chose. Only non-default values are emitted to keep the reinvoke command short;
+// sanitizeAuditInstallOptions maps each omitted key back to the same default.
+//
+// 提权重启后的那一次安装才是真正落地的那次。原来重新拼查询串时只带了 capture_backend 与
+// content_audit，其余选项全部丢失，Agent 落地成默认抓包配置（SNI 关、body_mode=redacted、
+// 默认端口），与操作台上选的不一致且没有任何提示。
+//
+// 输出只含 url.Values.Encode 的字符集（字母数字与 - _ . ~ % = & +），在 PowerShell
+// 单引号/双引号字面量里都是惰性的。
+func installAuditReinvokeQuery(audit installAuditOptions) string {
+	v := url.Values{}
+	if audit.SNIEnabled && !audit.ContentAudit {
+		v.Set("sni_enabled", "1")
+	}
+	if audit.SNIInterface != "" {
+		v.Set("sni_interface", audit.SNIInterface)
+	}
+	if audit.CaptureBackend != "" && audit.CaptureBackend != "auto" {
+		v.Set("capture_backend", audit.CaptureBackend)
+	}
+	if audit.ContentAudit {
+		v.Set("content_audit", "1")
+	}
+	var ports []int
+	if json.Unmarshal([]byte(audit.ContentAuditPorts), &ports) == nil && len(ports) > 0 &&
+		audit.ContentAuditPorts != "[11434,8000,8080]" {
+		parts := make([]string, len(ports))
+		for i, p := range ports {
+			parts[i] = strconv.Itoa(p)
+		}
+		v.Set("content_audit_ports", strings.Join(parts, ","))
+	}
+	if audit.ContentAuditMaxBody > 0 && audit.ContentAuditMaxBody != 4096 {
+		v.Set("content_audit_max_body", strconv.Itoa(audit.ContentAuditMaxBody))
+	}
+	if audit.ContentAuditBodyMode != "" && audit.ContentAuditBodyMode != "redacted" {
+		v.Set("content_audit_body_mode", audit.ContentAuditBodyMode)
+	}
+	if list := jsonStringListCSV(audit.ContentAuditIncludeHosts); list != "" {
+		v.Set("content_audit_include_hosts", list)
+	}
+	if audit.ContentAuditExcludePaths != `["/health*","/metrics*","/ready*","/live*"]` {
+		if list := jsonStringListCSV(audit.ContentAuditExcludePaths); list != "" {
+			v.Set("content_audit_exclude_paths", list)
+		}
+	}
+	if audit.ContentAuditMaxEventsPerMin > 0 && audit.ContentAuditMaxEventsPerMin != 2000 {
+		v.Set("content_audit_max_events_per_min", strconv.Itoa(audit.ContentAuditMaxEventsPerMin))
+	}
+	return v.Encode()
+}
+
+// jsonStringListCSV turns a JSON string array into a comma-separated list
+// ("" for empty or malformed input).
+func jsonStringListCSV(raw string) string {
+	var items []string
+	if json.Unmarshal([]byte(raw), &items) != nil || len(items) == 0 {
+		return ""
+	}
+	return strings.Join(items, ",")
 }
 
 // sanitizeLogPaths 把用户填写的日志路径（换行或逗号分隔）清洗为一个【合法 JSON 数组字符串】，
@@ -925,6 +1001,9 @@ $LogPaths = '__LOG_PATHS__'
 $ServersJson = '__SERVERS_JSON__'
 $CaptureBackend = "__CAPTURE_BACKEND__"
 $ContentAudit = "__CONTENT_AUDIT__"
+# Every non-default network-audit option, already URL-encoded by the server, so the
+# elevated relaunch below installs exactly what the operator chose.
+$AuditQuery = '__AUDIT_QUERY__'
 # Elevated installs run the agent as SYSTEM (needed for Hyper-V Get-VM) and live
 # machine-wide under ProgramData; non-elevated installs stay per-user as before.
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
@@ -951,8 +1030,7 @@ function Request-AiopsElevatedInstall([string]$Reason) {
   if ($FolderID) { $q += "&folder_id=" + [Uri]::EscapeDataString([string]$FolderID) }
   if ($LogPaths -and $LogPaths -ne "[]") { $q += "&log_paths=" + [Uri]::EscapeDataString([string]$LogPaths) }
   if ($ServersJson) { $q += "&servers_json=" + [Uri]::EscapeDataString([string]$ServersJson) }
-  if ($CaptureBackend) { $q += "&capture_backend=" + [Uri]::EscapeDataString([string]$CaptureBackend) }
-  if ($ContentAudit -eq 'true') { $q += "&content_audit=1" }
+  if ($AuditQuery) { $q += "&" + $AuditQuery }
   $reinvoke = '[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor 3072; irm "' + $Server + '/install.ps1?' + $q + '" | iex'
   $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($reinvoke))
   # -NoExit keeps the elevated window open. The real install (and every error it
@@ -1358,11 +1436,13 @@ $ProcArch = [string]$env:PROCESSOR_ARCHITECTURE
 if ($env:PROCESSOR_ARCHITEW6432) { $ProcArch = [string]$env:PROCESSOR_ARCHITEW6432 }
 $AgentRemote = 'aiops-agent.exe'
 $NeedsWin2012 = Test-AiopsNeedsWin2012Agent
+# Unsupported platforms "throw", never "exit": this script runs via irm ... | iex,
+# where exit closes the operator's PowerShell window together with the reason.
 switch ($ProcArch.ToUpperInvariant()) {
   'ARM64' {
     if ($NeedsWin2012) {
       Write-Host '[AIOps] FATAL: Windows Server 2012/R2 on ARM64 is not supported.' -ForegroundColor Red
-      exit 1
+      throw 'Windows Server 2012/R2 on ARM64 is not supported by the AIOps Agent'
     }
     $AgentRemote = 'aiops-agent-windows-arm64.exe'
   }
@@ -1372,7 +1452,7 @@ switch ($ProcArch.ToUpperInvariant()) {
   }
   'X86' {
     Write-Host '[AIOps] FATAL: 32-bit Windows (x86) is not supported.' -ForegroundColor Red
-    exit 1
+    throw '32-bit Windows (x86) is not supported by the AIOps Agent'
   }
   default {
     Write-Host ("[AIOps] WARN: unknown PROCESSOR_ARCHITECTURE=" + $ProcArch + "; trying aiops-agent.exe") -ForegroundColor Yellow
@@ -2330,7 +2410,9 @@ echo "[AIOps] uninstalled. You may delete the host card in the dashboard."
 // v5.2.6: Comprehensive rewrite to fix multiple uninstall failures.
 // v5.2.9: Regression fixes:
 //  1. Replace Get-CimInstance (unreliable CommandLine) with taskkill / Get-Process
-//  2. Kill ALL wscript.exe instances (safe on uninstall — no other apps use it)
+//  2. Kill ALL wscript.exe instances — since reverted: other software runs WSH
+//     jobs too, so only wscript processes whose command line names start-agent.vbs /
+//     start-relay.vbs / aiops are stopped (same filter as the install template)
 //  3. Kill ALL aiops-agent.exe instances by name
 //  4. Add $ErrorActionPreference = "Continue" for error visibility
 //  5. Longer retry delays (2/4/8s) and MoveFileEx for stubborn files
@@ -2458,7 +2540,19 @@ try { & "$env:SystemRoot\System32\sc.exe" delete AiopsMonitorAgent 1>$null 2>$nu
 # Step 3: Kill related processes via PowerShell only — taskkill.exe is also
 # frequently GPO-blocked on the same hosts that block cmd.exe / curl.exe.
 Get-Process aiops-agent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Get-Process wscript -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# Only stop the AIOps supervisor scripts (start-agent.vbs / start-relay.vbs) --
+# never unrelated Windows Script Host jobs that happen to run on this machine.
+try {
+  Get-CimInstance Win32_Process -Filter "Name = 'wscript.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and ($_.CommandLine -match 'aiops|start-agent\.vbs|start-relay\.vbs') } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch {
+  try {
+    Get-WmiObject Win32_Process -Filter "Name = 'wscript.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and ($_.CommandLine -match 'aiops|start-agent\.vbs|start-relay\.vbs') } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  } catch {}
+}
 
 # Step 4: Wait for process handles to release (increased to 3s)
 Start-Sleep -Seconds 3
@@ -2487,21 +2581,37 @@ foreach ($Dir in $Dirs) {
 }
 
 # Last resort -- schedule deletion of any still-locked dir on next reboot.
+# The RunOnce entry runs as THIS user at next logon: a non-elevated user can never
+# delete Program Files / ProgramData, so those stay out of the list (the warning at
+# the top already told them to re-run elevated) instead of looping on them forever.
 $stuck = @($Dirs | Where-Object { Test-Path $_ })
-if ($stuck.Count -gt 0) {
-    Write-Host "[AIOps] scheduling cleanup on next reboot for: $($stuck -join '; ')"
+$userStuck = @($stuck | Where-Object { $IsAdmin -or ($SystemDirs -notcontains $_) })
+$sysStuck = @($stuck | Where-Object { $userStuck -notcontains $_ })
+if ($sysStuck.Count -gt 0) {
+    Write-Host "[AIOps] WARNING: could not remove $($sysStuck -join '; ') without admin rights. Re-run this uninstall elevated (Run as Administrator)." -ForegroundColor Yellow
+}
+if ($userStuck.Count -gt 0) {
+    Write-Host "[AIOps] scheduling cleanup on next reboot for: $($userStuck -join '; ')"
     $bat = Join-Path $env:TEMP "aiops-uninstall.bat"
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("@echo off")
+    # Bounded retry (60 x 5s = 5 min): a directory that stays locked must not keep
+    # a cmd.exe spinning after every logon.
+    [void]$sb.AppendLine("set n=0")
     [void]$sb.AppendLine(":retry")
+    [void]$sb.AppendLine("set /a n+=1")
     [void]$sb.AppendLine("timeout /t 5 /nobreak >nul")
-    foreach ($d in $stuck) { [void]$sb.AppendLine('rmdir /s /q "' + $d + '" 2>nul') }
-    foreach ($d in $stuck) { [void]$sb.AppendLine('if exist "' + $d + '" goto retry') }
+    foreach ($d in $userStuck) { [void]$sb.AppendLine('rmdir /s /q "' + $d + '" 2>nul') }
+    [void]$sb.AppendLine("if %n% geq 60 goto done")
+    foreach ($d in $userStuck) { [void]$sb.AppendLine('if exist "' + $d + '" goto retry') }
+    [void]$sb.AppendLine(":done")
     [void]$sb.AppendLine('del "%~f0" 2>nul')
     [System.IO.File]::WriteAllText($bat, $sb.ToString(), (New-Object System.Text.ASCIIEncoding))
-    New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "AIOpsCleanup" -Value ("cmd.exe /c " + $bat) -PropertyType String -Force | Out-Null
+    # Quote the bat path: %TEMP% contains the user name, which may contain spaces.
+    # cmd.exe strips the outer pair of quotes after /c, leaving one quoted path.
+    New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "AIOpsCleanup" -Value ('cmd.exe /c ""' + $bat + '""') -PropertyType String -Force | Out-Null
     Write-Host "[AIOps] warning: some files could not be deleted. Cleanup will finish on next reboot."
-} else {
+} elseif ($sysStuck.Count -eq 0) {
     Write-Host "[AIOps] uninstalled. You may delete the host card in the dashboard."
 }
 `
