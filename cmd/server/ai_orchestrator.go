@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -289,7 +290,9 @@ func (s *Server) recordAICallActor(ctx context.Context, task, model, actor strin
 		MemHits: memHits, SkillHits: skillHits,
 		ReplyChars: len([]rune(reply)), ApproxTokens: approx,
 		PromptTokens: promptTok, CompletionTokens: completionTok,
-		CostEstimate:  estimateAICost(cfg, promptTok, completionTok, approx),
+		// 按**实际服务的模型**计价：fallback / cheap / 任务路由 / 实验变体模型的单价往往与
+		// 主模型差一个数量级，ModelPricingJSON 就是为此而设的按模型覆盖。
+		CostEstimate:  estimateAICostForModel(cfg, model, promptTok, completionTok, approx),
 		UsageSource:   usageSource,
 		PromptVersion: promptVersionFor("assist-" + strings.TrimPrefix(task, "assist:")),
 		RouteReason:   inferRouteReason(cfg, task, model),
@@ -314,6 +317,67 @@ func (s *Server) recordAICallActor(ctx context.Context, task, model, actor strin
 		"ok", ok, "memory_hits", memHits, "skill_hits", skillHits,
 		"prompt_tokens", promptTok, "completion_tokens", completionTok,
 		"approx_tokens", approx, "cost", st.CostEstimate, "err", errStr)
+}
+
+// aiActorSystem marks scheduled / background AI calls (inspection, auto-diagnose,
+// history summarization, forecast calibration, weekly eval, duty report) in the
+// call ledger, so they can be told apart from calls people make.
+const aiActorSystem = "system"
+
+// aiCallLedgerFunc books one AI call (recordAICallActor without RAG counters).
+type aiCallLedgerFunc func(ctx context.Context, task, model, actor string, latencyMs int64, ok bool, errStr, reply string)
+
+// aiCallLedger is the package-level hook through which free functions with no
+// *Server at hand (aiManager, history summarization) book their calls. It is
+// bound once at startup (bindAICallLedger); unbound, calls are simply not booked.
+var aiCallLedger atomic.Pointer[aiCallLedgerFunc]
+
+// bindAICallLedger points the package-level ledger hook at this server.
+func (s *Server) bindAICallLedger() {
+	f := aiCallLedgerFunc(func(ctx context.Context, task, model, actor string, latencyMs int64, ok bool, errStr, reply string) {
+		s.recordAICallActor(ctx, task, model, actor, latencyMs, ok, errStr, 0, 0, reply)
+	})
+	aiCallLedger.Store(&f)
+}
+
+// aiCompleteBooked is aiCompleteOpts for background (non-request) work: it binds a
+// usage slot and books the call — tokens, cost, latency, failure — in the same
+// ledger interactive calls use. Before, scheduled inspection, auto-diagnosis,
+// summarization, forecast calibration and the weekly eval were invisible in AI
+// usage/cost and their failures never reached the self-fault channel.
+func aiCompleteBooked(task string, cfg AIConfig, system, user string, opts aiCallOpts) (string, error) {
+	ctx, slot := withAIUsageSlot(context.Background())
+	defer endAIUsageSlot(slot)
+	start := time.Now()
+	out, err := aiCompleteOptsCtx(ctx, cfg, system, user, opts)
+	if p := aiCallLedger.Load(); p != nil {
+		errStr := ""
+		if err != nil {
+			errStr = err.Error()
+		}
+		(*p)(ctx, task, cfg.Model, aiActorSystem, time.Since(start).Milliseconds(), err == nil, errStr, out)
+	}
+	return out, err
+}
+
+// checkAICostGuardrail enforces MaxCostPerQueryCNY for a call whose messages are
+// assembled and whose serving model is cfg.Model. Only the prompt side is priced
+// (the output length is unknown up front), so a refusal means the prompt ALONE
+// already exceeds the cap.
+func checkAICostGuardrail(cfg AIConfig, msgs []map[string]string) error {
+	if cfg.MaxCostPerQueryCNY <= 0 {
+		return nil
+	}
+	in := 0
+	for _, m := range msgs {
+		in += estimateTokens(m["content"])
+	}
+	inPrice, _ := modelUnitPrice(cfg, cfg.Model)
+	if est := float64(in) / 1e6 * inPrice; est > cfg.MaxCostPerQueryCNY {
+		return fmt.Errorf("预计单次 AI 调用成本 %.4f 已超过成本护栏 %.4f（max_cost_per_query_cny，模型 %s，约 %d 输入 token）：请缩小上下文，或由管理员调整护栏",
+			est, cfg.MaxCostPerQueryCNY, cfg.Model, in)
+	}
+	return nil
 }
 
 // streamOrchestratedAssist：assist 统一编排 —— RAG 注入、策略应用、流式调用、统计与记忆沉淀。
@@ -366,6 +430,15 @@ func (s *Server) streamOrchestratedAssist(ctx context.Context, w http.ResponseWr
 		userPayload = safeCtx + "\n\n【用户请求】\n" + userMsg
 	}
 	msgs = append(msgs, map[string]string{"role": "user", "content": userPayload})
+	if gErr := checkAICostGuardrail(cfg, msgs); gErr != nil {
+		slog.Warn("assist blocked by cost guardrail", "task", task, "model", cfg.Model, "actor", actor, "err", gErr)
+		writeSSEErrorFrame(w, gErr)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		return ""
+	}
 	if routedModel != "" && routedModel != primaryModel {
 		payload := map[string]any{"meta": map[string]any{"routed_model": routedModel}}
 		if expID != "" {
@@ -397,22 +470,27 @@ func (s *Server) streamOrchestratedAssist(ctx context.Context, w http.ResponseWr
 		Timeout:         policy.Timeout,
 	}
 	start := time.Now()
+	// 每一条账本记录各绑一个用量槽位：主回答（含 fallback / thinking 重试 / MoA 各提案的
+	// 用量累加）一条、自我校验一条。共用一个槽位的话，先落账的那条会把别人的 token 一并拿走。
+	mainCtx, mainSlot := withAIUsageSlot(ctx)
+	defer endAIUsageSlot(mainSlot)
 	// 不发 [DONE]，以便在流末追加 assist_id / verify meta，再由本函数统一收尾。
 	var reply, usedModel string
 	var err error
 	usedMoA := isHighRiskAssistTask(task) && len(moaModelList(cfg)) > 1
 	if usedMoA {
-		reply = aiChatMoAStream(ctx, w, cfg, msgs)
+		reply = aiChatMoAStream(mainCtx, w, cfg, msgs)
 		usedModel = cfg.Model
 		for _, m := range moaModelList(cfg) {
 			if m == cfg.Model {
 				continue
 			}
+			// 只记参与次数：这些提案的 token 已累加进主槽位，由下方主记录统一落账。
 			s.recordAICallActor(ctx, task+":moa", m, actor, 0, true, "", 0, 0, "")
 		}
 	} else {
-		reply, usedModel, err = s.streamChatWithFallback(ctx, w, cfg, msgs, nil, false, opts)
-		if err != nil && thinkingParamForcedTrueError(err) && !opts.EnableThinking {
+		reply, usedModel, err = s.streamChatWithFallback(mainCtx, w, cfg, msgs, nil, false, opts)
+		if err != nil && thinkingParamForcedTrueError(err) && !opts.EnableThinking && strings.TrimSpace(reply) == "" {
 			retry := opts
 			retry.EnableThinking = true
 			retry.DisableThinking = false
@@ -424,15 +502,21 @@ func (s *Server) streamOrchestratedAssist(ctx context.Context, w http.ResponseWr
 			}
 			slog.Info("assist retry with enable_thinking=true", "task", task, "model", cfg.Model, "budget", retry.ThinkingBudget)
 			start = time.Now()
-			reply, usedModel, err = s.streamChatWithFallback(ctx, w, cfg, msgs, nil, false, retry)
+			reply, usedModel, err = s.streamChatWithFallback(mainCtx, w, cfg, msgs, nil, false, retry)
+		}
+		if err != nil {
+			// 主模型、thinking 重试与全部 fallback 都失败后才发**一帧**错误。
+			writeSSEErrorFrame(w, err)
 		}
 	}
 	llmSelfVerify := false
 	if err == nil && cfg.SelfVerify && isHighRiskAssistTask(task) && strings.TrimSpace(reply) != "" {
+		vCtx, vSlot := withAIUsageSlot(ctx)
 		vStart := time.Now()
-		vtxt := streamSelfVerify(ctx, w, cfg, safeCtx, reply)
+		vtxt := streamSelfVerify(vCtx, w, cfg, safeCtx, reply)
 		llmSelfVerify = strings.TrimSpace(vtxt) != ""
-		s.recordAICallActor(ctx, task+":verify", cfg.Model, actor, time.Since(vStart).Milliseconds(), true, "", 0, 0, vtxt)
+		s.recordAICallActor(vCtx, task+":verify", cfg.Model, actor, time.Since(vStart).Milliseconds(), true, "", 0, 0, vtxt)
+		endAIUsageSlot(vSlot)
 		if llmSelfVerify {
 			reply = reply + "\n\n" + vtxt
 		}
@@ -448,7 +532,7 @@ func (s *Server) streamOrchestratedAssist(ctx context.Context, w http.ResponseWr
 	if usedModel == "" {
 		usedModel = cfg.Model
 	}
-	s.recordAICallActor(ctx, task, usedModel, actor, latency, err == nil, errStr, memHits, skillHits, reply)
+	s.recordAICallActor(mainCtx, task, usedModel, actor, latency, err == nil, errStr, memHits, skillHits, reply)
 
 	assistID := ""
 	var verify *assistVerifyResult
@@ -522,7 +606,7 @@ func (s *Server) streamOrchestratedAssist(ctx context.Context, w http.ResponseWr
 		f.Flush()
 	}
 
-	if policy.AutoRemember && strings.TrimSpace(reply) != "" {
+	if policy.AutoRemember && err == nil && strings.TrimSpace(reply) != "" {
 		rememberOK := true
 		if policy.RememberKind == "chat" || policy.RememberKind == "assist" {
 			rememberOK = s.shouldRememberPublicChat()

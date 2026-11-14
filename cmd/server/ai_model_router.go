@@ -82,11 +82,7 @@ type ModelRouteDecision struct {
 func resolveModelRoute(cfg AIConfig, task string) ModelRouteDecision {
 	model, routed := resolveModelForTask(cfg, task)
 	d := ModelRouteDecision{Task: task, Model: model, Routed: routed}
-	if price := modelPriceFromJSON(cfg.ModelPricingJSON, model); price != nil {
-		d.InputPer1M, d.OutputPer1M = price.InputPer1M, price.OutputPer1M
-	} else {
-		d.InputPer1M, d.OutputPer1M = cfg.InputPricePer1M, cfg.OutputPricePer1M
-	}
+	d.InputPer1M, d.OutputPer1M = modelUnitPrice(cfg, model)
 	switch {
 	case model == "":
 		d.Reason = "no_model"
@@ -98,6 +94,15 @@ func resolveModelRoute(cfg AIConfig, task string) ModelRouteDecision {
 		d.Reason = "primary"
 	}
 	return d
+}
+
+// modelUnitPrice 返回 model 每百万 token 的输入/输出单价：ModelPricingJSON 命中则用其覆盖，
+// 否则回退全局单价（InputPricePer1M / OutputPricePer1M）。
+func modelUnitPrice(cfg AIConfig, model string) (inPer1M, outPer1M float64) {
+	if price := modelPriceFromJSON(cfg.ModelPricingJSON, model); price != nil {
+		return price.InputPer1M, price.OutputPer1M
+	}
+	return cfg.InputPricePer1M, cfg.OutputPricePer1M
 }
 
 // modelPriceFromJSON 读取 ModelPricingJSON 中指定模型的单价；未配置返回 nil。

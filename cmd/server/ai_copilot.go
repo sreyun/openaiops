@@ -12,13 +12,18 @@ import (
 // On-call Copilot workspace (Wave 3 minimal surface).
 // GET /api/v1/ai/copilot/context
 func (s *Server) handleAICopilotContext(w http.ResponseWriter, r *http.Request) {
-	duty, notable := s.buildDutyReportContext()
+	// 这段上下文会原样显示并直接进 AI 对话（genCopilotBrief）：态势原文、未决事件、待审批修复
+	// 三块必须按**同一个**主机范围裁剪，否则就是把范围外主机的事件标题、主机名、修复剧本
+	// 喂给只该看到自己那几台机器的人。此前只裁了未决事件列表，态势原文与待审批修复是全局的。
+	can := s.requestHostScope(r)
+	inScope := func(hostID string) bool {
+		return can == nil || strings.TrimSpace(hostID) == "" || can(hostID)
+	}
+	duty, notable := s.buildDutyReportContextScoped(can)
 
 	var open []map[string]any
-	// 这段上下文会直接进 AI 对话：不过滤就等于把范围外主机的事件标题、主机名喂给
-	// 只该看到自己那几台机器的人。
-	for _, inc := range s.filterIncidentsForUser(r, s.incidents.List()) {
-		if inc.Status == "resolved" {
+	for _, inc := range s.incidents.List() {
+		if inc.Status == "resolved" || !inScope(inc.HostID) {
 			continue
 		}
 		open = append(open, map[string]any{
@@ -33,7 +38,7 @@ func (s *Server) handleAICopilotContext(w http.ResponseWriter, r *http.Request) 
 
 	var pendingRem []map[string]any
 	for _, run := range s.remediation.Runs() {
-		if run.Status != "pending_approval" {
+		if run.Status != "pending_approval" || !inScope(run.HostID) {
 			continue
 		}
 		pendingRem = append(pendingRem, map[string]any{
@@ -80,19 +85,49 @@ func (s *Server) handleAICopilotContext(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-// streamChatWithFallback retries stream with FallbackModels on hard failure.
-// Returns the model that produced the reply (primary or fallback).
+// streamChatWithFallback streams the primary model and, on a hard failure before
+// any answer text reached the client, retries FallbackModels in order. It returns
+// the model that produced the reply (primary or fallback) and the real error.
+//
+// Attempts never write error frames themselves. With sendDone=false (the
+// orchestrated assist / diagnose paths) the caller writes the single error frame
+// once every option — fallbacks and its own enable_thinking retry — is
+// exhausted; with sendDone=true this function writes it before [DONE]. Before
+// this, each failed attempt wrote its own error frame and returned nil: the
+// client stopped at the first frame while the server went on streaming (and
+// paying for) a fallback answer nobody saw, the thinking retry never triggered,
+// and failed calls were booked as successful.
 func (s *Server) streamChatWithFallback(ctx context.Context, w http.ResponseWriter, cfg AIConfig, messages []map[string]string, images []chatImage, sendDone bool, opts aiCallOpts) (string, string, error) {
-	used := cfg.Model
-	reply, err := streamChatInnerOpts(ctx, w, cfg, messages, images, false, opts)
-	if err == nil && strings.TrimSpace(reply) != "" {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	finish := func(reply, model string, err error) (string, string, error) {
 		if sendDone {
+			writeSSEErrorFrame(w, err)
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
 		}
-		return reply, used, nil
+		return reply, model, err
+	}
+	reply, streamed, err := streamChatAttempt(ctx, w, cfg, messages, images, opts)
+	if err == nil && strings.TrimSpace(reply) != "" {
+		return finish(reply, cfg.Model, nil)
+	}
+	if err == nil {
+		err = errAIEmptyReply(cfg.Model)
+	}
+	// 部分正文已推给前端：此时换模型会把两份不同的回答拼进同一条流（落库内容也与屏幕上
+	// 不一致），只能如实报错。客户端已断开时也不再换模型烧钱。
+	if streamed > 0 || ctx.Err() != nil {
+		return finish(reply, cfg.Model, err)
+	}
+	// 网关强制 enable_thinking=true 时，fallback 模型多半同样被拒；把这个错误优先交还给
+	// 调用方，它的 enable_thinking 自动重试才能识别出来。
+	var thinkErr error
+	if thinkingParamForcedTrueError(err) {
+		thinkErr = err
 	}
 	for _, model := range fallbackModelList(cfg) {
 		retry := cfg
@@ -101,26 +136,23 @@ func (s *Server) streamChatWithFallback(ctx context.Context, w http.ResponseWrit
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
-		reply2, err2 := streamChatInnerOpts(ctx, w, retry, messages, images, false, opts)
+		reply2, streamed2, err2 := streamChatAttempt(ctx, w, retry, messages, images, opts)
 		if err2 == nil && strings.TrimSpace(reply2) != "" {
-			if sendDone {
-				fmt.Fprint(w, "data: [DONE]\n\n")
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
-				}
-			}
-			return reply2, model, nil
+			return finish(reply2, model, nil)
+		}
+		if err2 == nil {
+			err2 = errAIEmptyReply(model)
+		}
+		if thinkErr == nil && thinkingParamForcedTrueError(err2) {
+			thinkErr = err2
 		}
 		err = err2
-	}
-	if sendDone {
-		if err != nil {
-			fmt.Fprintf(w, "data: {\"error\":%s}\n\n", jsonString(err.Error()))
-		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+		if streamed2 > 0 || ctx.Err() != nil {
+			return finish(reply2, model, err)
 		}
 	}
-	return reply, used, err
+	if thinkErr != nil {
+		err = thinkErr
+	}
+	return finish("", cfg.Model, err)
 }

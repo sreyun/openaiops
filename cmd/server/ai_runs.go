@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -48,8 +49,10 @@ func (s *Server) persistAIRun(run AIRun) {
 	// 所有 kind 都进热缓存，不只是 assist：PG 落库是 go 异步的，而反馈按钮和闭环
 	// 动作按钮就挂在刚吐完的那条回答下面，用户点得比 upsert 快。只缓存 assist 时，
 	// Hermes 会话的反馈与「建工单」会随机撞上「run 无效或已过期」。
+	// 缓存**完整** run（模型 / ok / meta / verify…）：热缓存 7 天内优先命中，只存几个文本字段
+	// 时，A/B 反馈读不到 meta 里的实验归属，run 详情也显示 ok=false、模型为空。
 	if s.assistStore != nil {
-		s.assistStore.putWithID(run.ID, run.Kind, run.Task, run.Input, run.Answer, run.Actor)
+		s.assistStore.putRun(run)
 	}
 	if s.pg == nil {
 		return
@@ -64,6 +67,19 @@ func (s *Server) lookupAIRun(id string) (AIRun, bool) {
 	}
 	if s.assistStore != nil {
 		if rec, ok := s.assistStore.get(id); ok {
+			if rec.HasRun {
+				run := rec.Run
+				if run.ContentHash == "" {
+					run.ContentHash = rec.Hash
+				}
+				return run, true
+			}
+			// Records cached without a full run (legacy put): PG has the rest.
+			if s.pg != nil {
+				if run, ok := s.pg.getAIRun(id); ok {
+					return run, true
+				}
+			}
 			return AIRun{
 				ID: rec.ID, Kind: rec.Kind, Task: rec.Task, Actor: rec.Actor,
 				Input: rec.Input, Answer: rec.Answer, ContentHash: rec.Hash,
@@ -87,7 +103,13 @@ func (s *Server) handleListAIRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
-	list, err := s.pg.listAIRuns(kind, limit)
+	// 非管理员只看自己的（及无归属的）run：条件必须下推进 SQL。先 LIMIT 再在内存里按
+	// actor 过滤时，别人只要新产生了 limit 条 run，这个人的历史就整页消失。
+	actor := ""
+	if u, ok := s.currentUser(r); ok && roleRank(u.Role) < roleRank(RoleAdmin) {
+		actor = u.Username
+	}
+	list, err := s.pg.listAIRunsFor(kind, actor, limit)
 	if err != nil || list == nil {
 		list = []AIRun{}
 	}
@@ -202,27 +224,46 @@ FROM ai_runs WHERE id=$1`, id).Scan(
 }
 
 func (p *pgStore) listAIRuns(kind string, limit int) ([]AIRun, error) {
+	return p.listAIRunsFor(kind, "", limit)
+}
+
+// aiRunsListFilter builds the WHERE / ORDER / LIMIT tail shared by the current and
+// legacy list queries. actor != "" restricts to that actor's runs plus unowned ones
+// (case-insensitive, matching the per-run access check in handleGetAIRun).
+func aiRunsListFilter(kind, actor string, limit int) (string, []any) {
+	var conds []string
+	var args []any
+	if kind != "" {
+		args = append(args, kind)
+		conds = append(conds, fmt.Sprintf("kind=$%d", len(args)))
+	}
+	if actor != "" {
+		args = append(args, actor)
+		conds = append(conds, fmt.Sprintf("(COALESCE(actor,'')='' OR LOWER(actor)=LOWER($%d))", len(args)))
+	}
+	tail := ""
+	if len(conds) > 0 {
+		tail = " WHERE " + strings.Join(conds, " AND ")
+	}
+	args = append(args, limit)
+	tail += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", len(args))
+	return tail, args
+}
+
+// listAIRunsFor lists the newest runs, optionally restricted to one actor's runs.
+func (p *pgStore) listAIRunsFor(kind, actor string, limit int) ([]AIRun, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
+	tail, args := aiRunsListFilter(kind, actor, limit)
 	q := `
 SELECT id, kind, task, actor, model, input, answer, content_hash, verify_json, COALESCE(meta_json,'null'), ok,
        latency_ms, memory_hits, skill_hits, COALESCE(feedback,''), COALESCE(incident_id,0),
        COALESCE(datasource_id,''), created_at, updated_at
-FROM ai_runs`
-	args := []any{}
-	if kind != "" {
-		q += ` WHERE kind=$1`
-		args = append(args, kind)
-		q += ` ORDER BY created_at DESC LIMIT $2`
-		args = append(args, limit)
-	} else {
-		q += ` ORDER BY created_at DESC LIMIT $1`
-		args = append(args, limit)
-	}
+FROM ai_runs` + tail
 	rows, err := p.db.Query(q, args...)
 	if err != nil {
-		return p.listAIRunsLegacy(kind, limit)
+		return p.listAIRunsLegacy(kind, actor, limit)
 	}
 	defer rows.Close()
 	var out []AIRun
@@ -241,20 +282,13 @@ FROM ai_runs`
 	return out, rows.Err()
 }
 
-func (p *pgStore) listAIRunsLegacy(kind string, limit int) ([]AIRun, error) {
+func (p *pgStore) listAIRunsLegacy(kind, actor string, limit int) ([]AIRun, error) {
+	tail, args := aiRunsListFilter(kind, actor, limit)
 	q := `
 SELECT id, kind, task, actor, model, input, answer, content_hash, verify_json, ok,
        latency_ms, memory_hits, skill_hits, COALESCE(feedback,''), COALESCE(incident_id,0),
        COALESCE(datasource_id,''), created_at, updated_at
-FROM ai_runs`
-	args := []any{}
-	if kind != "" {
-		q += ` WHERE kind=$1 ORDER BY created_at DESC LIMIT $2`
-		args = append(args, kind, limit)
-	} else {
-		q += ` ORDER BY created_at DESC LIMIT $1`
-		args = append(args, limit)
-	}
+FROM ai_runs` + tail
 	rows, err := p.db.Query(q, args...)
 	if err != nil {
 		return nil, err

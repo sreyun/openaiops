@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -37,7 +38,9 @@ import (
 // AIOPS_WEATHER_DEFAULT_IP 可选：仅当出口探测失败时兜底，或云上部署强制指定城市时使用。
 // ---------------------------------------------------------------------------
 
-const weatherUpstream = "https://weather01.market.alicloudapi.com/ip-to-weather"
+// weatherUpstream is a variable only so tests can point it at a local stub.
+var weatherUpstream = "https://weather01.market.alicloudapi.com/ip-to-weather"
+
 const weatherCacheTTL = 20 * time.Minute
 
 type weatherResult struct {
@@ -61,17 +64,107 @@ type weatherResult struct {
 type weatherCacheEntry struct {
 	res weatherResult
 	at  time.Time
+	ttl time.Duration // weatherCacheTTL for results, weatherNegTTL for failed lookups
+	err string        // non-empty: cached failure (reason)
 }
+
+// Cache / quota guards. Each distinct IP costs one paid upstream call, and any
+// logged-in user can name an IP via ?ip=; without bounds the cache grew forever
+// (entries were never evicted, the TTL was only checked on read) and iterating
+// IPs drained the AppCode quota. Failed lookups are cached briefly so a broken
+// upstream or a bad IP is not re-hit on every refresh.
+const (
+	weatherCacheMax       = 1024
+	weatherNegTTL         = 2 * time.Minute
+	weatherOverrideWindow = 10 * time.Minute
+	weatherOverrideMax    = 20 // upstream lookups per user per window for ?ip= overrides
+)
 
 var (
 	weatherMu    sync.Mutex
 	weatherCache = map[string]weatherCacheEntry{}
 	weatherHTTP  = &http.Client{Timeout: 8 * time.Second}
+	// weatherOverrideUse counts upstream lookups triggered by ?ip= per user.
+	weatherOverrideUse = map[string]weatherOverrideBucket{}
 )
+
+type weatherOverrideBucket struct {
+	start time.Time
+	n     int
+}
+
+// weatherCacheGet returns a fresh cache entry for ip. Caller holds weatherMu.
+func weatherCacheGet(ip string, now time.Time) (weatherCacheEntry, bool) {
+	e, ok := weatherCache[ip]
+	if !ok {
+		return weatherCacheEntry{}, false
+	}
+	ttl := e.ttl
+	if ttl <= 0 {
+		ttl = weatherCacheTTL
+	}
+	if now.Sub(e.at) >= ttl {
+		delete(weatherCache, ip)
+		return weatherCacheEntry{}, false
+	}
+	return e, true
+}
+
+// weatherCachePut stores e, evicting expired entries and then the oldest ones so
+// the map never exceeds weatherCacheMax. Caller holds weatherMu.
+func weatherCachePut(ip string, e weatherCacheEntry) {
+	if _, exists := weatherCache[ip]; !exists && len(weatherCache) >= weatherCacheMax {
+		now := time.Now()
+		for k, v := range weatherCache {
+			ttl := v.ttl
+			if ttl <= 0 {
+				ttl = weatherCacheTTL
+			}
+			if now.Sub(v.at) >= ttl {
+				delete(weatherCache, k)
+			}
+		}
+		for len(weatherCache) >= weatherCacheMax {
+			oldestK, oldestAt := "", now.Add(time.Hour)
+			for k, v := range weatherCache {
+				if v.at.Before(oldestAt) {
+					oldestK, oldestAt = k, v.at
+				}
+			}
+			if oldestK == "" {
+				break
+			}
+			delete(weatherCache, oldestK)
+		}
+	}
+	weatherCache[ip] = e
+}
+
+// weatherOverrideAllowed charges one ?ip= upstream lookup to user and reports
+// whether it is within the per-user window budget. Caller holds weatherMu.
+func weatherOverrideAllowed(user string, now time.Time) bool {
+	for k, b := range weatherOverrideUse {
+		if now.Sub(b.start) >= weatherOverrideWindow {
+			delete(weatherOverrideUse, k)
+		}
+	}
+	b := weatherOverrideUse[user]
+	if b.start.IsZero() {
+		b.start = now
+	}
+	if b.n >= weatherOverrideMax {
+		weatherOverrideUse[user] = b
+		return false
+	}
+	b.n++
+	weatherOverrideUse[user] = b
+	return true
+}
 
 // handleWeather returns normalized current weather for the caller's location.
 func (s *Server) handleWeather(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.currentUser(r); !ok {
+	u, ok := s.currentUser(r)
+	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": Tr(r, "auth.unauthorized")})
 		return
 	}
@@ -81,9 +174,17 @@ func (s *Server) handleWeather(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := r.URL.Query().Get("ip") // 允许显式覆盖（调试用）
+	ip := strings.TrimSpace(r.URL.Query().Get("ip")) // 允许显式覆盖（App 传手机公网 IP / 调试）
 	source := "override"
-	if ip == "" {
+	if ip != "" {
+		// 覆盖值必须是一个公网 IP：它会原样拼进上游请求，也只有公网 IP 能定位城市。
+		parsed := net.ParseIP(ip)
+		if parsed == nil || isPrivateOrLoopback(ip) {
+			writeJSON(w, http.StatusOK, weatherResult{OK: false, Reason: "invalid ip override"})
+			return
+		}
+		ip = parsed.String()
+	} else {
 		ip = s.clientIP(r)
 		source = "client"
 	}
@@ -102,25 +203,41 @@ func (s *Server) handleWeather(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 缓存：天气不必秒级刷新，同一 IP 20 分钟内复用，省调用配额。
+	// 缓存：天气不必秒级刷新，同一 IP 20 分钟内复用，省调用配额；失败结果短缓存 2 分钟。
+	now := time.Now()
 	weatherMu.Lock()
-	if e, ok := weatherCache[ip]; ok && time.Since(e.at) < weatherCacheTTL {
+	if e, ok := weatherCacheGet(ip, now); ok {
 		weatherMu.Unlock()
+		if e.err != "" {
+			writeJSON(w, http.StatusOK, weatherResult{OK: false, Reason: e.err})
+			return
+		}
 		res := e.res
 		res.Source = source
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
+	// ?ip= 覆盖触发的上游调用按用户限额：任何登录用户都能指定 IP，不设限就能逐个 IP
+	// 刷光付费配额。
+	if source == "override" && !weatherOverrideAllowed(u.Username, now) {
+		weatherMu.Unlock()
+		writeJSON(w, http.StatusOK, weatherResult{OK: false, Reason: "weather lookup rate limited"})
+		return
+	}
 	weatherMu.Unlock()
 
 	res, err := fetchWeather(appCode, ip)
+	weatherMu.Lock()
+	if err != nil {
+		weatherCachePut(ip, weatherCacheEntry{at: time.Now(), ttl: weatherNegTTL, err: err.Error()})
+	} else {
+		weatherCachePut(ip, weatherCacheEntry{res: res, at: time.Now(), ttl: weatherCacheTTL})
+	}
+	weatherMu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusOK, weatherResult{OK: false, Reason: err.Error()})
 		return
 	}
-	weatherMu.Lock()
-	weatherCache[ip] = weatherCacheEntry{res: res, at: time.Now()}
-	weatherMu.Unlock()
 	res.Source = source
 	writeJSON(w, http.StatusOK, res)
 }
@@ -185,8 +302,8 @@ func serverEgressIP() string {
 }
 
 func probeEgressIP() string {
-	for _, url := range egressProviders {
-		req, err := http.NewRequest("GET", url, nil)
+	for _, provider := range egressProviders {
+		req, err := http.NewRequest("GET", provider, nil)
 		if err != nil {
 			continue
 		}
@@ -211,7 +328,7 @@ func probeEgressIP() string {
 }
 
 func fetchWeather(appCode, ip string) (weatherResult, error) {
-	req, _ := http.NewRequest("GET", weatherUpstream+"?ip="+ip, nil)
+	req, _ := http.NewRequest("GET", weatherUpstream+"?ip="+url.QueryEscape(ip), nil)
 	req.Header.Set("Authorization", "APPCODE "+appCode)
 	resp, err := weatherHTTP.Do(req)
 	if err != nil {

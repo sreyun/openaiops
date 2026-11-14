@@ -343,6 +343,13 @@ func (p *pgStore) cleanupAICallEvents(retainDays int) {
 	_, _ = p.db.Exec(`DELETE FROM ai_feedback_events WHERE ts > 0 AND ts < $1`, cut)
 }
 
+// estimateAICostForModel prices a call at the model that actually served it
+// (ModelPricingJSON per-model override, else the global unit prices).
+func estimateAICostForModel(cfg AIConfig, model string, promptTok, completionTok, approxTok int) float64 {
+	cfg.InputPricePer1M, cfg.OutputPricePer1M = modelUnitPrice(cfg, model)
+	return estimateAICost(cfg, promptTok, completionTok, approxTok)
+}
+
 // estimateAICost returns cost in configured currency for approx completion tokens.
 // When prompt/completion split is unknown, treat ApproxTokens as completion-side
 // (reply-based estimate) and apply output price; optionally blend with input price.

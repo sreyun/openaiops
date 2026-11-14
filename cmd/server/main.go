@@ -441,6 +441,8 @@ func main() {
 	// 平台自身故障归口：把包级 panic 钩子接到这台 Server（见 self_fault.go）。
 	// 必须在拉起任何常驻循环之前装配，否则最早那几次 panic 会漏掉。
 	server.bindPlatformFaultSinks()
+	// 后台 AI 调用（巡检 / 自动诊断 / 历史摘要 / 预测校准 / 周评测 / 晨报）记入同一本 AI 调用账本。
+	server.bindAICallLedger()
 
 	go superviseLoop("alert-notifier", func() { notifier.Run(10 * time.Second) })                         // periodic alert evaluation + dedup push
 	go superviseLoop("checks", func() { server.checks.Run(5 * time.Second) })                             // custom HTTP/TCP synthetic checks

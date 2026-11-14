@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -227,11 +228,89 @@ func (s *Server) handleListAIExperiments(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"experiments": list})
 }
 
+// Limits for A/B experiment definitions. A variant's prompt suffix is appended
+// inside the trusted system prompt of every matching assist call, for every
+// user, so it is size-capped and screened like other injected context.
+const (
+	aiExperimentMaxBody      = 64 << 10
+	aiExperimentMaxVariants  = 10
+	aiExperimentMaxSuffix    = 2048
+	aiExperimentMaxModelName = 128
+	aiExperimentMaxName      = 200
+)
+
+var aiExperimentIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+// validateAIExperiment normalizes exp in place and reports the first problem.
+func validateAIExperiment(exp *aiExperiment) error {
+	exp.ID = strings.TrimSpace(exp.ID)
+	if exp.ID == "" {
+		return fmt.Errorf("id required")
+	}
+	if !aiExperimentIDRe.MatchString(exp.ID) {
+		return fmt.Errorf("实验 ID 只能由字母、数字、点、下划线、连字符组成（1-64 位，字母或数字开头）")
+	}
+	exp.Name = strings.TrimSpace(exp.Name)
+	if exp.Name == "" {
+		exp.Name = exp.ID
+	}
+	if len([]rune(exp.Name)) > aiExperimentMaxName {
+		return fmt.Errorf("实验名称过长（上限 %d 字符）", aiExperimentMaxName)
+	}
+	exp.Task = strings.TrimSpace(exp.Task)
+	if len(exp.Task) > 64 {
+		return fmt.Errorf("task 过长")
+	}
+	if len(exp.Variants) == 0 {
+		exp.Variants = map[string]int{"control": 100}
+	}
+	if len(exp.Variants) > aiExperimentMaxVariants {
+		return fmt.Errorf("变体数量过多（上限 %d）", aiExperimentMaxVariants)
+	}
+	sum := 0
+	for name, pct := range exp.Variants {
+		if !aiExperimentIDRe.MatchString(name) {
+			return fmt.Errorf("变体名 %q 无效（字母、数字、点、下划线、连字符，1-64 位）", name)
+		}
+		if pct < 0 || pct > 100 {
+			return fmt.Errorf("变体 %q 的流量比例须在 0-100 之间", name)
+		}
+		sum += pct
+	}
+	if sum != 100 {
+		return fmt.Errorf("各变体流量比例之和须为 100（当前 %d）", sum)
+	}
+	for v, m := range exp.VariantModels {
+		if _, ok := exp.Variants[v]; !ok {
+			return fmt.Errorf("variant_models 引用了不存在的变体 %q", v)
+		}
+		m = strings.TrimSpace(m)
+		if len(m) > aiExperimentMaxModelName || strings.ContainsAny(m, "\r\n\t\x00") {
+			return fmt.Errorf("变体 %q 的模型名无效", v)
+		}
+		exp.VariantModels[v] = m
+	}
+	for v, suf := range exp.VariantPromptSuffix {
+		if _, ok := exp.Variants[v]; !ok {
+			return fmt.Errorf("variant_prompt_suffix 引用了不存在的变体 %q", v)
+		}
+		suf = strings.TrimSpace(suf)
+		if len(suf) > aiExperimentMaxSuffix {
+			return fmt.Errorf("变体 %q 的提示词后缀过长（上限 %d 字节）", v, aiExperimentMaxSuffix)
+		}
+		// 后缀本就是**指令**（与 AI 设置里的提示词模板同级），写入已收口到管理员，故不套
+		// 不可信围栏；这里只做长度封顶，防止单个实验把每次调用的提示词撑爆。
+		exp.VariantPromptSuffix[v] = suf
+	}
+	return nil
+}
+
 func (s *Server) handleUpsertAIExperiment(w http.ResponseWriter, r *http.Request) {
 	if s.pg == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "pg unavailable"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, aiExperimentMaxBody)
 	var exp aiExperiment
 	if err := json.NewDecoder(r.Body).Decode(&exp); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
@@ -240,16 +319,26 @@ func (s *Server) handleUpsertAIExperiment(w http.ResponseWriter, r *http.Request
 	if id := strings.TrimSpace(r.PathValue("id")); id != "" {
 		exp.ID = id
 	}
-	exp.ID = strings.TrimSpace(exp.ID)
-	if exp.ID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id required"})
+	if err := validateAIExperiment(&exp); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if exp.Name == "" {
-		exp.Name = exp.ID
-	}
-	if len(exp.Variants) == 0 {
-		exp.Variants = map[string]int{"control": 100}
+	// The console form has no prompt-suffix field: an update that omits it keeps the
+	// stored suffixes instead of silently wiping them (the upsert replaces the whole
+	// document). Send an explicit {} to clear them.
+	if prev, ok := s.pg.getAIExperiment(exp.ID); ok {
+		if exp.VariantPromptSuffix == nil && len(prev.VariantPromptSuffix) > 0 {
+			kept := map[string]string{}
+			for v, suf := range prev.VariantPromptSuffix {
+				if _, live := exp.Variants[v]; live {
+					kept[v] = suf
+				}
+			}
+			exp.VariantPromptSuffix = kept
+		}
+		if exp.CreatedAt == 0 {
+			exp.CreatedAt = prev.CreatedAt
+		}
 	}
 	if err := s.pg.upsertAIExperiment(exp); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

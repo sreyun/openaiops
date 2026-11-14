@@ -8,8 +8,26 @@ import (
 	"sync/atomic"
 )
 
-// Per-call usage slots avoid global mutex cross-talk under concurrent AI calls.
+// AI usage slots bind the token usage a provider reports to the logical AI call
+// that books it in the ledger (recordAICallActor), without process-global state
+// that concurrent calls could cross-talk through (串号).
+//
+// There are two levels:
+//
+//   - withAIUsageSlot is opened by whoever books the ledger row (an HTTP handler,
+//     a background job). The SAME ctx must later reach recordAICallActor.
+//   - beginAIUsageCall is opened by every provider request (aiChatVOpts and the
+//     streaming variants). Inside one request the newest usage frame wins (gateways
+//     that stream usage resend the cumulative total on each chunk). When the
+//     request ends, its usage is ADDED to the enclosing slot, so fallback models,
+//     thinking retries, MoA proposals and agent-loop turns accumulate into the one
+//     ledger row that the caller books.
+//
+// Earlier each provider call opened and deleted its own slot, so the usage was
+// gone before the caller could read it: no call was ever booked as "exact" and the
+// cost ledger priced replies only, ignoring the (usually much larger) prompt.
 type aiUsageSlot struct {
+	mu                 sync.Mutex
 	prompt, completion int
 	set                bool
 }
@@ -19,14 +37,9 @@ type aiUsageCtxKey struct{}
 var (
 	aiUsageSeq   uint64
 	aiUsageSlots sync.Map // uint64 -> *aiUsageSlot
-	// legacy fallback for call paths that do not bind a slot
-	aiUsageMu   sync.Mutex
-	aiUsageLast struct {
-		prompt, completion int
-		set                bool
-	}
 )
 
+// withAIUsageSlot opens a ledger-level slot. Pair it with endAIUsageSlot.
 func withAIUsageSlot(ctx context.Context) (context.Context, uint64) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -40,51 +53,83 @@ func endAIUsageSlot(id uint64) {
 	aiUsageSlots.Delete(id)
 }
 
+// aiUsageSlotOf returns the innermost live slot bound to ctx.
+func aiUsageSlotOf(ctx context.Context) *aiUsageSlot {
+	if ctx == nil {
+		return nil
+	}
+	id, ok := ctx.Value(aiUsageCtxKey{}).(uint64)
+	if !ok {
+		return nil
+	}
+	v, ok := aiUsageSlots.Load(id)
+	if !ok {
+		return nil
+	}
+	return v.(*aiUsageSlot)
+}
+
+// beginAIUsageCall binds a slot to ONE provider request and returns the function
+// that closes it, adding the captured usage to the enclosing slot. Without an
+// enclosing slot the usage is dropped: nobody books this call, and guessing an
+// owner is exactly the cross-request mix-up these slots exist to prevent.
+func beginAIUsageCall(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	parent := aiUsageSlotOf(ctx)
+	callCtx, id := withAIUsageSlot(ctx)
+	return callCtx, func() {
+		v, ok := aiUsageSlots.LoadAndDelete(id)
+		if !ok || parent == nil {
+			return
+		}
+		call := v.(*aiUsageSlot)
+		call.mu.Lock()
+		p, c, set := call.prompt, call.completion, call.set
+		call.mu.Unlock()
+		if !set {
+			return
+		}
+		parent.mu.Lock()
+		parent.prompt += p
+		parent.completion += c
+		parent.set = true
+		parent.mu.Unlock()
+	}
+}
+
+// captureAIUsageCtx records the usage reported for the current provider request.
+// The newest report wins within one request (see beginAIUsageCall).
 func captureAIUsageCtx(ctx context.Context, promptTok, completionTok int) {
 	if promptTok <= 0 && completionTok <= 0 {
 		return
 	}
-	if ctx != nil {
-		if id, ok := ctx.Value(aiUsageCtxKey{}).(uint64); ok {
-			if v, ok2 := aiUsageSlots.Load(id); ok2 {
-				slot := v.(*aiUsageSlot)
-				slot.prompt = promptTok
-				slot.completion = completionTok
-				slot.set = true
-				return
-			}
-		}
+	slot := aiUsageSlotOf(ctx)
+	if slot == nil {
+		return
 	}
-	aiUsageMu.Lock()
-	aiUsageLast.prompt = promptTok
-	aiUsageLast.completion = completionTok
-	aiUsageLast.set = true
-	aiUsageMu.Unlock()
+	slot.mu.Lock()
+	slot.prompt = promptTok
+	slot.completion = completionTok
+	slot.set = true
+	slot.mu.Unlock()
 }
 
+// takeCapturedAIUsageCtx reads and resets the usage accumulated in ctx's slot.
 func takeCapturedAIUsageCtx(ctx context.Context) (promptTok, completionTok int, ok bool) {
-	if ctx != nil {
-		if id, ok2 := ctx.Value(aiUsageCtxKey{}).(uint64); ok2 {
-			if v, loaded := aiUsageSlots.Load(id); loaded {
-				slot := v.(*aiUsageSlot)
-				if !slot.set {
-					return 0, 0, false
-				}
-				promptTok, completionTok = slot.prompt, slot.completion
-				slot.set = false
-				slot.prompt, slot.completion = 0, 0
-				return promptTok, completionTok, true
-			}
-		}
-	}
-	aiUsageMu.Lock()
-	defer aiUsageMu.Unlock()
-	if !aiUsageLast.set {
+	slot := aiUsageSlotOf(ctx)
+	if slot == nil {
 		return 0, 0, false
 	}
-	promptTok, completionTok = aiUsageLast.prompt, aiUsageLast.completion
-	aiUsageLast.set = false
-	aiUsageLast.prompt, aiUsageLast.completion = 0, 0
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if !slot.set {
+		return 0, 0, false
+	}
+	promptTok, completionTok = slot.prompt, slot.completion
+	slot.set = false
+	slot.prompt, slot.completion = 0, 0
 	return promptTok, completionTok, true
 }
 

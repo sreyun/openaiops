@@ -542,7 +542,11 @@ func (h *SreyunCore) execDiagnoseIncident(args map[string]any) (string, error) {
 		return capabilityJSON(capabilityResult{OK: false, Error: "AI 未配置或未启用"}), nil
 	}
 	sys := h.s.buildIncidentDiagnosisPrompt(inc)
-	liveExtra, _ := h.s.gatherLiveDiagnoseEvidence(inc)
+	var canHost func(string) bool
+	if actor := scopeActorFromArgs(args); actor != "" {
+		canHost = func(hostID string) bool { return h.actorCanAccessHost(actor, hostID) }
+	}
+	liveExtra, _ := h.s.gatherLiveDiagnoseEvidence(inc, canHost)
 	sys += liveExtra
 	ragQuery := strings.TrimSpace(inc.Title + " " + inc.Type + " " + inc.Hostname)
 	memText, _, _, _ := h.s.retrieveMemoryWithCitations("diagnosis", ragQuery, 6)
@@ -688,8 +692,15 @@ func (s *Server) runAssistTaskSyncAs(ctx context.Context, task, actor, userMsg, 
 	if opts.Timeout <= 0 {
 		opts.Timeout = 90 * time.Second
 	}
+	if gErr := checkAICostGuardrail(cfg, msgs); gErr != nil {
+		return "", gErr
+	}
 	callCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
+	// 本次 assist 自己的用量槽位（含 thinking 重试与 fallback 的累加）：即便调用方 ctx 已带着
+	// 上层会话的槽位，这里的 token 也只记在下面这条 task 记录上，不串到别人的账里。
+	callCtx, usageSlot := withAIUsageSlot(callCtx)
+	defer endAIUsageSlot(usageSlot)
 	start := time.Now()
 	usedModel := cfg.Model
 	reply, _, err := aiChatVOpts(callCtx, cfg, msgs, nil, nil, opts)
