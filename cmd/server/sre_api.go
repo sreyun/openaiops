@@ -809,30 +809,7 @@ func (s *Server) handleListRemediationRules(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, s.cfg.RemediationRules())
 }
 
-// remediationRulesWritableBy rejects rule create / update / delete for
-// host-scoped accounts.
-//
-// A rule matches alerts from every host (empty MatchCategory = any) and
-// remediationManager.launch runs its playbook directly on the alerting host,
-// whatever the steps' targets say — auto-run without approval for read-only /
-// low-risk playbooks. A folder- or tag-scoped operator could therefore have
-// playbooks executed on hosts outside its scope (requirePlaybookTargetsAccess
-// stops exactly this for scheduled playbooks), or overwrite / delete another
-// team's rule by ID. Rules are fleet-wide objects with no owner scope, so like
-// global change windows and alert governance they are managed by unrestricted
-// accounts only.
-func (s *Server) remediationRulesWritableBy(w http.ResponseWriter, r *http.Request) bool {
-	if s.requestHostScope(r) != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "主机范围授权账号不能配置自动修复规则（规则作用于全平台告警，会在范围外主机上执行剧本）"})
-		return false
-	}
-	return true
-}
-
 func (s *Server) handleUpsertRemediationRule(w http.ResponseWriter, r *http.Request) {
-	if !s.remediationRulesWritableBy(w, r) {
-		return
-	}
 	var rule RemediationRule
 	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
@@ -863,10 +840,11 @@ func (s *Server) handleUpsertRemediationRule(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleDeleteRemediationRule(w http.ResponseWriter, r *http.Request) {
-	if !s.remediationRulesWritableBy(w, r) {
+	id := r.PathValue("id")
+	if prev, ok := s.findRemediationRule(id); ok && !s.requireRemediationRuleAccess(w, r, prev) {
 		return
 	}
-	_ = s.cfg.DeleteRemediationRule(r.PathValue("id"))
+	_ = s.cfg.DeleteRemediationRule(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -886,9 +864,14 @@ func (s *Server) findRemediationRule(id string) (RemediationRule, bool) {
 
 // requireRemediationRuleAccess gates remediation rule writes for host-scoped
 // operators. A rule matches alerts on ANY host, and the remediation runs its
-// playbook (and rollback playbook) wherever those playbooks target — so both must
-// target only hosts inside the caller's scope (no "all", no foreign hosts).
-// Unrestricted users and admins pass; a missing playbook cannot run anything.
+// playbook (and rollback playbook) only on hosts those playbooks target
+// (remediationManager.inTargets) — so both must target only hosts inside the
+// caller's scope (no "all", no foreign hosts). The same check on the rule being
+// replaced / deleted keeps a scoped account off other teams' rules.
+//
+// A referenced playbook that does not exist (yet) fails closed for scoped
+// accounts: its scope cannot be proven, and a playbook created later under that
+// ID would start running wherever it targets. Unrestricted users and admins pass.
 func (s *Server) requireRemediationRuleAccess(w http.ResponseWriter, r *http.Request, rule RemediationRule) bool {
 	u, ok := s.currentUser(r)
 	if !ok {
@@ -902,7 +885,12 @@ func (s *Server) requireRemediationRuleAccess(w http.ResponseWriter, r *http.Req
 		if strings.TrimSpace(pid) == "" {
 			continue
 		}
-		if pb, found := s.playbooks.Get(pid); found && !s.requirePlaybookTargetsAccess(w, r, pb) {
+		pb, found := s.playbooks.Get(pid)
+		if !found {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "主机范围授权账号只能为授权范围内的已有剧本配置自动修复规则"})
+			return false
+		}
+		if !s.requirePlaybookTargetsAccess(w, r, pb) {
 			return false
 		}
 	}

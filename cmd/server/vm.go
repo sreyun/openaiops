@@ -1466,8 +1466,8 @@ func (v *vmWriter) queryHistoryExportNames(hostID string, from, to int64, names 
 }
 
 func (v *vmWriter) queryHistoryRangeNames(hostID string, from, to, step int64, names []string) ([]shared.Sample, bool) {
-	expr := hostHistoryRangeExprNames(hostID, names)
-	series, ok := v.vmQueryRangeSeries(expr, from, to, step)
+	// 粗粒度 step 下负载类 GPU 指标取桶内峰值，见 gpu_history_peak.go。
+	series, ok := v.queryHistorySeries(hostID, from, to, step, names)
 	if !ok || len(series) == 0 {
 		return nil, false
 	}

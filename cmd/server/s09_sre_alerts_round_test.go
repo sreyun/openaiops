@@ -123,7 +123,8 @@ func TestS09AssignIncidentRequiresScope(t *testing.T) {
 	}
 }
 
-// ---- r1-5: remediation rules are fleet-wide: scoped accounts cannot write them ----
+// ---- r1-5: scoped accounts cannot write rules whose playbooks they cannot prove
+// in scope (here: playbooks that do not exist), nor overwrite / delete such rules ----
 
 func TestS09RemediationRuleScopedForbidden(t *testing.T) {
 	e := s09Fixture(t)
