@@ -280,10 +280,10 @@ func agentOwnSecretPath(norm string) bool {
 					return true
 				}
 			}
-			// 兜底：即使拿不到自身路径，默认安装目录也必须挡住。
-			// "/aiops/" 覆盖 /etc/aiops/config.yaml 这类显式 --config 布局（见 unit_heal）。
-			if strings.Contains(norm, "/aiops-agent/") || strings.Contains(norm, "/.aiops-agent/") ||
-				strings.Contains(norm, "/aiops/") {
+			// 兜底：即使拿不到自身路径，凡路径里带 aiops 的安装/配置目录也必须挡住——
+			// 覆盖 /opt/aiops-agent、~/.aiops-agent、/etc/aiops/config.yaml（显式 --config，
+			// 见 unit_heal）、Windows 默认 "AIOps Agent" 以及自定义 AIOPS_DIR。
+			if strings.Contains(norm, "aiops") {
 				return true
 			}
 		}
