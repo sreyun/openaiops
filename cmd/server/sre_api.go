@@ -1373,8 +1373,11 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 	var batch shared.LogBatch
 	if r.Header.Get("X-Log-Enc") != "" {
 		// 加密上报：按上报指纹重新派生日志密钥 → AES-256-GCM 解密 + gzip 解压
-		key := deriveLogKey(agentFP(r))
-		if key == nil {
+		// Current master key first, then previous ones: an agent keeps sealing with
+		// the key it was handed at registration until it re-registers, so after a
+		// key rotation only the previous-key derivation opens its batches.
+		keys := deriveLogKeyCandidates(agentFP(r))
+		if len(keys) == 0 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "服务端未启用日志加密（未配置 AIOPS_SECRET_KEY）"})
 			return
 		}
@@ -1383,7 +1386,13 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 			return
 		}
-		plain, err := openLog(key, raw)
+		var plain []byte
+		err = fmt.Errorf("no log key")
+		for _, key := range keys {
+			if plain, err = openLog(key, raw); err == nil {
+				break
+			}
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "日志解密失败"})
 			return

@@ -133,6 +133,28 @@ func (n *Notifier) ResetState() {
 // Trigger runs one evaluation immediately (used right after a config save).
 func (n *Notifier) Trigger() { n.tick() }
 
+// alertEmailsForHost returns the e-mail recipients allowed to see an alert on
+// hostID under host-scope RBAC — the same rule filterAlertsForUser applies in
+// the UI (host-less alerts are visible to everyone). Mailing every user leaked
+// out-of-scope hosts' alerts to scoped accounts.
+func (n *Notifier) alertEmailsForHost(hostID string) []string {
+	return n.cfg.AlertEmailsFor(func(u AccountConfig) bool {
+		if hostID == "" {
+			return true
+		}
+		return hostAccessCheck(n.cfg, n.store, u)(hostID)
+	})
+}
+
+// broadcastEmails returns recipients for free-form operational broadcasts
+// (on-call pages, pipeline failures, approvals) that carry no host scope: only
+// unrestricted accounts and admins, since the text may concern any host.
+func (n *Notifier) broadcastEmails() []string {
+	return n.cfg.AlertEmailsFor(func(u AccountConfig) bool {
+		return !u.hostScopeRestricted() || roleRank(u.Role) >= roleRank(RoleAdmin)
+	})
+}
+
 // PushAdhoc sends a free-form notification to selected channels (empty = all enabled).
 func (n *Notifier) PushAdhoc(level, title, body string, channels []string) {
 	if n == nil || n.cfg == nil {
@@ -156,7 +178,7 @@ func (n *Notifier) PushAdhoc(level, title, body string, channels []string) {
 		_ = n.sendDingtalk(cfg.Dingtalk, text)
 	}
 	if use("email") && cfg.SMTP.Enabled && cfg.SMTP.Host != "" {
-		for _, to := range n.cfg.AlertEmails() {
+		for _, to := range n.broadcastEmails() {
 			_ = sendEmail(cfg.SMTP, to, "["+level+"] "+title, "<pre>"+strings.ReplaceAll(text, "<", "&lt;")+"</pre>")
 		}
 	}
@@ -457,7 +479,7 @@ func (n *Notifier) pushChannels(cfg ServerConfig, a Alert, firing bool) {
 	if send("email") && cfg.SMTP.Enabled && cfg.SMTP.Host != "" {
 		html := alertEmailHTML(a, firing)
 		okAny := false
-		for _, to := range n.cfg.AlertEmails() {
+		for _, to := range n.alertEmailsForHost(a.HostID) {
 			if err := sendEmail(cfg.SMTP, to, Tz("notify.alert_subject", a.Hostname), html); err != nil {
 				slog.Error(Tz("notify.email_failed"), "err", err)
 				noteChannelFailure("email", err)

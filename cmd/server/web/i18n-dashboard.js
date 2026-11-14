@@ -2496,6 +2496,7 @@
   "profile.display_name": "显示名称",
   "profile.email": "邮箱",
   "profile.phone": "手机号",
+  "profile.current_password_contact": "当前密码（修改邮箱或手机号时必填）",
   "profile.change_password": "修改密码",
   "profile.old_password": "原密码",
   "profile.new_password": "新密码（≥8位·含大小写+数字+特殊字符）",

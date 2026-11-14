@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"net"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,46 +45,76 @@ func sendEmail(cfg SMTPConfig, to, subject, htmlBody string) error {
 		mimeEncode(fromName), from, to, mimeEncode(subject))
 	msg := []byte(headers + htmlBody)
 
-	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	auth := smtp.PlainAuth("", cfg.Username, cfg.Password, cfg.Host)
 
+	// Bounded dial + one overall I/O deadline for the whole SMTP conversation.
+	// tls.Dial / smtp.SendMail have neither, so a server that accepts TCP but
+	// never speaks (classic: port 465 with use_tls=false waiting for a greeting)
+	// blocked forever — stalling the single alert-push goroutine (every channel,
+	// not just e-mail) and piling up goroutines on the public recovery endpoints.
+	dialer := &net.Dialer{Timeout: smtpDialTimeout}
+	var conn net.Conn
+	var err error
 	if cfg.UseTLS {
 		// Implicit TLS — dial a TLS connection then run SMTP over it (port 465).
-		tlsCfg := &tls.Config{ServerName: cfg.Host}
-		conn, err := tls.Dial("tcp", addr, tlsCfg)
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: cfg.Host})
 		if err != nil {
 			return fmt.Errorf("%s", Tz("email.tls_failed", err))
 		}
-		defer conn.Close()
-		c, err := smtp.NewClient(conn, cfg.Host)
+	} else {
+		conn, err = dialer.Dial("tcp", addr)
 		if err != nil {
-			return fmt.Errorf("%s", Tz("email.smtp_handshake_failed", err))
+			return err
 		}
-		defer c.Close()
-		if err = c.Auth(auth); err != nil {
-			return fmt.Errorf("%s", Tz("email.smtp_auth_failed", err))
-		}
-		if err = c.Mail(from); err != nil {
-			return fmt.Errorf("%s", Tz("email.sender_error", err))
-		}
-		if err = c.Rcpt(to); err != nil {
-			return fmt.Errorf("%s", Tz("email.recipient_error", err))
-		}
-		w, err := c.Data()
-		if err != nil {
-			return fmt.Errorf("%s", Tz("email.data_error", err))
-		}
-		if _, err = w.Write(msg); err != nil {
-			return fmt.Errorf("%s", Tz("email.write_error", err))
-		}
-		if err = w.Close(); err != nil {
-			return fmt.Errorf("%s", Tz("email.send_error", err))
-		}
-		return nil
 	}
-	// STARTTLS or plain — use smtp.SendMail which handles STARTTLS upgrade.
-	return smtp.SendMail(addr, auth, from, []string{to}, msg)
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(smtpSessionTimeout)) // also covers the STARTTLS-wrapped stream
+	c, err := smtp.NewClient(conn, cfg.Host)
+	if err != nil {
+		return fmt.Errorf("%s", Tz("email.smtp_handshake_failed", err))
+	}
+	defer c.Close()
+	if !cfg.UseTLS {
+		// STARTTLS when offered (what smtp.SendMail did); PlainAuth still refuses
+		// to send credentials over an unencrypted non-localhost connection.
+		if ok, _ := c.Extension("STARTTLS"); ok {
+			if err = c.StartTLS(&tls.Config{ServerName: cfg.Host}); err != nil {
+				return err
+			}
+		}
+		if ok, _ := c.Extension("AUTH"); !ok {
+			return fmt.Errorf("smtp: server doesn't support AUTH")
+		}
+	}
+	if err = c.Auth(auth); err != nil {
+		return fmt.Errorf("%s", Tz("email.smtp_auth_failed", err))
+	}
+	if err = c.Mail(from); err != nil {
+		return fmt.Errorf("%s", Tz("email.sender_error", err))
+	}
+	if err = c.Rcpt(to); err != nil {
+		return fmt.Errorf("%s", Tz("email.recipient_error", err))
+	}
+	w, err := c.Data()
+	if err != nil {
+		return fmt.Errorf("%s", Tz("email.data_error", err))
+	}
+	if _, err = w.Write(msg); err != nil {
+		return fmt.Errorf("%s", Tz("email.write_error", err))
+	}
+	if err = w.Close(); err != nil {
+		return fmt.Errorf("%s", Tz("email.send_error", err))
+	}
+	_ = c.Quit()
+	return nil
 }
+
+// Variables (not constants) only so tests can shorten them.
+var (
+	smtpDialTimeout    = 10 * time.Second
+	smtpSessionTimeout = 60 * time.Second
+)
 
 // mimeEncode encodes a header value as an RFC 2047 UTF-8 encoded-word when it
 // contains non-ASCII characters. Keeps the header valid for Chinese text.
@@ -109,6 +141,7 @@ type emailCode struct {
 	purpose       string // "mfa_unbind" | "reset_password" | "recover_username" | "recover_password"
 	email         string
 	attempts      int  // wrong-guess counter; the code is voided after too many tries
+	mfaAttempts   int  // wrong TOTP tries against this verified code (separate budget)
 	emailVerified bool // true = email code was verified but MFA (TOTP) step is still pending
 }
 
@@ -227,8 +260,8 @@ func (em *emailManager) recordSecondFactorFailure(email, purpose string) {
 	if !ok || entry.purpose != purpose || !entry.emailVerified {
 		return
 	}
-	entry.attempts++
-	if entry.attempts >= 5 {
+	entry.mfaAttempts++
+	if entry.mfaAttempts >= 5 {
 		delete(em.codes, email)
 		return
 	}
@@ -290,8 +323,11 @@ func (em *emailManager) markCodeVerified(email, purpose, code string) string {
 		em.codes[email] = entry
 		return ""
 	}
+	// Do NOT reset any counter here: re-submitting the (known) correct email code
+	// used to zero the counter that recordSecondFactorFailure relies on, giving a
+	// mailbox holder unlimited TOTP guesses. The TOTP step has its own budget
+	// (mfaAttempts) that only a fresh code resets.
 	entry.emailVerified = true
-	entry.attempts = 0 // reset attempts counter for the MFA step
 	em.codes[email] = entry
 	return entry.email
 }

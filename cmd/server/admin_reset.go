@@ -35,11 +35,22 @@ const (
 // resetToken holds the ephemeral token for the local HTTP API flow.
 var resetToken string
 
+// openConfigStoreForCLI loads the config for the offline recovery commands with
+// the SAME key material as the server: the rotated-key store must be applied to
+// the environment before NewConfigStore decrypts. These commands used to return
+// from main() before initSecretKeyStoreFromEnv ran, so after any key rotation
+// they decrypted nothing and their save wrote the config back without its
+// secrets.
+func openConfigStoreForCLI(cfgPath string) (*ConfigStore, error) {
+	initSecretKeyStoreFromEnv()
+	return NewConfigStore(cfgPath, pgFromEnv())
+}
+
 // runResetAdmin is called from main() when -reset-admin is set.
 // It reads the server config, resets the first admin's password, prints the
 // new password to stdout, and exits the process.
 func runResetAdmin(cfgPath string) {
-	cfg, err := NewConfigStore(cfgPath, pgFromEnv())
+	cfg, err := openConfigStoreForCLI(cfgPath)
 	if err != nil {
 		log.Fatalf("Failed to load config %q: %v", cfgPath, err)
 	}
@@ -66,7 +77,7 @@ func runResetAdmin(cfgPath string) {
 // operators locked out by a lost/desynced authenticator can sign in with
 // password only, then re-enroll 2FA from the profile page.
 func runResetAdminMFA(cfgPath, username string) {
-	cfg, err := NewConfigStore(cfgPath, pgFromEnv())
+	cfg, err := openConfigStoreForCLI(cfgPath)
 	if err != nil {
 		log.Fatalf("Failed to load config %q: %v", cfgPath, err)
 	}
@@ -100,7 +111,7 @@ func runResetAdminAPI(cfgPath, listenAddr string) {
 	} else {
 		listenAddr = "127.0.0.1:9999"
 	}
-	cfg, err := NewConfigStore(cfgPath, pgFromEnv())
+	cfg, err := openConfigStoreForCLI(cfgPath)
 	if err != nil {
 		log.Fatalf("Failed to load config %q: %v", cfgPath, err)
 	}

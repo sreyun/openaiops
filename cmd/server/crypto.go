@@ -59,13 +59,28 @@ func encryptSecret(plain string) string {
 }
 
 // decryptSecret reverses encryptSecret. Supports enc:v2 (multi-key) and legacy enc:v1.
+// Undecryptable ciphertext yields "" (callers treat the credential as unset).
 func decryptSecret(v string) string {
+	pt, _ := decryptSecretOK(v)
+	return pt
+}
+
+// decryptSecretOK is decryptSecret that also reports whether v could be
+// recovered: false means v is enc:v1/enc:v2 ciphertext that none of the loaded
+// keys opens (wrong / missing AIOPS_SECRET_KEY, lost key store, corruption).
+// Plaintext and "" pass through with ok=true.
+func decryptSecretOK(v string) (string, bool) {
 	if pt, handled := decryptSecretV2(v); handled {
-		return pt
+		return pt, pt != ""
 	}
 	if !strings.HasPrefix(v, secretEncPrefix) {
-		return v
+		return v, true
 	}
+	pt := decryptSecretV1(v)
+	return pt, pt != ""
+}
+
+func decryptSecretV1(v string) string {
 	key := loadSecretKey()
 	if key == nil {
 		// try previous keys for v1 blobs
@@ -114,7 +129,10 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 // 日志走明文（向后兼容 / 调试）。
 
 func deriveLogKey(fingerprint string) []byte {
-	master := loadSecretKey()
+	return deriveLogKeyFrom(loadSecretKey(), fingerprint)
+}
+
+func deriveLogKeyFrom(master []byte, fingerprint string) []byte {
 	if master == nil || strings.TrimSpace(fingerprint) == "" {
 		return nil
 	}
@@ -123,6 +141,31 @@ func deriveLogKey(fingerprint string) []byte {
 	buf = append(buf, []byte(":logenc:v1:"+fingerprint)...)
 	sum := sha256.Sum256(buf)
 	return sum[:]
+}
+
+// deriveLogKeyCandidates returns the log key for fingerprint under the current
+// master key first, then under every previous key still loaded for decryption.
+// Agents receive their log key only at registration, so after a master-key
+// rotation they keep sealing with the key derived from the OLD master until
+// they re-register; trying the previous keys keeps their log ingest working
+// instead of silently dropping every batch fleet-wide.
+func deriveLogKeyCandidates(fingerprint string) [][]byte {
+	if strings.TrimSpace(fingerprint) == "" {
+		return nil
+	}
+	var out [][]byte
+	seen := map[string]bool{}
+	add := func(master []byte) {
+		if k := deriveLogKeyFrom(master, fingerprint); k != nil && !seen[string(k)] {
+			seen[string(k)] = true
+			out = append(out, k)
+		}
+	}
+	add(loadSecretKey())
+	for _, e := range loadAllSecretKeys() {
+		add(e.Key)
+	}
+	return out
 }
 
 // sealLog: gzip 压缩明文后 AES-256-GCM 加密，返回 nonce||ciphertext。
@@ -222,11 +265,36 @@ func encryptConfigSecrets(c *ServerConfig) {
 	}
 	c.Backup.Remote.SecretKey = encryptSecret(c.Backup.Remote.SecretKey)
 	c.Backup.Remote.AccessKey = encryptSecret(c.Backup.Remote.AccessKey)
+	// Cloud SMS / voice-call AK/SK (can send billable messages) and the speech
+	// API key were the only reversible credentials left in plaintext at rest.
+	c.SMS.SecretKey = encryptSecret(c.SMS.SecretKey)
+	c.VoiceCall.SecretKey = encryptSecret(c.VoiceCall.SecretKey)
+	c.AI.SpeechAPIKey = encryptSecret(c.AI.SpeechAPIKey)
 }
 
 // decryptConfigSecrets reverses encryptConfigSecrets, restoring plaintext in the
-// in-memory config after load.
-func decryptConfigSecrets(c *ServerConfig) {
+// in-memory config after load. It returns how many fields could NOT be
+// decrypted.
+//
+// Fail-safe for undecryptable fields: the original ciphertext is kept in memory
+// instead of becoming "". encryptSecret passes enc:v1/enc:v2 values through
+// unchanged, so the next save writes the SAME ciphertext back. Before, a missing
+// or mistyped AIOPS_SECRET_KEY (or a CLI reset run before the key store was
+// loaded) turned every secret into "" and the very next save permanently
+// replaced the ciphertext with empty strings — MFA seeds, SMTP/AI/SSO keys, K8s
+// tokens, DB passwords all gone. Keeping the ciphertext means restoring the
+// right key and restarting recovers everything. A ciphertext value is unusable
+// as a credential exactly like "" was (TOTP/base32, auth headers, etc. fail).
+func decryptConfigSecrets(c *ServerConfig) int {
+	failed := 0
+	decryptSecret := func(v string) string {
+		pt, ok := decryptSecretOK(v)
+		if !ok {
+			failed++
+			return v
+		}
+		return pt
+	}
 	c.SMTP.Password = decryptSecret(c.SMTP.Password)
 	c.AI.APIKey = decryptSecret(c.AI.APIKey)
 	c.AI.EmbedAPIKey = decryptSecret(c.AI.EmbedAPIKey)
@@ -275,4 +343,8 @@ func decryptConfigSecrets(c *ServerConfig) {
 	}
 	c.Backup.Remote.SecretKey = decryptSecret(c.Backup.Remote.SecretKey)
 	c.Backup.Remote.AccessKey = decryptSecret(c.Backup.Remote.AccessKey)
+	c.SMS.SecretKey = decryptSecret(c.SMS.SecretKey)
+	c.VoiceCall.SecretKey = decryptSecret(c.VoiceCall.SecretKey)
+	c.AI.SpeechAPIKey = decryptSecret(c.AI.SpeechAPIKey)
+	return failed
 }

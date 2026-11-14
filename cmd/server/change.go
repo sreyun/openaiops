@@ -197,6 +197,25 @@ func (m *changeManager) Import(list []ChangeRecord) {
 	}
 }
 
+// RenameActor rewrites author / approver usernames after an account rename.
+// changeSoDAllows compares usernames, so without this an operator could create
+// a change, rename themselves via /profile and then approve their own change.
+func (m *changeManager) RenameActor(oldName, newName string) {
+	if m == nil || oldName == "" || newName == "" || oldName == newName {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.records {
+		if m.records[i].Author == oldName {
+			m.records[i].Author = newName
+		}
+		if m.records[i].Approver == oldName {
+			m.records[i].Approver = newName
+		}
+	}
+}
+
 func (m *changeManager) List() []ChangeRecord {
 	m.mu.Lock()
 	defer m.mu.Unlock()

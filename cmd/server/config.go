@@ -756,7 +756,15 @@ func NewConfigStore(path string, pg *pgStore) (*ConfigStore, error) {
 	}
 	// Decrypt any at-rest-encrypted secrets into plaintext for in-memory use
 	// (no-op for plaintext / legacy values, or when no master key is set).
-	decryptConfigSecrets(&cs.cfg)
+	// Undecryptable values keep their ciphertext, so saves cannot destroy them.
+	if n := decryptConfigSecrets(&cs.cfg); n > 0 {
+		ids := make([]string, 0, 4)
+		for _, k := range loadAllSecretKeys() {
+			ids = append(ids, k.ID)
+		}
+		slog.Error("配置中有加密字段无法用当前密钥解密：已原样保留密文（不会被覆盖），相关凭据在恢复正确的 AIOPS_SECRET_KEY / 密钥库并重启前不可用",
+			"fields", n, "loaded_key_ids", strings.Join(ids, ","), "key_store", secretKeyStorePath())
+	}
 	dirty := false
 	// Legacy configs omit agent_auto_update (JSON false zero-value). Treat absent
 	// key as the new fleet default (enabled); keep explicit false intact.

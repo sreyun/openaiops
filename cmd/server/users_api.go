@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 // ---- user management (admin-only; enforced by routeAllowed) ----
@@ -76,7 +77,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "user.invalid_username_format")})
 		return
 	}
-	if !validatePasswordStrength(strings.TrimSpace(req.Password)) {
+	if !validatePasswordStrength(req.Password) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.password_policy")})
 		return
 	}
@@ -89,7 +90,16 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "user.invalid_email")})
 		return
 	}
-	if err := s.cfg.CreateUser(uname, req.Password, strings.TrimSpace(req.DisplayName), email, req.Role); err != nil {
+	display := strings.TrimSpace(req.DisplayName)
+	if utf8.RuneCountInString(display) > maxProfileDisplayNameRunes {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "user.display_name_too_long", maxProfileDisplayNameRunes)})
+		return
+	}
+	if s.cfg.emailUsedByOther(email, uname) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": Tr(r, "user.email_in_use")})
+		return
+	}
+	if err := s.cfg.CreateUser(uname, req.Password, display, email, req.Role); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -121,7 +131,19 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "user.invalid_email")})
 		return
 	}
-	if err := s.cfg.UpdateUserMeta(username, strings.TrimSpace(req.DisplayName), email, req.Role); err != nil {
+	display := strings.TrimSpace(req.DisplayName)
+	cur, _ := s.cfg.UserByName(username)
+	// Length cap for new values only, so an older over-long name does not block
+	// an unrelated role / scope edit.
+	if utf8.RuneCountInString(display) > maxProfileDisplayNameRunes && display != strings.TrimSpace(cur.DisplayName) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "user.display_name_too_long", maxProfileDisplayNameRunes)})
+		return
+	}
+	if !strings.EqualFold(email, strings.TrimSpace(cur.Email)) && s.cfg.emailUsedByOther(email, username) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": Tr(r, "user.email_in_use")})
+		return
+	}
+	if err := s.cfg.UpdateUserMeta(username, display, email, req.Role); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -156,7 +178,7 @@ func (s *Server) handleResetUserPassword(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
-	if !validatePasswordStrength(strings.TrimSpace(req.Password)) {
+	if !validatePasswordStrength(req.Password) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.password_policy")})
 		return
 	}

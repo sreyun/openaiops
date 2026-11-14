@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ============================================================================
@@ -554,18 +555,102 @@ func generateRandomPassword() string {
 }
 
 // AlertEmails returns the deduplicated non-empty emails of all users — the
-// recipients for alert / test notifications.
+// recipients for content-free notifications such as the channel test mail.
+// Alert / broadcast mails must use AlertEmailsFor with a host-scope filter.
 func (cs *ConfigStore) AlertEmails() []string {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	return cs.AlertEmailsFor(nil)
+}
+
+// AlertEmailsFor returns the deduplicated non-empty emails of the users for
+// which include reports true (nil = every user). include runs WITHOUT cs.mu
+// held, so it may call back into the ConfigStore (host-scope checks do).
+func (cs *ConfigStore) AlertEmailsFor(include func(AccountConfig) bool) []string {
+	users := cs.UsersList()
 	var out []string
 	seen := map[string]bool{}
-	for _, u := range cs.cfg.Users {
+	for _, u := range users {
 		e := strings.TrimSpace(u.Email)
-		if e != "" && !seen[strings.ToLower(e)] {
-			seen[strings.ToLower(e)] = true
-			out = append(out, e)
+		if e == "" || seen[strings.ToLower(e)] {
+			continue
 		}
+		if include != nil && !include(u) {
+			continue
+		}
+		seen[strings.ToLower(e)] = true
+		out = append(out, e)
 	}
 	return out
+}
+
+// ---- self-service profile field limits ----
+
+const (
+	maxProfileDisplayNameRunes = 64
+	maxProfilePhoneLen         = 20
+	maxProfileBodyBytes        = 16 << 10
+)
+
+// clampProfileDisplayName trims s and cuts it to maxProfileDisplayNameRunes
+// (used for IdP-supplied names, which must not be rejected outright).
+func clampProfileDisplayName(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) <= maxProfileDisplayNameRunes {
+		return s
+	}
+	r := []rune(s)
+	return strings.TrimSpace(string(r[:maxProfileDisplayNameRunes]))
+}
+
+// validProfilePhone accepts an optional leading '+', digits, spaces and dashes
+// (at least 5 digits, at most maxProfilePhoneLen characters).
+func validProfilePhone(p string) bool {
+	if p == "" || len(p) > maxProfilePhoneLen {
+		return false
+	}
+	digits := 0
+	for i, c := range p {
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '+' && i == 0:
+		case c == ' ' || c == '-':
+		default:
+			return false
+		}
+	}
+	return digits >= 5
+}
+
+// emailUsedByOther reports whether another account already uses email
+// (case-insensitive). Email is a recovery identifier resolved by UserByEmail.
+func (cs *ConfigStore) emailUsedByOther(email, username string) bool {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return false
+	}
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	for _, u := range cs.cfg.Users {
+		if u.Username != username && strings.EqualFold(strings.TrimSpace(u.Email), email) {
+			return true
+		}
+	}
+	return false
+}
+
+// phoneUsedByOther reports whether another account already uses phone (phone
+// login / SMS login resolve the FIRST account with that number).
+func (cs *ConfigStore) phoneUsedByOther(phone, username string) bool {
+	phone = strings.TrimSpace(phone)
+	if phone == "" {
+		return false
+	}
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	for _, u := range cs.cfg.Users {
+		if u.Username != username && strings.TrimSpace(u.Phone) == phone {
+			return true
+		}
+	}
+	return false
 }

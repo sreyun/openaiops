@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -21,6 +20,30 @@ import (
 //  4. POST /account/reset-password      — reset_token + new_password
 // -----------------------------------------------------------------------
 
+// recoveryThrottleKey namespaces the per-address failed-code counter.
+func recoveryThrottleKey(email string) string {
+	return "recover:" + strings.ToLower(strings.TrimSpace(email))
+}
+
+// recoveryAttemptAllowed gates every public recovery-code check on a
+// per-address and per-IP failure window. The per-code cap (5 tries) alone was
+// reset by every reissue — one per 60s for any known address — so an anonymous
+// caller got ~7,200 guesses a day at a 6-digit code. This counter survives
+// reissues. It is keyed by the SUBMITTED address and counts unknown addresses
+// too, so a 429 says nothing about whether an account exists.
+func (s *Server) recoveryAttemptAllowed(w http.ResponseWriter, r *http.Request, email string) bool {
+	if s.auth.loginAccountAllowed(recoveryThrottleKey(email)) && s.auth.loginAllowed(s.clientIP(r)) {
+		return true
+	}
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": Tr(r, "auth.too_many_attempts")})
+	return false
+}
+
+func (s *Server) recoveryAttemptFailed(r *http.Request, email string) {
+	s.auth.loginAccountFailed(recoveryThrottleKey(email))
+	s.auth.loginFailed(s.clientIP(r))
+}
+
 // handleRecoverSendCode sends a 6-digit verification code to the given email
 // address. The purpose distinguishes username recovery from password reset.
 // The response is always the same regardless of whether the email exists, to
@@ -30,7 +53,7 @@ func (s *Server) handleRecoverSendCode(w http.ResponseWriter, r *http.Request) {
 		Email   string `json:"email"`
 		Purpose string `json:"purpose"` // "recover_username" | "recover_password"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
@@ -102,7 +125,7 @@ func (s *Server) handleRecoverVerify(w http.ResponseWriter, r *http.Request) {
 		Code    string `json:"code"`
 		Purpose string `json:"purpose"` // "recover_username" | "recover_password"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
@@ -116,14 +139,19 @@ func (s *Server) handleRecoverVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.invalid_purpose")})
 		return
 	}
+	if !s.recoveryAttemptAllowed(w, r, req.Email) {
+		return
+	}
 	user, found := s.cfg.UserByEmail(req.Email)
 	if !found {
+		s.recoveryAttemptFailed(r, req.Email)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.code_invalid")})
 		return
 	}
 	// Mark the code as verified (email step passed) without consuming it.
 	// This allows the MFA second-factor step to consume it later if needed.
 	if verifiedEmail := s.emailMgr.markCodeVerified(user.Email, req.Purpose, req.Code); verifiedEmail == "" {
+		s.recoveryAttemptFailed(r, req.Email)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.code_invalid")})
 		return
 	}
@@ -150,7 +178,7 @@ func (s *Server) handleRecoverVerifyMFA(w http.ResponseWriter, r *http.Request) 
 		TOTPCode string `json:"totp_code"`
 		Purpose  string `json:"purpose"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
@@ -191,6 +219,7 @@ func (s *Server) handleRecoverVerifyMFA(w http.ResponseWriter, r *http.Request) 
 	}
 	// Consume the previously-verified email code, then mark the TOTP step used.
 	if consumedEmail := s.emailMgr.consumeVerifiedCode(user.Email, req.Purpose, req.Code); consumedEmail == "" {
+		s.recoveryAttemptFailed(r, req.Email)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.code_invalid")})
 		return
 	}
@@ -205,6 +234,7 @@ func (s *Server) handleRecoverVerifyMFA(w http.ResponseWriter, r *http.Request) 
 // finalizeRecovery returns the final recovery result: username for username
 // recovery, or a reset token for password reset.
 func (s *Server) finalizeRecovery(w http.ResponseWriter, r *http.Request, user AccountConfig, purpose string) {
+	s.auth.loginAccountReset(recoveryThrottleKey(user.Email))
 	if purpose == "recover_username" {
 		s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: s.clientIP(r), Message: Tz("log.username_recovered", user.Username)})
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -233,20 +263,23 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		ResetToken string `json:"reset_token"`
 		TOTPCode   string `json:"totp_code"` // v5.4.1: MFA for legacy path
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
 
 	// Path A: one-time reset token (issued by the new recovery flow)
 	if strings.TrimSpace(req.ResetToken) != "" {
+		// Policy BEFORE consuming the single-use token: a rejected password used to
+		// burn the token and force the whole e-mail (+TOTP) flow again. The exact
+		// stored string is validated (no trim), matching the browser's pwPolicyOK.
+		if !validatePasswordStrength(req.NewPass) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.password_policy")})
+			return
+		}
 		username, _, ok := s.emailMgr.consumeResetToken(req.ResetToken)
 		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.token_invalid")})
-			return
-		}
-		if !validatePasswordStrength(strings.TrimSpace(req.NewPass)) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.password_policy")})
 			return
 		}
 		_ = s.cfg.SetUserPassword(username, req.NewPass)
@@ -265,21 +298,27 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.invalid_params")})
 		return
 	}
-	if !validatePasswordStrength(strings.TrimSpace(req.NewPass)) {
+	if !validatePasswordStrength(req.NewPass) {
 		// Enforce the full password policy here too (was a weak ≥4-char check),
 		// matching the token-based reset path and normal password changes.
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.password_policy")})
 		return
 	}
+	if !s.recoveryAttemptAllowed(w, r, req.Email) {
+		return
+	}
 	user, found := s.cfg.UserByName(req.Username)
 	if !found || !strings.EqualFold(req.Email, user.Email) || user.Email == "" {
+		s.recoveryAttemptFailed(r, req.Email)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.user_email_mismatch")})
 		return
 	}
 	if !s.emailMgr.verifyCode(user.Email, "reset_password", req.Code) {
+		s.recoveryAttemptFailed(r, req.Email)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.code_invalid")})
 		return
 	}
+	s.auth.loginAccountReset(recoveryThrottleKey(user.Email))
 	// v5.4.1: require MFA TOTP when the account has MFA enabled
 	if user.MFAEnabled && user.MFASecret != "" {
 		totpCode := strings.TrimSpace(req.TOTPCode)
@@ -287,8 +326,13 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "recovery.mfa_required_for_reset")})
 			return
 		}
+		if !s.auth.loginAccountAllowed(user.Username) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": Tr(r, "auth.too_many_attempts")})
+			return
+		}
 		if res := s.auth.verifyAndConsumeTOTP(user.Username, user.MFASecret, totpCode); res != totpOK {
 			if res == totpInvalid {
+				s.auth.loginAccountFailed(user.Username)
 				s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: s.clientIP(r), Message: Tz("log.totp_recovery_failed", user.Username)})
 			}
 			s.writeTOTPFailure(w, r, res, http.StatusUnauthorized)
@@ -309,7 +353,7 @@ func (s *Server) handleRecoverUsername(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email string `json:"email"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
@@ -347,7 +391,7 @@ func (s *Server) handleSendResetCode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
@@ -401,7 +445,7 @@ func (s *Server) handleMFAUnbindViaEmail(w http.ResponseWriter, r *http.Request)
 		Action string `json:"action"` // "send_code" | "verify"
 		Code   string `json:"code"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}

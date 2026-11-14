@@ -2466,6 +2466,7 @@ window.DICT_TW = {
   "profile.display_name": "顯示名稱",
   "profile.email": "郵箱",
   "profile.phone": "手機號",
+  "profile.current_password_contact": "目前密碼（修改信箱或手機號時必填）",
   "profile.change_password": "修改密碼",
   "profile.old_password": "原密碼",
   "profile.new_password": "新密碼（≥8位·含大小寫+數字+特殊字元）",

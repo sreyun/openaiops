@@ -31,16 +31,55 @@ type secretKeyMaterial struct {
 var (
 	secretStoreMu   sync.Mutex
 	secretStoreOnce sync.Once
+
+	// secretKeyStoreDirMu guards secretKeyStoreDir, the directory of the server
+	// config file (set by main before anything touches the key store).
+	secretKeyStoreDirMu sync.RWMutex
+	secretKeyStoreDir   string
 )
 
+const secretKeyStoreFileName = "secret_keys.json"
+
+// setSecretKeyStoreDir makes the key store default to the config file's
+// directory — in the official image that is the /app/data volume.
+func setSecretKeyStoreDir(dir string) {
+	secretKeyStoreDirMu.Lock()
+	secretKeyStoreDir = strings.TrimSpace(dir)
+	secretKeyStoreDirMu.Unlock()
+}
+
+// secretKeyStorePath resolves where rotatable keys are persisted:
+//
+//  1. AIOPS_SECRET_KEY_STORE (explicit file), then AIOPS_DATA_DIR/secret_keys.json;
+//  2. next to the config file (persistent volume in Docker);
+//  3. the legacy ./secret_keys.json, but only when it already exists and the
+//     config-dir store does not (bare-metal installs that started in another cwd).
+//
+// The old default was always ./secret_keys.json, i.e. /app in the official
+// image — the container's writable layer. A rotated key there vanished on the
+// next container recreation and took every encrypted config secret with it.
 func secretKeyStorePath() string {
 	if p := strings.TrimSpace(os.Getenv("AIOPS_SECRET_KEY_STORE")); p != "" {
 		return p
 	}
 	if d := strings.TrimSpace(os.Getenv("AIOPS_DATA_DIR")); d != "" {
-		return filepath.Join(d, "secret_keys.json")
+		return filepath.Join(d, secretKeyStoreFileName)
 	}
-	return filepath.Join(".", "secret_keys.json")
+	legacy := filepath.Join(".", secretKeyStoreFileName)
+	secretKeyStoreDirMu.RLock()
+	dir := secretKeyStoreDir
+	secretKeyStoreDirMu.RUnlock()
+	if dir == "" {
+		return legacy
+	}
+	p := filepath.Join(dir, secretKeyStoreFileName)
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return p
 }
 
 func loadSecretKeyStore() (secretKeyStoreFile, error) {
@@ -57,16 +96,34 @@ func loadSecretKeyStore() (secretKeyStoreFile, error) {
 
 func saveSecretKeyStore(st secretKeyStoreFile) error {
 	path := secretKeyStorePath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil && !os.IsExist(err) {
-		// "." has no mkdir need
-		_ = err
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
+	// tmp + fsync + rename: the store is the only copy of a rotated key, so a
+	// crash mid-write must never leave it truncated.
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -97,8 +154,16 @@ func initSecretKeyStoreFromEnv() {
 	secretStoreOnce.Do(func() {
 		st, err := loadSecretKeyStore()
 		if err == nil && st.Current.Passphrase != "" {
+			// The store wins over the environment (it holds rotated keys). Say so
+			// loudly when the env key is not in it: an operator who changed
+			// AIOPS_SECRET_KEY expecting it to take effect would otherwise be
+			// surprised, and a store from another deployment would decrypt nothing.
+			if envKey := strings.TrimSpace(os.Getenv("AIOPS_SECRET_KEY")); envKey != "" && !secretKeyStoreHasPassphrase(st, envKey) {
+				slog.Warn("AIOPS_SECRET_KEY 与密钥库中的任何密钥都不一致：以密钥库为准（如需改用环境变量中的密钥，请先确认其可解密现有配置）",
+					"store", secretKeyStorePath(), "store_primary_id", st.Current.ID)
+			}
 			applySecretKeyStoreToEnv(st)
-			slog.Info("已从密钥库加载配置加密密钥", "primary_id", st.Current.ID, "prev", len(st.Previous))
+			slog.Info("已从密钥库加载配置加密密钥", "primary_id", st.Current.ID, "prev", len(st.Previous), "store", secretKeyStorePath())
 			return
 		}
 		// Seed store from env if present so future rotations have a file baseline.
@@ -106,27 +171,73 @@ func initSecretKeyStoreFromEnv() {
 		if cur == "" {
 			return
 		}
+		// Auto-rotation stays OFF unless an operator turns it on (rotation via the
+		// API/UI sets interval_days explicitly). Seeding 90 days meant a silent
+		// re-encryption under a random key no one had written down.
 		st = secretKeyStoreFile{
-			Current:     secretKeyMaterial{ID: currentSecretKeyID(), Passphrase: cur},
-			IntervalDay: 90,
-			RotatedAt:   time.Now().Unix(),
-		}
-		if prev := strings.TrimSpace(os.Getenv("AIOPS_SECRET_KEYS_PREV")); prev != "" {
-			for _, part := range strings.Split(prev, ",") {
-				part = strings.TrimSpace(part)
-				idx := strings.IndexByte(part, ':')
-				if idx <= 0 {
-					continue
-				}
-				st.Previous = append(st.Previous, secretKeyMaterial{
-					ID: strings.TrimSpace(part[:idx]), Passphrase: part[idx+1:],
-				})
-			}
+			Current:   secretKeyMaterial{ID: currentSecretKeyID(), Passphrase: cur},
+			Previous:  secretKeysPrevFromEnv(),
+			RotatedAt: time.Now().Unix(),
 		}
 		if err := saveSecretKeyStore(st); err != nil {
 			slog.Warn("初始化密钥库失败", "err", err)
 		}
 	})
+}
+
+// secretKeysPrevFromEnv parses AIOPS_SECRET_KEYS_PREV ("id:pass,id:pass").
+func secretKeysPrevFromEnv() []secretKeyMaterial {
+	var out []secretKeyMaterial
+	prev := strings.TrimSpace(os.Getenv("AIOPS_SECRET_KEYS_PREV"))
+	if prev == "" {
+		return nil
+	}
+	for _, part := range strings.Split(prev, ",") {
+		part = strings.TrimSpace(part)
+		idx := strings.IndexByte(part, ':')
+		if idx <= 0 || idx >= len(part)-1 {
+			continue
+		}
+		out = append(out, secretKeyMaterial{ID: strings.TrimSpace(part[:idx]), Passphrase: part[idx+1:]})
+	}
+	return out
+}
+
+func secretKeyStoreHasPassphrase(st secretKeyStoreFile, pass string) bool {
+	if st.Current.Passphrase == pass {
+		return true
+	}
+	for _, p := range st.Previous {
+		if p.Passphrase == pass {
+			return true
+		}
+	}
+	return false
+}
+
+// newSecretKeyID returns a key id not used by the store's current or previous
+// keys. Ids used to be "v<date>" with a suffix only on a clash with Current, so a
+// third rotation on one day reused an id still in Previous — and
+// loadAllSecretKeys skips duplicate ids, silently dropping that older key.
+func newSecretKeyID(st secretKeyStoreFile) string {
+	used := map[string]bool{st.Current.ID: true}
+	for _, p := range st.Previous {
+		used[p.ID] = true
+	}
+	base := "v" + time.Now().UTC().Format("20060102")
+	if !used[base] {
+		return base
+	}
+	for i := 0; i < 64; i++ {
+		b := make([]byte, 3)
+		if _, err := rand.Read(b); err != nil {
+			break
+		}
+		if id := base + "-" + hex.EncodeToString(b); !used[id] {
+			return id
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, time.Now().UnixNano())
 }
 
 func generateSecretPassphrase() (string, error) {
@@ -151,39 +262,49 @@ func (s *Server) rotateConfigSecretKey(actor string, intervalDays int) (map[stri
 			return nil, fmt.Errorf("未配置 AIOPS_SECRET_KEY / 密钥库，无法轮换")
 		}
 		st = secretKeyStoreFile{
-			Current: secretKeyMaterial{ID: currentSecretKeyID(), Passphrase: cur},
+			Current:  secretKeyMaterial{ID: currentSecretKeyID(), Passphrase: cur},
+			Previous: secretKeysPrevFromEnv(),
 		}
 	}
 	if intervalDays > 0 {
 		st.IntervalDay = intervalDays
-	} else if st.IntervalDay <= 0 {
-		st.IntervalDay = 90
 	}
 	pass, err := generateSecretPassphrase()
 	if err != nil {
 		return nil, err
 	}
-	newID := "v" + time.Now().UTC().Format("20060102")
-	if st.Current.ID == newID {
-		newID = newID + "-" + fmt.Sprintf("%d", time.Now().Unix()%1000)
-	}
+	newID := newSecretKeyID(st)
 	if st.Current.Passphrase != "" {
 		st.Previous = append([]secretKeyMaterial{st.Current}, st.Previous...)
-		if len(st.Previous) > 5 {
-			st.Previous = st.Previous[:5]
-		}
 	}
 	st.Current = secretKeyMaterial{ID: newID, Passphrase: pass}
 	st.RotatedAt = time.Now().Unix()
-	applySecretKeyStoreToEnv(st)
+	// Persist the new key BEFORE anything encrypts with it. The old order switched
+	// the process env first, so a failed store write left the server sealing every
+	// later save under a key that existed nowhere on disk.
 	if err := saveSecretKeyStore(st); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("写入密钥库失败（未轮换）: %w", err)
 	}
-	// Trigger full config rewrite under new primary key.
+	applySecretKeyStoreToEnv(st)
+	// Values kept encrypted in memory (CI/CD tokens) are not re-sealed by save();
+	// re-wrap them under the new primary key, then rewrite the whole config.
+	rewrapped := s.cfg.rewrapStoredCiphertext()
 	if err := s.cfg.save(); err != nil {
+		// The new key is already persisted and the old one is still in Previous,
+		// so the stored config stays decryptable; keep every previous key.
 		return nil, fmt.Errorf("轮换后重加密配置失败: %w", err)
 	}
-	slog.Info("配置加密密钥已轮换", "actor", actor, "primary_id", newID, "prev", len(st.Previous))
+	// Only now that nothing persisted references the oldest keys may they be
+	// dropped from the store.
+	if len(st.Previous) > 5 {
+		st.Previous = st.Previous[:5]
+		if err := saveSecretKeyStore(st); err != nil {
+			slog.Warn("裁剪历史密钥失败（不影响解密）", "err", err)
+		} else {
+			applySecretKeyStoreToEnv(st)
+		}
+	}
+	slog.Info("配置加密密钥已轮换", "actor", actor, "primary_id", newID, "prev", len(st.Previous), "rewrapped", rewrapped)
 	return map[string]any{
 		"ok": true, "primary_id": newID, "previous_count": len(st.Previous),
 		"rotated_at": st.RotatedAt, "interval_days": st.IntervalDay,
@@ -226,6 +347,45 @@ func (s *Server) handleSecretRotateStatus(w http.ResponseWriter, r *http.Request
 		out["store_loaded"] = false
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// rewrapStoredCiphertext re-seals, under the current primary key, the config
+// values that are kept ENCRYPTED in memory and therefore not re-encrypted by
+// save() (encryptConfigSecrets passes ciphertext through): today the CI/CD
+// connection tokens. Without this, tokens stayed sealed under whatever key was
+// primary when they were saved and became unrecoverable once rotation pushed
+// that key out of the previous-keys window. Undecryptable values are left
+// untouched. Returns how many values changed; the caller persists via save().
+func (cs *ConfigStore) rewrapStoredCiphertext() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if len(cs.cfg.CICDConnections) == 0 {
+		return 0
+	}
+	conns := append([]CICDConnection(nil), cs.cfg.CICDConnections...) // copy-on-write: snapshots may share the old slice
+	primaryPrefix := ""
+	if keys := loadAllSecretKeys(); len(keys) > 0 {
+		primaryPrefix = secretEncPrefixV2 + keys[0].ID + ":"
+	}
+	n := 0
+	for i := range conns {
+		tok := conns[i].Token
+		if tok == "" || (primaryPrefix != "" && strings.HasPrefix(tok, primaryPrefix)) {
+			continue
+		}
+		plain, ok := decryptSecretOK(tok)
+		if !ok || plain == "" {
+			continue
+		}
+		if nt := encryptSecret(plain); nt != "" && nt != tok {
+			conns[i].Token = nt
+			n++
+		}
+	}
+	if n > 0 {
+		cs.cfg.CICDConnections = conns
+	}
+	return n
 }
 
 var secretRotateOnce sync.Once
