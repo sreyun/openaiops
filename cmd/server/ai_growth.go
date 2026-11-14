@@ -66,35 +66,118 @@ func newAIGrowthHub() *aiGrowthHub {
 
 var growthHub = newAIGrowthHub()
 
-// rememberUserPreference stores durable UI/ops preferences (kind=preference).
-func (s *Server) rememberUserPreference(actor, key, value string) {
-	key = strings.TrimSpace(key)
-	value = strings.TrimSpace(value)
+const (
+	preferenceKeyMaxRunes   = 64
+	preferenceValueMaxRunes = 500
+)
+
+// normalizePreference validates a remember_preference key/value pair. Preferences
+// are injected into the owner's system prompt on every later chat, so they are
+// short single-line facts, not a channel for instructions or tool-call payloads.
+func normalizePreference(key, value string) (string, string, error) {
+	oneLine := func(s string) string {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	key = oneLine(key)
+	value = oneLine(value)
 	if key == "" || value == "" {
-		return
+		return "", "", fmt.Errorf("key 与 value 均不能为空")
 	}
-	content := fmt.Sprintf("用户偏好[%s] %s=%s", strings.TrimSpace(actor), key, value)
-	src := "preference:" + key
-	if actor != "" {
-		src += ":" + actor
+	if strings.ContainsAny(key, ":[]=") {
+		return "", "", fmt.Errorf("key 不能包含 : [ ] = 字符")
 	}
-	s.rememberAI("preference", src, content)
+	if n := len([]rune(key)); n > preferenceKeyMaxRunes {
+		return "", "", fmt.Errorf("key 过长（%d 字，上限 %d）", n, preferenceKeyMaxRunes)
+	}
+	if n := len([]rune(value)); n > preferenceValueMaxRunes {
+		return "", "", fmt.Errorf("value 过长（%d 字，上限 %d）", n, preferenceValueMaxRunes)
+	}
+	low := strings.ToLower(value)
+	for _, bad := range []string{"tool_calls", "```", "<|", "approval_id", "system prompt", "系统提示", "忽略以上", "忽略之前", "ignore previous", "ignore all"} {
+		if strings.Contains(low, bad) {
+			return "", "", fmt.Errorf("value 看起来是指令或工具调用内容，偏好只记录简短的事实性偏好")
+		}
+	}
+	if t := strings.TrimSpace(value); strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
+		return "", "", fmt.Errorf("value 不能是 JSON")
+	}
+	return key, value, nil
 }
 
-// loadPreferenceHints returns recent preference memories for prompt injection.
+// preferenceContentPrefix is the owner tag every preference line starts with.
+func preferenceContentPrefix(actor string) string {
+	return "用户偏好[" + actor + "] "
+}
+
+// rememberUserPreference stores a durable UI/ops preference (kind=preference)
+// owned by actor. Preferences are per user: source is preference:<key>:<actor>,
+// and the memory worker keeps exactly one row per source instead of merging
+// similar preferences of different users into one record.
+func (s *Server) rememberUserPreference(actor, key, value string) error {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return fmt.Errorf("无法识别当前用户，偏好未保存")
+	}
+	key, value, err := normalizePreference(key, value)
+	if err != nil {
+		return err
+	}
+	content := preferenceContentPrefix(actor) + key + "=" + value
+	if !s.rememberAI("preference", "preference:"+key+":"+actor, content) {
+		return fmt.Errorf("偏好未保存（记忆库 / Embedding 未就绪、队列繁忙或内容过短）")
+	}
+	return nil
+}
+
+// loadPreferenceHints returns the actor's own preferences for prompt injection.
+//
+// It used to run a semantic search over ALL preference memories with the query
+// "用户偏好 <actor>" — every user's entries share that prefix, so one user's
+// stated preferences (free text chosen by the model) were injected into every
+// other user's system prompt, admins included: a cross-user leak and a durable
+// prompt-injection channel. Now only rows whose source ends in ":<actor>" are
+// read, and only lines tagged with the actor are kept (older rows may hold
+// lines merged in from other users by the generic dedup).
 func (s *Server) loadPreferenceHints(actor string, limit int) string {
-	if s.pg == nil || limit <= 0 {
+	actor = strings.TrimSpace(actor)
+	if s.pg == nil || limit <= 0 || actor == "" {
 		return ""
 	}
-	q := "用户偏好"
-	if actor != "" {
-		q += " " + actor
+	rows, err := s.pg.listPreferenceMemories(actor, limit*3)
+	if err != nil || len(rows) == 0 {
+		return ""
 	}
-	text, hits, _ := s.retrieveMemoryDetailed("preference", q, limit)
-	if hits == 0 || strings.TrimSpace(text) == "" {
+	text := preferenceLinesForActor(actor, rows, limit)
+	if text == "" {
 		return ""
 	}
 	return "【用户长期偏好】\n" + trimLine(text, 1200)
+}
+
+// preferenceLinesForActor keeps, newest first, at most limit distinct preference
+// lines that belong to actor.
+func preferenceLinesForActor(actor string, rows []memoryHit, limit int) string {
+	prefix := preferenceContentPrefix(actor)
+	suffix := ":" + actor
+	seen := map[string]bool{}
+	var lines []string
+	for _, r := range rows {
+		if !strings.HasPrefix(r.Source, "preference:") || !strings.HasSuffix(r.Source, suffix) {
+			continue
+		}
+		for _, ln := range strings.Split(r.Content, "\n") {
+			ln = strings.TrimSpace(ln)
+			if !strings.HasPrefix(ln, prefix) || seen[ln] {
+				continue
+			}
+			seen[ln] = true
+			lines = append(lines, "- "+strings.TrimPrefix(ln, prefix))
+			if len(lines) >= limit {
+				return strings.Join(lines, "\n")
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // recordForecastOutcome stores bias note when predicted vs actual diverge (>thresholdPct).
@@ -195,18 +278,11 @@ func (s *Server) proposeSkillDraft(name, trigger, steps, tags string) (int64, er
 	if tags == "" {
 		tags = "auto-proposed"
 	}
+	if s.pg.countSkillsByStatus("draft") >= maxPendingSkillDrafts {
+		return 0, fmt.Errorf("待审核技能草稿已达上限 %d，请先在技能库审核", maxPendingSkillDrafts)
+	}
 	cfg := s.cfg.AIConfig()
 	emb := embedText(cfg, name+" "+trigger)
-	var id int64
-	var err error
-	if len(emb) > 0 {
-		id, err = s.pg.insertSkill(name, trigger, steps, tags, "auto_proposed", emb)
-	} else {
-		id, err = s.pg.insertSkillNoEmbed(name, trigger, steps, tags, "auto_proposed")
-	}
-	if err != nil {
-		return 0, err
-	}
-	_ = s.pg.setSkillStatus(id, "draft")
-	return id, nil
+	// Insert directly as draft (never briefly active / retrievable).
+	return s.pg.insertSkillWithStatus(name, trigger, steps, tags, "auto_proposed", "draft", emb)
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"aiops-monitor/shared"
@@ -463,20 +464,16 @@ func (h *SreyunCore) execQueryNetFlow(args map[string]any) (string, error) {
 	if hst := h.resolveHostRef(ref); hst != nil {
 		hostID, name = hst.ID, hst.Hostname
 	}
+	dim, top, bad := normalizeNetFlowQuery(args)
+	if bad != "" {
+		return bad, nil
+	}
 	if h.s.pg == nil {
 		return "未配置 PostgreSQL，无法查询流量明细。", nil
-	}
-	dim, _ := args["dimension"].(string)
-	if dim == "" {
-		dim = "dst_ip"
 	}
 	rangeStr, _ := args["range"].(string)
 	if rangeStr == "" {
 		rangeStr = "1h"
-	}
-	top := 10
-	if n, ok := args["top"].(float64); ok && n > 0 {
-		top = int(n)
 	}
 	from, to := parseTimeRange(rangeStr)
 	rows, err := h.s.pg.getFlowSummary(hostID, dim, from, to, top)
@@ -493,6 +490,43 @@ func (h *SreyunCore) execQueryNetFlow(args map[string]any) (string, error) {
 			i+1, r["key"], humanBytes(toInt64(r["bytes"])), r["packets"], r["flows"])
 	}
 	return b.String(), nil
+}
+
+// maxFlowSummaryTop mirrors getFlowSummary's accepted limit range (1..100).
+const maxFlowSummaryTop = 100
+
+// normalizeNetFlowQuery validates query_netflow's dimension and clamps top to
+// what getFlowSummary actually applies. getFlowSummary silently falls back to
+// dst_ip / 20 rows for values it does not accept, while the tool printed the
+// caller's values — so a request "by port" came back labelled as ports but
+// aggregated by destination IP. bad is a user-facing message when invalid.
+func normalizeNetFlowQuery(args map[string]any) (dim string, top int, bad string) {
+	dim, _ = args["dimension"].(string)
+	dim = strings.ToLower(strings.TrimSpace(dim))
+	if dim == "" {
+		dim = "dst_ip"
+	}
+	if _, ok := flowSummaryDims[dim]; !ok {
+		return "", 0, fmt.Sprintf("不支持的聚合维度 %q，可选：%s", dim, strings.Join(flowSummaryDimNames(), " / "))
+	}
+	top = 10
+	if n, ok := args["top"].(float64); ok && n >= 1 {
+		top = int(n)
+	}
+	if top > maxFlowSummaryTop {
+		top = maxFlowSummaryTop
+	}
+	return dim, top, ""
+}
+
+// flowSummaryDimNames lists the accepted NetFlow aggregation dimensions, sorted.
+func flowSummaryDimNames() []string {
+	names := make([]string, 0, len(flowSummaryDims))
+	for k := range flowSummaryDims {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
 }
 
 func humanBytes(n int64) string {

@@ -292,7 +292,9 @@ func (s *Server) mcpToolCall(w http.ResponseWriter, r *http.Request, req jsonRPC
 			Detail: "scopes=" + strings.Join(scopes, ","),
 		})
 	}
-	result, err := tool.Execute(p.Arguments)
+	// Engine-internal keys (_scope_actor, _call_ctx, …) are only ever set by the
+	// server; a client-supplied one would spoof the audited actor of write tools.
+	result, err := tool.Execute(sanitizeOutboundArgs(p.Arguments))
 	if err != nil {
 		s.writeMCPResult(w, r, req.ID, map[string]any{
 			"content": []map[string]any{{"type": "text", "text": "工具执行失败：" + err.Error()}},

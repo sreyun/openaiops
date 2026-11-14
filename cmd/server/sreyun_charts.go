@@ -1122,9 +1122,12 @@ func (h *SreyunCore) execRememberPreference(args map[string]any) (string, error)
 	key, _ := args["key"].(string)
 	value, _ := args["value"].(string)
 	actor := scopeActorFromArgs(args)
-	h.s.rememberUserPreference(actor, key, value)
+	if err := h.s.rememberUserPreference(actor, key, value); err != nil {
+		return capabilityJSON(capabilityResult{OK: false, Error: err.Error()}), nil
+	}
+	key, value, _ = normalizePreference(key, value)
 	return capabilityJSON(capabilityResult{
-		OK: true, Summary: "已记住偏好 " + strings.TrimSpace(key),
+		OK: true, Summary: "已记住偏好 " + key + "（仅对当前用户生效）",
 		Data: map[string]any{"key": key, "value": value},
 	}), nil
 }

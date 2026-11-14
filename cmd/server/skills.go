@@ -271,6 +271,11 @@ func (s *Server) promoteTextToSkillSyncStatus(reason, sourceRef, corpus, status 
 	if !embedReady(cfg) {
 		return false, false, fmt.Errorf("AI 未配置")
 	}
+	// Drafts come from unverified chats: stop before the LLM + embedding calls
+	// once the review queue is full instead of growing it without bound.
+	if status == "draft" && s.pg.countSkillsByStatus("draft") >= maxPendingSkillDrafts {
+		return false, false, fmt.Errorf("待审核技能草稿已达上限 %d", maxPendingSkillDrafts)
+	}
 	sys := "你是资深 SRE 知识工程师。请把下面这段【已验证】的运维经验，提炼成 1 条可复用技能(SOP)。" +
 		"技能不要绑定具体事件号/一次性主机名；触发条件写清症状与场景；步骤可执行。" +
 		"若内容不足以形成可复用技能，输出空数组 []。" +
@@ -307,13 +312,27 @@ func (s *Server) promoteTextToSkillSyncStatus(reason, sourceRef, corpus, status 
 			s.pg.recordSkillUse(id, true)
 			return false, updated, nil
 		}
+	} else {
+		// Draft dedup: an equivalent active skill already covers it (unverified
+		// chat output must not rewrite verified steps); an equivalent pending
+		// draft is refreshed in place instead of piling up another row.
+		if id, st, dup := s.pg.findSimilarSkillWithStatus(emb, skillDistillDupDist); dup {
+			if st == "draft" {
+				if err := s.pg.updateSkill(id, name, trigger, steps, emb); err != nil {
+					return false, false, err
+				}
+				return false, true, nil
+			}
+			return false, false, nil
+		}
 	}
-	id, err := s.pg.insertSkill(name, trigger, steps, sk.Tags, src, emb)
-	if err != nil {
+	// One statement with the final status: a draft is never briefly (or, on a
+	// failed follow-up update, permanently) active and retrievable.
+	if _, err := s.pg.insertSkillWithStatus(name, trigger, steps, sk.Tags, src, status, emb); err != nil {
 		return false, false, err
-	}
-	if status != "active" {
-		_ = s.pg.setSkillStatus(id, status)
 	}
 	return true, false, nil
 }
+
+// maxPendingSkillDrafts caps unreviewed auto-generated skill drafts.
+const maxPendingSkillDrafts = 200

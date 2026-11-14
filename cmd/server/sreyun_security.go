@@ -92,7 +92,7 @@ func (h *SreyunCore) execDefendSecurityEvent(args map[string]any) (string, error
 		Target:       strings.TrimSpace(target),
 		Summary:      strings.TrimSpace(summary),
 		CreateTicket: createTicket,
-		Actor:        "ai-chat",
+		Actor:        aiChatActor(args),
 	})
 	if res.Error != "" {
 		return capabilityJSON(capabilityResult{OK: false, Error: res.Error}), nil
@@ -140,6 +140,42 @@ var (
 	secDefendRing []securityDefenseEvent
 )
 
+const (
+	secDefendWindowSec = 300  // dedup window for identical defense events
+	secDefendFieldMax  = 128  // max bytes kept from source / target (trimLine)
+	secDefendPruneAt   = 1000 // sweep expired dedup keys once the map reaches this size
+	secDefendHardCap   = 5000 // after a sweep, still this many live keys → reset the map
+)
+
+// secDefendKey builds the dedup key. Login brute-force is keyed on the source
+// IP only: the target is the username the attacker typed, so including it let
+// a single locked-out IP open a fresh ticket for every username it tried.
+func secDefendKey(kind, source, target string) string {
+	if kind == "login_bruteforce" {
+		return kind + "|" + source
+	}
+	return kind + "|" + source + "|" + target
+}
+
+// secDefendPruneLocked keeps the dedup map bounded: keys include attacker-chosen
+// values (IPs, usernames), so without expiry every new pair stayed in memory
+// forever. Caller holds secDefendMu.
+func secDefendPruneLocked(now int64) {
+	if len(secDefendLast) < secDefendPruneAt {
+		return
+	}
+	for k, t := range secDefendLast {
+		if now-t >= secDefendWindowSec {
+			delete(secDefendLast, k)
+		}
+	}
+	if len(secDefendLast) >= secDefendHardCap {
+		// Flooded inside one window: dropping dedup state briefly is cheaper than
+		// unbounded growth.
+		secDefendLast = map[string]int64{}
+	}
+}
+
 func (s *Server) autoDefendEnabled() bool {
 	return s.cfg.AIConfig().AutoDefendEnabled
 }
@@ -149,6 +185,7 @@ func (s *Server) autoDefendOnLoginLockout(ip, username string) {
 	if !s.autoDefendEnabled() {
 		return
 	}
+	username = trimLine(username, secDefendFieldMax) // attacker-supplied
 	go s.recordSecurityDefense(securityDefenseInput{
 		Kind:         "login_bruteforce",
 		Source:       ip,
@@ -184,11 +221,16 @@ func (s *Server) recordSecurityDefense(in securityDefenseInput) securityDefenseR
 	if in.Actor == "" {
 		in.Actor = "system"
 	}
-	key := in.Kind + "|" + in.Source + "|" + in.Target
+	// Source/target come from login requests (client IP + submitted username) and
+	// from model tool arguments: bound them before they reach logs, tickets and
+	// the dedup map.
+	in.Source = trimLine(in.Source, secDefendFieldMax)
+	in.Target = trimLine(in.Target, secDefendFieldMax)
+	key := secDefendKey(in.Kind, in.Source, in.Target)
 	now := time.Now().Unix()
 	secDefendMu.Lock()
 	if !in.Force {
-		if last, ok := secDefendLast[key]; ok && now-last < 300 {
+		if last, ok := secDefendLast[key]; ok && now-last < secDefendWindowSec {
 			secDefendMu.Unlock()
 			return securityDefenseResult{
 				Skipped: true,
@@ -197,6 +239,7 @@ func (s *Server) recordSecurityDefense(in securityDefenseInput) securityDefenseR
 			}
 		}
 	}
+	secDefendPruneLocked(now)
 	secDefendLast[key] = now
 	secDefendMu.Unlock()
 

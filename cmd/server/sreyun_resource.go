@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -61,14 +63,16 @@ func (h *SreyunCore) registerResourceTools() {
 	}
 	h.tools["k8s_scale"] = SreyunTool{
 		Name:        "k8s_scale",
-		Description: "调整 Deployment 副本数（写操作，需审批策略允许）。参数：cluster_id、namespace、name、replicas。",
+		Description: "调整 Deployment 副本数（写操作，需审批策略允许）。参数：cluster_id、namespace、name、replicas（0~1000 的整数；缩容到 0 须同时传 allow_zero=true）。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"cluster_id": map[string]string{"type": "string"},
-				"namespace":  map[string]string{"type": "string"},
-				"name":       map[string]string{"type": "string"},
-				"replicas":   map[string]string{"type": "integer"},
+				"cluster_id":  map[string]string{"type": "string"},
+				"namespace":   map[string]string{"type": "string"},
+				"name":        map[string]string{"type": "string"},
+				"replicas":    map[string]string{"type": "integer"},
+				"allow_zero":  map[string]any{"type": "boolean", "description": "仅当确需把副本缩到 0 时传 true"},
+				"approval_id": map[string]string{"type": "string", "description": "写工具审批 ID"},
 			},
 			"required": []string{"cluster_id", "namespace", "name", "replicas"},
 		},
@@ -80,9 +84,10 @@ func (h *SreyunCore) registerResourceTools() {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"cluster_id": map[string]string{"type": "string"},
-				"namespace":  map[string]string{"type": "string"},
-				"name":       map[string]string{"type": "string"},
+				"cluster_id":  map[string]string{"type": "string"},
+				"namespace":   map[string]string{"type": "string"},
+				"name":        map[string]string{"type": "string"},
+				"approval_id": map[string]string{"type": "string", "description": "写工具审批 ID"},
 			},
 			"required": []string{"cluster_id", "namespace", "name"},
 		},
@@ -122,24 +127,9 @@ func (h *SreyunCore) execListHosts(args map[string]any) (string, error) {
 	}
 	actor := scopeActorFromArgs(args)
 	hosts := h.s.store.ListHosts()
-	if actor != "" {
-		if u, ok := h.s.cfg.UserByName(actor); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
-			filtered := make([]*Host, 0, len(hosts))
-			for _, ht := range hosts {
-				if ht != nil && h.s.userCanAccessHost(u, ht.ID) {
-					filtered = append(filtered, ht)
-				}
-			}
-			hosts = filtered
-		}
-	}
+	hosts = h.scopeHosts(actor, hosts)
 	now := time.Now().Unix()
-	offlineSec := int64(120)
-	if h.s.cfg != nil {
-		if sec := int64(h.s.cfg.Thresholds().OfflineAfter.Seconds()); sec > 0 {
-			offlineSec = sec
-		}
-	}
+	offlineSec := h.s.hostOfflineAfterSec()
 	type row struct {
 		ID           string  `json:"id"`
 		Hostname     string  `json:"hostname"`
@@ -381,17 +371,15 @@ func (h *SreyunCore) execQueryContainers(args map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if actor != "" {
-			if u, ok := h.s.cfg.UserByName(actor); ok && u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
-				filtered := rows[:0]
-				for _, row := range rows {
-					hid, _ := row["host_id"].(string)
-					if hid != "" && h.s.userCanAccessHost(u, hid) {
-						filtered = append(filtered, row)
-					}
+		if can := h.scopePredicate(actor); can != nil {
+			filtered := rows[:0]
+			for _, row := range rows {
+				hid, _ := row["host_id"].(string)
+				if hid != "" && can(hid) {
+					filtered = append(filtered, row)
 				}
-				rows = filtered
 			}
+			rows = filtered
 		}
 		summaries := make([]map[string]any, 0, len(rows))
 		totalCtr, runningSum := 0, 0
@@ -577,9 +565,40 @@ func summarizeK8sPods(s *Server, items []map[string]any) []map[string]any {
 	return rows
 }
 
+// writeToolActor is the dashboard user who drove the tool call (stamped by the
+// tool loop), falling back to "sreyun" for callers outside a chat (MCP server,
+// background tasks). Audit rows record it so write tools are traceable to a person.
+func writeToolActor(args map[string]any) string {
+	if a := scopeActorFromArgs(args); a != "" {
+		return a
+	}
+	return "sreyun"
+}
+
+// writeApprovalHashRE extracts the args_hash a blocked write tool asks for; the
+// tool loop forwards it to the dashboard in a structured tool frame.
+var writeApprovalHashRE = regexp.MustCompile(`args_hash=([0-9a-f]{16})\b`)
+
+// writeApprovalHintFromResult returns the args_hash requested by a write tool
+// that was blocked for a missing approval, or "" for any other result.
+func writeApprovalHintFromResult(result string) string {
+	if !strings.Contains(result, writeApprovalRequiredMarker) {
+		return ""
+	}
+	if m := writeApprovalHashRE.FindStringSubmatch(result); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// writeApprovalRequiredMarker appears in every "approval required" tool result.
+const writeApprovalRequiredMarker = "POST /api/v1/ai/write-approval"
+
 func (h *SreyunCore) sreyunWriteBlocked(tool, detail string, args map[string]any) (string, bool) {
 	approvalID, _ := args["approval_id"].(string)
 	argsHash := argsHashForApproval(tool, args)
+	actor := writeToolActor(args)
+	detail += " via=ai_chat"
 	cfg := AIConfig{}
 	if h.s != nil && h.s.cfg != nil {
 		cfg = h.s.cfg.AIConfig()
@@ -593,7 +612,7 @@ func (h *SreyunCore) sreyunWriteBlocked(tool, detail string, args map[string]any
 	if !requireApproval {
 		if h.s.aiGov != nil {
 			h.s.aiGov.recordTool(aiToolAuditEntry{
-				Actor: "sreyun", Tool: tool, Action: "auto_approve", Approved: true,
+				Actor: actor, Tool: tool, Action: "auto_approve", Approved: true,
 				Detail: detail + " args_hash=" + argsHash + " reason=ai_auto_approve",
 			})
 		}
@@ -602,44 +621,100 @@ func (h *SreyunCore) sreyunWriteBlocked(tool, detail string, args map[string]any
 	if strings.TrimSpace(approvalID) == "" {
 		if h.s.aiGov != nil {
 			h.s.aiGov.recordTool(aiToolAuditEntry{
-				Actor: "sreyun", Tool: tool, Action: tool, Approved: false, Blocked: true,
+				Actor: actor, Tool: tool, Action: tool, Approved: false, Blocked: true,
 				Detail: detail + " args_hash=" + argsHash + " reason=missing_approval_id",
 			})
 		}
-		return fmt.Sprintf("工具 %s 属于高风险写操作：请先 POST /api/v1/ai/write-approval 签发 approval_id（可附 args_hash=%s），再调用工具。", tool, argsHash), true
+		// The approval endpoint rejects requests without args_hash (no blank-hash
+		// universal tokens), so say it is required, not optional.
+		return fmt.Sprintf("工具 %s 属于高风险写操作，需要审批：args_hash=%s。请先 %s 签发 approval_id（tool=%s，args_hash 必填且须为上述值），再携带 approval_id 以完全相同的参数重新调用。",
+			tool, argsHash, writeApprovalRequiredMarker, tool), true
 	}
-	if h.s.aiGov == nil || !h.s.aiGov.consumeWriteApproval(approvalID, tool, argsHash) {
+	var approval writeApproval
+	approved := false
+	if h.s.aiGov != nil {
+		approval, approved = h.s.aiGov.consumeWriteApprovalEx(approvalID, tool, argsHash)
+	}
+	if !approved {
 		if h.s.aiGov != nil {
 			h.s.aiGov.recordTool(aiToolAuditEntry{
-				Actor: "sreyun", Tool: tool, Action: "bad_approval", Approved: false, Blocked: true,
-				Detail: detail + " approval_id=" + approvalID,
+				Actor: actor, Tool: tool, Action: "bad_approval", Approved: false, Blocked: true,
+				Detail: detail + " approval_id=" + approvalID + " args_hash=" + argsHash,
 			})
 		}
 		return "approval_id 无效、已过期或不匹配工具参数。", true
 	}
 	h.s.aiGov.recordTool(aiToolAuditEntry{
-		Actor: "sreyun", Tool: tool, Action: "approved_token", Approved: true,
-		Detail: detail + " approval_id=" + approvalID,
+		Actor: actor, Tool: tool, Action: "approved_token", Approved: true,
+		Detail: detail + " approval_id=" + approvalID + " issued_by=" + firstNonEmpty(approval.Actor, "-"),
 	})
 	return "", false
+}
+
+// maxAIScaleReplicas caps what an AI-driven k8s_scale may request.
+const maxAIScaleReplicas = 1000
+
+// parseScaleReplicas strictly parses k8s_scale's replicas argument. A missing or
+// malformed value used to fall through as 0 and scale the Deployment down to
+// nothing; scaling to 0 now also needs an explicit allow_zero=true (which is part
+// of the approval hash).
+func parseScaleReplicas(args map[string]any) (int32, error) {
+	raw, present := args["replicas"]
+	if !present || raw == nil {
+		return 0, fmt.Errorf("replicas 必填且须为 0~%d 的整数", maxAIScaleReplicas)
+	}
+	var n int64
+	switch v := raw.(type) {
+	case float64:
+		if v != math.Trunc(v) || math.IsInf(v, 0) || math.IsNaN(v) {
+			return 0, fmt.Errorf("replicas 须为整数，收到 %v", v)
+		}
+		if v < 0 || v > maxAIScaleReplicas {
+			return 0, fmt.Errorf("replicas 须在 0~%d 之间，收到 %v", maxAIScaleReplicas, v)
+		}
+		n = int64(v)
+	case int:
+		n = int64(v)
+	case int64:
+		n = v
+	case json.Number:
+		i, err := v.Int64()
+		if err != nil {
+			return 0, fmt.Errorf("replicas 须为整数，收到 %q", v.String())
+		}
+		n = i
+	case string:
+		i, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("replicas 须为整数，收到 %q", v)
+		}
+		n = i
+	default:
+		return 0, fmt.Errorf("replicas 须为整数，收到 %T", raw)
+	}
+	if n < 0 || n > maxAIScaleReplicas {
+		return 0, fmt.Errorf("replicas 须在 0~%d 之间，收到 %d", maxAIScaleReplicas, n)
+	}
+	if n == 0 {
+		if allow, _ := args["allow_zero"].(bool); !allow {
+			return 0, fmt.Errorf("replicas=0 会停掉该 Deployment 的全部副本；确需缩容到 0 请同时传 allow_zero=true")
+		}
+	}
+	return int32(n), nil
 }
 
 func (h *SreyunCore) execK8sScale(args map[string]any) (string, error) {
 	cid, _ := args["cluster_id"].(string)
 	ns, _ := args["namespace"].(string)
 	name, _ := args["name"].(string)
+	// Validate before the approval gate: a malformed request must neither run
+	// nor consume a one-shot approval.
+	replicas, err := parseScaleReplicas(args)
+	if err != nil {
+		return "k8s_scale 参数无效：" + err.Error(), nil
+	}
 	if msg, blocked := h.sreyunWriteBlocked("k8s_scale", cid+"/"+ns+"/"+name, args); blocked {
 		return msg, nil
-	}
-	var replicas int32
-	switch v := args["replicas"].(type) {
-	case float64:
-		replicas = int32(v)
-	case string:
-		n, _ := strconv.Atoi(v)
-		replicas = int32(n)
-	case int:
-		replicas = int32(v)
 	}
 	c, ok := h.s.cfg.GetK8sCluster(cid)
 	if !ok || !c.Enabled {
@@ -654,7 +729,7 @@ func (h *SreyunCore) execK8sScale(args map[string]any) (string, error) {
 		return "", err
 	}
 	if h.s.store != nil {
-		h.s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: "sreyun",
+		h.s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: writeToolActor(args),
 			Message: fmt.Sprintf("Sreyun K8s Scale：集群=%s ns=%s deploy=%s replicas=%d→%d", c.Name, ns, name, old, replicas)})
 	}
 	return fmt.Sprintf("ok scale %s/%s %d→%d", ns, name, old, replicas), nil
@@ -679,7 +754,7 @@ func (h *SreyunCore) execK8sRestart(args map[string]any) (string, error) {
 		return "", err
 	}
 	if h.s.store != nil {
-		h.s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: "sreyun",
+		h.s.store.AddLog(LogEntry{Kind: KindOperation, Level: "warning", Actor: writeToolActor(args),
 			Message: fmt.Sprintf("Sreyun K8s Restart：集群=%s ns=%s deploy=%s", c.Name, ns, name)})
 	}
 	return fmt.Sprintf("ok restart %s/%s", ns, name), nil

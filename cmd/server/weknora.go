@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -30,7 +33,50 @@ const (
 	weknoraKBCacheTTL   = 5 * time.Minute
 	weknoraFanOutMax    = 8 // 并行检索的最大并发
 	weknoraFanOutThresh = 2 // 批量结果少于此数时尝试 fan-out 补全
+	// weknoraFanOutMaxKBs caps how many knowledge bases one search fans out to
+	// (each costs up to three requests); the batch request still covers all.
+	weknoraFanOutMaxKBs = 16
+	// weknoraOverrideMaxKBs caps model-supplied knowledge_base_ids.
+	weknoraOverrideMaxKBs = 10
+	// weknoraSearchDeadline bounds one whole search (batch + fan-out + legacy),
+	// below the 45s tool timeout so no work outlives the tool call.
+	weknoraSearchDeadline = 40 * time.Second
 )
+
+// weknoraKBIDRE is the accepted shape of a knowledge-base id supplied by the
+// model. IDs end up in a URL path (/knowledge-bases/<id>/hybrid-search) sent
+// with the stored X-API-Key, so "../" style values must never get through.
+var weknoraKBIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// sanitizeWeKnoraOverrideKBIDs validates model-supplied knowledge_base_ids:
+// strict charset, at most weknoraOverrideMaxKBs, and — when the admin has
+// configured an allow-list — only ids on that list. It errors when nothing
+// usable remains, rather than silently widening the search.
+func sanitizeWeKnoraOverrideKBIDs(raw string, adminIDs []string) ([]string, error) {
+	ids := parseWeKnoraKBIDs(raw)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	allowed := map[string]bool{}
+	for _, id := range adminIDs {
+		allowed[id] = true
+	}
+	out := make([]string, 0, len(ids))
+	var rejected []string
+	for _, id := range ids {
+		if !weknoraKBIDRE.MatchString(id) || (len(allowed) > 0 && !allowed[id]) {
+			rejected = append(rejected, trimLine(id, 64))
+			continue
+		}
+		if len(out) < weknoraOverrideMaxKBs {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("指定的知识库 ID 无效或不在管理员允许的范围内：%s", strings.Join(rejected, ", "))
+	}
+	return out, nil
+}
 
 // weknoraConfigured 判断是否已填写可用的 WeKnora 对接参数（开关 + URL + Key）。
 func weknoraConfigured(cfg AIConfig) bool {
@@ -139,7 +185,13 @@ type weknoraSearchMeta struct {
 
 // weknoraSearch 调用 WeKnora 知识搜索，返回格式化文本（供工具/测试使用）。
 func weknoraSearch(cfg AIConfig, query string, topK int, overrideKBIDs []string) (string, error) {
-	chunks, _, err := weknoraSearchChunksMeta(cfg, query, topK, overrideKBIDs)
+	return weknoraSearchCtx(context.Background(), cfg, query, topK, overrideKBIDs)
+}
+
+// weknoraSearchCtx is weknoraSearch bound to ctx: a disconnected chat or an
+// expired tool call stops every in-flight WeKnora request.
+func weknoraSearchCtx(ctx context.Context, cfg AIConfig, query string, topK int, overrideKBIDs []string) (string, error) {
+	chunks, _, err := weknoraSearchChunksMetaCtx(ctx, cfg, query, topK, overrideKBIDs)
 	if err != nil {
 		markWeKnoraFail(err)
 		return "", err
@@ -154,6 +206,15 @@ func weknoraSearchChunks(cfg AIConfig, query string, topK int, overrideKBIDs []s
 }
 
 func weknoraSearchChunksMeta(cfg AIConfig, query string, topK int, overrideKBIDs []string) ([]weknoraChunk, weknoraSearchMeta, error) {
+	return weknoraSearchChunksMetaCtx(context.Background(), cfg, query, topK, overrideKBIDs)
+}
+
+func weknoraSearchChunksMetaCtx(ctx context.Context, cfg AIConfig, query string, topK int, overrideKBIDs []string) ([]weknoraChunk, weknoraSearchMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, weknoraSearchDeadline)
+	defer cancel()
 	meta := weknoraSearchMeta{}
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -176,7 +237,7 @@ func weknoraSearchChunksMeta(cfg AIConfig, query string, topK int, overrideKBIDs
 		kbIDs = parseWeKnoraKBIDs(cfg.WeKnoraKnowledgeBaseIDs)
 	}
 	if len(kbIDs) == 0 {
-		listed, err := weknoraListKnowledgeBases(base, key, false)
+		listed, err := weknoraListKnowledgeBasesCtx(ctx, base, key, false)
 		if err != nil {
 			return nil, meta, fmt.Errorf("未配置知识库 ID，且拉取可见库失败: %w（可手动填写知识库 ID，或检查 API Key 权限）", err)
 		}
@@ -192,7 +253,7 @@ func weknoraSearchChunksMeta(cfg AIConfig, query string, topK int, overrideKBIDs
 	client := newGuardedHTTPClient(25 * time.Second)
 
 	// 1) 优先批量 knowledge-search（官方多库参数）
-	chunks, err := weknoraDoKnowledgeSearch(client, base, key, query, topK, kbIDs)
+	chunks, err := weknoraDoKnowledgeSearch(ctx, client, base, key, query, topK, kbIDs)
 	if err == nil && len(chunks) >= weknoraFanOutThresh {
 		meta.Strategy = "batch"
 		meta.HitCount = len(chunks)
@@ -200,10 +261,25 @@ func weknoraSearchChunksMeta(cfg AIConfig, query string, topK int, overrideKBIDs
 	}
 	batchErr := err
 	batchHits := len(chunks)
+	if ctx.Err() != nil { // 已超时 / 客户端已断开：不再发起 fan-out
+		if batchErr == nil {
+			batchErr = ctx.Err()
+		}
+		if len(chunks) > 0 {
+			meta.Strategy = "batch"
+			meta.HitCount = len(chunks)
+			return truncateWeKnoraChunks(chunks, topK), meta, nil
+		}
+		return nil, meta, fmt.Errorf("WeKnora 检索已取消或超时: %w", batchErr)
+	}
 
 	// 2) 批量失败、或命中过少：按库 fan-out（knowledge-search → hybrid-search）
 	if len(kbIDs) >= 1 {
-		fanHits, fanErrs := weknoraFanOutSearch(client, base, key, query, topK, kbIDs)
+		fanIDs := kbIDs
+		if len(fanIDs) > weknoraFanOutMaxKBs {
+			fanIDs = fanIDs[:weknoraFanOutMaxKBs]
+		}
+		fanHits, fanErrs := weknoraFanOutSearch(ctx, client, base, key, query, topK, fanIDs)
 		merged := mergeWeKnoraChunks(chunks, fanHits)
 		if len(merged) > 0 {
 			meta.Strategy = "fanout"
@@ -223,11 +299,13 @@ func weknoraSearchChunksMeta(cfg AIConfig, query string, topK int, overrideKBIDs
 
 	// 3) 极端兜底：无 KB 范围再试一次（兼容旧部署）
 	if batchErr != nil {
-		legacy, lerr := weknoraDoKnowledgeSearch(client, base, key, query, topK, nil)
-		if lerr == nil {
-			meta.Strategy = "legacy"
-			meta.HitCount = len(legacy)
-			return truncateWeKnoraChunks(legacy, topK), meta, nil
+		if ctx.Err() == nil {
+			legacy, lerr := weknoraDoKnowledgeSearch(ctx, client, base, key, query, topK, nil)
+			if lerr == nil {
+				meta.Strategy = "legacy"
+				meta.HitCount = len(legacy)
+				return truncateWeKnoraChunks(legacy, topK), meta, nil
+			}
 		}
 		return nil, meta, batchErr
 	}
@@ -249,6 +327,10 @@ func weknoraKBInfoIDs(kbs []weknoraKBInfo) []string {
 
 // weknoraListKnowledgeBases 拉取当前 Key 可见的知识库列表（可走短缓存）。
 func weknoraListKnowledgeBases(base, apiKey string, bypassCache bool) ([]weknoraKBInfo, error) {
+	return weknoraListKnowledgeBasesCtx(context.Background(), base, apiKey, bypassCache)
+}
+
+func weknoraListKnowledgeBasesCtx(ctx context.Context, base, apiKey string, bypassCache bool) ([]weknoraKBInfo, error) {
 	base = normalizeWeKnoraBaseURL(base)
 	apiKey = strings.TrimSpace(apiKey)
 	if base == "" || apiKey == "" {
@@ -265,7 +347,7 @@ func weknoraListKnowledgeBases(base, apiKey string, bypassCache bool) ([]weknora
 		weknoraKBCacheMu.Unlock()
 	}
 
-	req, err := http.NewRequest(http.MethodGet, base+weknoraListKBPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+weknoraListKBPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +432,7 @@ func parseWeKnoraKBListResponse(raw []byte) ([]weknoraKBInfo, error) {
 	return nil, nil
 }
 
-func weknoraDoKnowledgeSearch(client *http.Client, base, apiKey, query string, topK int, kbIDs []string) ([]weknoraChunk, error) {
+func weknoraDoKnowledgeSearch(ctx context.Context, client *http.Client, base, apiKey, query string, topK int, kbIDs []string) ([]weknoraChunk, error) {
 	body := weknoraSearchReq{Query: query, TopK: topK, MatchCount: topK}
 	switch {
 	case len(kbIDs) == 1:
@@ -364,7 +446,7 @@ func weknoraDoKnowledgeSearch(client *http.Client, base, apiKey, query string, t
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, base+weknoraSearchPath, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+weknoraSearchPath, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +464,7 @@ func weknoraDoKnowledgeSearch(client *http.Client, base, apiKey, query string, t
 	return parseWeKnoraSearchResponse(raw)
 }
 
-func weknoraFanOutSearch(client *http.Client, base, apiKey, query string, topK int, kbIDs []string) ([]weknoraChunk, []string) {
+func weknoraFanOutSearch(ctx context.Context, client *http.Client, base, apiKey, query string, topK int, kbIDs []string) ([]weknoraChunk, []string) {
 	type result struct {
 		chunks []weknoraChunk
 		err    string
@@ -399,9 +481,14 @@ func weknoraFanOutSearch(client *http.Client, base, apiKey, query string, topK i
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done(): // 不再排队启动新的分库请求
+				outCh <- result{err: id + ": " + ctx.Err().Error()}
+				return
+			}
 			defer func() { <-sem }()
-			chunks, err := weknoraDoKnowledgeSearch(client, base, apiKey, query, perKB, []string{id})
+			chunks, err := weknoraDoKnowledgeSearch(ctx, client, base, apiKey, query, perKB, []string{id})
 			if err == nil && len(chunks) > 0 {
 				for i := range chunks {
 					if chunks[i].KnowledgeBaseID == "" {
@@ -412,7 +499,7 @@ func weknoraFanOutSearch(client *http.Client, base, apiKey, query string, topK i
 				return
 			}
 			// hybrid-search 回退
-			hchunks, herr := weknoraDoHybridSearch(client, base, apiKey, id, query, perKB)
+			hchunks, herr := weknoraDoHybridSearch(ctx, client, base, apiKey, id, query, perKB)
 			if herr == nil && len(hchunks) > 0 {
 				for i := range hchunks {
 					if hchunks[i].KnowledgeBaseID == "" {
@@ -454,7 +541,7 @@ func weknoraFanOutSearch(client *http.Client, base, apiKey, query string, topK i
 }
 
 // weknoraDoHybridSearch 调用 GET /knowledge-bases/:id/hybrid-search（文档要求 GET + JSON body）。
-func weknoraDoHybridSearch(client *http.Client, base, apiKey, kbID, query string, topK int) ([]weknoraChunk, error) {
+func weknoraDoHybridSearch(ctx context.Context, client *http.Client, base, apiKey, kbID, query string, topK int) ([]weknoraChunk, error) {
 	kbID = strings.TrimSpace(kbID)
 	if kbID == "" {
 		return nil, fmt.Errorf("空知识库 ID")
@@ -465,9 +552,11 @@ func weknoraDoHybridSearch(client *http.Client, base, apiKey, kbID, query string
 		"vector_threshold":  0.3,
 		"keyword_threshold": 0.3,
 	})
-	url := base + "/knowledge-bases/" + kbID + "/hybrid-search"
+	// The id is a path segment: escape it so it can never climb to another endpoint.
+	endpoint := base + "/knowledge-bases/" + url.PathEscape(kbID) + "/hybrid-search"
+	status := 0
 	do := func(method string) ([]weknoraChunk, error) {
-		req, err := http.NewRequest(method, url, bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
 		}
@@ -478,6 +567,7 @@ func weknoraDoHybridSearch(client *http.Client, base, apiKey, kbID, query string
 			return nil, err
 		}
 		defer resp.Body.Close()
+		status = resp.StatusCode
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, trimLine(string(raw), 160))
@@ -487,6 +577,10 @@ func weknoraDoHybridSearch(client *http.Client, base, apiKey, kbID, query string
 	chunks, err := do(http.MethodGet)
 	if err == nil {
 		return chunks, nil
+	}
+	// 鉴权失败（POST 也不会通过）或已取消 / 超时：不再重试
+	if status == http.StatusUnauthorized || status == http.StatusForbidden || ctx.Err() != nil {
+		return nil, err
 	}
 	// 部分网关/反向代理禁止 GET body，再试 POST
 	chunks2, err2 := do(http.MethodPost)

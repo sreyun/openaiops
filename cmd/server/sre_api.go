@@ -3808,6 +3808,21 @@ func (s *Server) processMemoryJob(job memoryJob) {
 	if len(emb) == 0 {
 		return
 	}
+	// 用户偏好按 source（preference:<key>:<用户>）一行一条、新值覆盖旧值；绝不走下面的
+	// 语义去重——不同用户的同类偏好向量高度相似，会被合并进别人的记录里（串用户）。
+	if job.kind == "preference" {
+		if id, ok := s.pg.memoryIDBySource(job.kind, job.source); ok {
+			if err := s.pg.replaceMemoryContent(id, content, emb); err != nil {
+				slog.Warn("更新用户偏好失败", "source", job.source, "err", err)
+			}
+			return
+		}
+		if err := s.pg.insertMemoryEmbeddingScoped(job.kind, job.source, content, emb, time.Now().Unix(),
+			job.serviceID, job.category, job.verified); err != nil {
+			slog.Warn("保存用户偏好失败", "source", job.source, "err", err)
+		}
+		return
+	}
 	// 去重检查：同 kind 内余弦距离 < 0.12 视为重复，合并并继承/提升 verified 与作用域
 	if dup, dupID, _ := s.pg.hasDuplicateMemory(emb, job.kind); dup {
 		appendContent := content
@@ -3890,7 +3905,8 @@ func (s *Server) retrieveMemoryWithCitations(preferKind, userMsg string, topK in
 	var found []memoryHit
 	var err error
 	if preferKind == "diagnosis" {
-		found, err = s.pg.searchMemoryByKinds(emb, []string{"resolution", "diagnosis", "experience", "knowledge", "pitfall", "prompt_hint", "forecast_bias", "preference"}, fetch)
+		// 不含 preference：用户偏好按所有者注入（loadPreferenceHints），不能进跨用户的诊断检索。
+		found, err = s.pg.searchMemoryByKinds(emb, []string{"resolution", "diagnosis", "experience", "knowledge", "pitfall", "prompt_hint", "forecast_bias"}, fetch)
 	} else {
 		found, err = s.pg.searchMemoryByKind(emb, preferKind, fetch)
 	}

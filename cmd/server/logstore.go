@@ -293,6 +293,30 @@ func (ls *logStore) errorCount(since int64) int {
 	return n
 }
 
+// errorCountVisible counts error lines since a timestamp whose host passes
+// visible. A nil visible counts every line (same as errorCount). The predicate
+// runs outside the store lock: lines are bucketed per host first.
+func (ls *logStore) errorCountVisible(since int64, visible func(hostID string) bool) int {
+	if visible == nil {
+		return ls.errorCount(since)
+	}
+	perHost := map[string]int{}
+	ls.mu.RLock()
+	for _, l := range ls.logs {
+		if l.Ts >= since && l.Level == "error" {
+			perHost[l.HostID]++
+		}
+	}
+	ls.mu.RUnlock()
+	n := 0
+	for hostID, c := range perHost {
+		if hostID != "" && visible(hostID) {
+			n += c
+		}
+	}
+	return n
+}
+
 func (ls *logStore) count() int {
 	ls.mu.RLock()
 	defer ls.mu.RUnlock()

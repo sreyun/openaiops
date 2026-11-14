@@ -6145,6 +6145,8 @@ async function sendAIChat(){
       },
       (t)=>{ // 工具状态帧：run 追加 chip，ok/err 更新最近的同名 run chip
         if(!t||!t.name) return;
+        // 写工具因缺审批被拦截：记下工具名与 args_hash，供「签发写工具审批」预填
+        if(t.args_hash) window._AI_LAST_WRITE_BLOCK={tool:String(t.approval_tool||t.name),args_hash:String(t.args_hash)};
         if(t.state==="run") toolStates.push({name:t.name,state:"run"});
         else { for(let i=toolStates.length-1;i>=0;i--){ if(toolStates[i].name===t.name&&toolStates[i].state==="run"){ toolStates[i].state=t.state; break; } } }
         if(pending && !streamed){ streamed=true; }
@@ -6608,22 +6610,30 @@ document.addEventListener("click",e=>{
   const wrap=document.querySelector(".ai-composer-more");
   if(wrap&&!wrap.contains(e.target)) closeAIComposerMenu();
 });
+// 写工具审批：服务端要求 args_hash（审批绑定参数摘要，禁止空哈希万能令牌）。
+// 被拦截的写工具会在 tool 帧里带回 approval_tool + args_hash（见 sendAIChat 的 onTool），这里预填。
 safeAddEventListener("aiWriteApprovalBtn","click",async()=>{
   closeAIComposerMenu();
-  const tool=prompt("签发写工具审批：工具名（如 k8s_scale）","k8s_scale");
-  if(!tool) return;
+  const last=window._AI_LAST_WRITE_BLOCK||null;
+  const tool=prompt(I18N.t("sre.write_approval_tool_prompt","签发写工具审批：工具名（如 k8s_scale）"),(last&&last.tool)||"k8s_scale");
+  if(!tool||!tool.trim()) return;
+  const hashDefault=(last&&last.tool===tool.trim())?(last.args_hash||""):"";
+  const argsHash=prompt(I18N.t("sre.write_approval_hash_prompt","参数摘要 args_hash（被拦截的写工具提示中给出）"),hashDefault);
+  if(argsHash===null) return;
+  if(!/^[0-9a-f]{16}$/i.test(argsHash.trim())){ toast(I18N.t("sre.write_approval_hash_required","args_hash 必填：请先让 AI 调用一次该写工具，被拦截后再签发审批"),"err"); return; }
   try{
     const r=await fetch(`${API}/ai/write-approval`,{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({tool:tool.trim(),ttl_sec:600})});
+      body:JSON.stringify({tool:tool.trim(),args_hash:argsHash.trim().toLowerCase(),ttl_sec:600})});
     const j=await r.json().catch(()=>({}));
-    if(!r.ok){ toast(j.error||"签发失败","err"); return; }
+    if(!r.ok){ toast(j.error||I18N.t("sre.write_approval_failed","签发失败"),"err"); return; }
     window._AI_WRITE_APPROVAL={id:j.approval_id,tool:j.tool,expires_at:j.expires_at,args_hash:j.args_hash||""};
+    window._AI_LAST_WRITE_BLOCK=null;
     const hint=$("aiWriteApprovalHint");
     if(hint){
       hint.style.display="";
-      hint.innerHTML=`<span class="badge ok">写审批</span> <span class="mono">${esc(j.tool)}</span> · <code>${esc(j.approval_id)}</code> · ${j.ttl_sec||600}s 内下一则消息自动附带`;
+      hint.innerHTML=`<span class="badge ok">${esc(I18N.t("sre.write_approval_badge","写审批"))}</span> <span class="mono">${esc(j.tool)}</span> · <code>${esc(j.approval_id)}</code> · ${Number(j.ttl_sec)||600}s ${esc(I18N.t("sre.write_approval_hint_suffix","内下一则消息自动附带"))}`;
     }
-    toast("写审批已签发","ok");
+    toast(I18N.t("sre.write_approval_issued","写审批已签发"),"ok");
   }catch(e){ toast(String(e),"err"); }
 });
 safeAddEventListener("skillsExportBtn","click",exportCustomerSkills);
