@@ -13,7 +13,57 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+// maxAuthBodyBytes bounds the JSON body of the public / self-service auth
+// endpoints. bodyLimitMiddleware allows 100 MiB for upload routes; these
+// handlers must never buffer that much (unauthenticated memory exhaustion).
+const maxAuthBodyBytes = 64 << 10
+
+// decodeAuthJSON decodes a small auth/recovery JSON body with a hard size cap.
+func decodeAuthJSON(r *http.Request, v any) error {
+	return json.NewDecoder(io.LimitReader(r.Body, maxAuthBodyBytes)).Decode(v)
+}
+
+// reauthKey namespaces the per-account limiter used for password
+// re-verification on an existing session (change password, disable MFA,
+// change e-mail / phone), separate from the login counter.
+func reauthKey(username string) string { return "reauth:" + username }
+
+// reauthAllowed rejects (429) a session whose account has too many recent
+// failed password re-verifications. Without it any logged-in user could run
+// ~30 PBKDF2 verifications per second (CPU DoS) and brute-force the account's
+// real password through a hijacked session.
+func (s *Server) reauthAllowed(w http.ResponseWriter, r *http.Request, username string) bool {
+	if s.auth.loginAccountAllowed(reauthKey(username)) {
+		return true
+	}
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": Tr(r, "auth.too_many_attempts")})
+	return false
+}
+
+// verifyReauthPassword checks password for acc and records the outcome on the
+// re-verification limiter.
+func (s *Server) verifyReauthPassword(acc AccountConfig, password string) bool {
+	if len(password) <= maxPasswordBytes && verifyPassword(password, acc.Salt, acc.Hash) {
+		s.auth.loginAccountReset(reauthKey(acc.Username))
+		return true
+	}
+	s.auth.loginAccountFailed(reauthKey(acc.Username))
+	return false
+}
+
+// renameActorRecords repoints every username-keyed record used by
+// separation-of-duties checks after a self rename.
+func (s *Server) renameActorRecords(oldName, newName string) {
+	if s.sqlChanges != nil {
+		s.sqlChanges.RenameActor(oldName, newName)
+	}
+	if s.changes != nil {
+		s.changes.RenameActor(oldName, newName)
+	}
+}
 
 // isPublicPath reports whether a request may proceed without a session:
 // the dashboard shell + static assets, agent register/report, the install /
@@ -98,11 +148,18 @@ func (s *Server) currentUser(r *http.Request) (AccountConfig, bool) {
 	return s.cfg.UserByName(name)
 }
 
+// maxPasswordBytes caps any new password. Checked before any other work so a
+// huge value from a public endpoint (reset-password) costs nothing.
+const maxPasswordBytes = 1024
+
 // validatePasswordStrength enforces the account password policy: at least 8
 // characters including an uppercase letter, a lowercase letter, a digit and a
-// special (non-alphanumeric) character.
+// special (non-alphanumeric) character, at most maxPasswordBytes bytes.
+// Callers validate exactly the string they store (no TrimSpace): validating a
+// trimmed copy while storing the raw value rejected e.g. "Password1 " that the
+// browser-side pwPolicyOK accepts, after a one-time reset token was burned.
 func validatePasswordStrength(pw string) bool {
-	if len([]rune(pw)) < 8 {
+	if len(pw) > maxPasswordBytes || utf8.RuneCountInString(pw) < 8 {
 		return false
 	}
 	var up, lo, dg, sp bool
@@ -660,6 +717,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"username": acc.Username, "display_name": acc.DisplayName, "email": acc.Email, "phone": acc.Phone,
 		"mfa_enabled": acc.MFAEnabled, "role": acc.Role,
 		"must_change_password": acc.MustChangePassword,
+		// Restricted (MFA-enrollment-only) session — e.g. after an SSO login while
+		// global MFA is enforced: the SPA opens the forced enrollment dialog.
+		"require_mfa_setup": s.auth.isRestricted(r),
 	})
 }
 
@@ -670,14 +730,59 @@ func (s *Server) handleSetProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Username    string `json:"username"`
-		DisplayName string `json:"display_name"`
-		Email       string `json:"email"`
-		Phone       string `json:"phone"`
+		Username        string `json:"username"`
+		DisplayName     string `json:"display_name"`
+		Email           string `json:"email"`
+		Phone           string `json:"phone"`
+		CurrentPassword string `json:"current_password"` // required when email / phone change
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxProfileBodyBytes)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
+	}
+	display := strings.TrimSpace(req.DisplayName)
+	email := strings.TrimSpace(req.Email)
+	phone := strings.TrimSpace(req.Phone)
+	// Field caps: these land in the single persisted config row that every save
+	// rewrites, so the lowest role must not be able to park megabytes in it.
+	if utf8.RuneCountInString(display) > maxProfileDisplayNameRunes {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "user.display_name_too_long", maxProfileDisplayNameRunes)})
+		return
+	}
+	if email != "" && !validEmail(email) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "user.invalid_email")})
+		return
+	}
+	if phone != "" && !validProfilePhone(phone) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "user.invalid_phone")})
+		return
+	}
+	// E-mail and phone are account-recovery / login identifiers (password reset
+	// by e-mail code, SMS login with no password). Changing them on the strength
+	// of a session alone turned any hijacked session into a permanent takeover,
+	// so require the current password and refuse identifiers another account uses.
+	emailChanged := !strings.EqualFold(email, strings.TrimSpace(acc.Email))
+	phoneChanged := phone != strings.TrimSpace(acc.Phone)
+	if emailChanged || phoneChanged {
+		if !s.reauthAllowed(w, r, acc.Username) {
+			return
+		}
+		if req.CurrentPassword == "" {
+			writeAPIError(w, r, http.StatusBadRequest, "reauth_required", Tr(r, "auth.current_password_required"))
+			return
+		}
+		if !s.verifyReauthPassword(acc, req.CurrentPassword) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.wrong_password")})
+			return
+		}
+		if emailChanged && s.cfg.emailUsedByOther(email, acc.Username) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": Tr(r, "user.email_in_use")})
+			return
+		}
+		if phoneChanged && s.cfg.phoneUsedByOther(phone, acc.Username) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": Tr(r, "user.phone_in_use")})
+			return
+		}
 	}
 	name := acc.Username
 	// Optional self-rename: validate, apply, then repoint the session so the
@@ -694,13 +799,25 @@ func (s *Server) handleSetProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.auth.renameSessions(oldName, uname)
-		if s.sqlChanges != nil {
-			s.sqlChanges.RenameActor(oldName, uname)
-		}
+		s.renameActorRecords(oldName, uname)
 		name = uname
 	}
-	_ = s.cfg.SetUserProfile(name, strings.TrimSpace(req.DisplayName), strings.TrimSpace(req.Email), strings.TrimSpace(req.Phone))
-	s.store.AddLog(LogEntry{Kind: KindOperation, Level: "info", Actor: s.actorName(r), IP: s.clientIP(r), Message: Tz("log.update_profile", name)})
+	if err := s.cfg.SetUserProfile(name, display, email, phone); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	msg := Tz("log.update_profile", name)
+	if emailChanged {
+		msg += fmt.Sprintf(" [email %s → %s]", maskEmail(acc.Email), maskEmail(email))
+	}
+	if phoneChanged {
+		msg += fmt.Sprintf(" [phone %s → %s]", maskPhone(acc.Phone), maskPhone(phone))
+	}
+	level := "info"
+	if emailChanged || phoneChanged {
+		level = "warning"
+	}
+	s.store.AddLog(LogEntry{Kind: KindOperation, Level: level, Actor: s.actorName(r), IP: s.clientIP(r), Message: msg})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": name})
 }
 
@@ -726,12 +843,12 @@ func (s *Server) handleLoginSMSCode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Phone string `json:"phone"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
 	phone := strings.TrimSpace(req.Phone)
-	if phone == "" {
+	if phone == "" || len(phone) > maxProfilePhoneLen {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "login.phone_required")})
 		return
 	}
@@ -744,14 +861,19 @@ func (s *Server) handleLoginSMSCode(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, r, http.StatusServiceUnavailable, "sms_unavailable", Tr(r, "login.sms_unavailable"))
 		return
 	}
-	// Check if phone is registered — do not reveal existence.
-	_, found := s.cfg.UserByPhone(phone)
-	if !found {
-		time.Sleep(80 * time.Millisecond)
-		writeJSON(w, http.StatusOK, map[string]any{"message": Tr(r, "login.sms_sent")})
+	// Every outcome below answers with the same 200 "sms_sent": a 429 (rate limit)
+	// or 502 (provider failure) seen only for registered numbers was a phone-number
+	// enumeration oracle. The real reason is logged server-side; a code sent less
+	// than 60s ago stays valid for its 5-minute life.
+	sent := func() { writeJSON(w, http.StatusOK, map[string]any{"message": Tr(r, "login.sms_sent")}) }
+	// A client already locked out by failed logins gets no SMS codes either
+	// (independent of the number, so it reveals nothing about it).
+	if !s.auth.loginAllowed(s.clientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": Tr(r, "auth.too_many_attempts")})
 		return
 	}
-	// Rate limit: 60s between sends
+	// Rate limit: 60s between sends to the same number — registered or not, so
+	// the limiter itself reveals nothing.
 	smsLastMu.Lock()
 	pruneExpiredTimeMap(smsLast, time.Now(), maxSMSLast, func(t time.Time) time.Time {
 		return t.Add(time.Hour)
@@ -759,11 +881,19 @@ func (s *Server) handleLoginSMSCode(w http.ResponseWriter, r *http.Request) {
 	last, exists := smsLast[phone]
 	if exists && time.Since(last) < 60*time.Second {
 		smsLastMu.Unlock()
-		writeAPIError(w, r, http.StatusTooManyRequests, "rate_limited", Tr(r, "recovery.rate_limited"))
+		slog.Info("login SMS rate-limited", "phone_suffix", maskPhone(phone))
+		sent()
 		return
 	}
 	smsLast[phone] = time.Now()
 	smsLastMu.Unlock()
+	// Check if phone is registered — do not reveal existence.
+	_, found := s.cfg.UserByPhone(phone)
+	if !found {
+		time.Sleep(80 * time.Millisecond)
+		sent()
+		return
+	}
 	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
 	if err != nil {
 		writeAPIError(w, r, http.StatusInternalServerError, "sms_gen_failed", "failed to generate code")
@@ -786,11 +916,12 @@ func (s *Server) handleLoginSMSCode(w http.ResponseWriter, r *http.Request) {
 		delete(smsCodes, phone)
 		smsCodeMu.Unlock()
 		slog.Warn("login SMS send failed", "err", err, "phone_suffix", maskPhone(phone))
-		writeAPIError(w, r, http.StatusBadGateway, "sms_send_failed", Tr(r, "login.sms_send_failed"))
+		s.store.AddLog(LogEntry{Kind: KindSystem, Level: "warning", Actor: s.actorName(r), IP: s.clientIP(r), Message: fmt.Sprintf("SMS login code to %s failed: %v", maskPhone(phone), err)})
+		sent()
 		return
 	}
 	s.store.AddLog(LogEntry{Kind: KindSystem, Level: "info", Actor: s.actorName(r), IP: s.clientIP(r), Message: fmt.Sprintf("SMS login code sent to %s", maskPhone(phone))})
-	writeJSON(w, http.StatusOK, map[string]any{"message": Tr(r, "login.sms_sent")})
+	sent()
 }
 
 func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
@@ -803,16 +934,20 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		Old string `json:"old"`
 		New string `json:"new"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
-	if !verifyPassword(req.Old, acc.Salt, acc.Hash) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.wrong_old_password")})
+	// Cheap policy check first, then the throttled PBKDF2 re-verification.
+	if !validatePasswordStrength(req.New) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.password_policy")})
 		return
 	}
-	if !validatePasswordStrength(strings.TrimSpace(req.New)) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.password_policy")})
+	if !s.reauthAllowed(w, r, acc.Username) {
+		return
+	}
+	if !s.verifyReauthPassword(acc, req.Old) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.wrong_old_password")})
 		return
 	}
 	_ = s.cfg.SetUserPassword(acc.Username, req.New)
@@ -853,11 +988,11 @@ func (s *Server) handleAccountInit(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
-	if !validatePasswordStrength(strings.TrimSpace(req.Password)) {
+	if !validatePasswordStrength(req.Password) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.password_policy")})
 		return
 	}
@@ -876,9 +1011,7 @@ func (s *Server) handleAccountInit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.auth.renameSessions(oldName, uname)
-		if s.sqlChanges != nil {
-			s.sqlChanges.RenameActor(oldName, uname)
-		}
+		s.renameActorRecords(oldName, uname)
 		name = uname
 	}
 	_ = s.cfg.SetUserPassword(name, req.Password)
@@ -933,11 +1066,20 @@ func (s *Server) handleMFAEnable(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": Tr(r, "auth.unauthorized")})
 		return
 	}
+	// Enrollment only: replacing an ACTIVE factor through this endpoint needed
+	// nothing but a session (no password, no code from the current authenticator),
+	// so a hijacked session could swap in the attacker's authenticator — locking
+	// the owner out and handing over the second factor recovery relies on. To
+	// change devices, disable MFA first (password-verified), then enroll again.
+	if acc.MFAEnabled {
+		writeAPIError(w, r, http.StatusConflict, "mfa_already_enabled", Tr(r, "auth.mfa_already_enabled"))
+		return
+	}
 	var req struct {
 		Secret string `json:"secret"`
 		Code   string `json:"code"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
@@ -993,11 +1135,14 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
-	if !verifyPassword(req.Password, acc.Salt, acc.Hash) {
+	if !s.reauthAllowed(w, r, acc.Username) {
+		return
+	}
+	if !s.verifyReauthPassword(acc, req.Password) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "auth.wrong_password")})
 		return
 	}

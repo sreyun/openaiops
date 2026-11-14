@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,6 +53,7 @@ type ssoStateEntry struct {
 	Provider  string
 	Nonce     string
 	BindUser  string // non-empty = bind to this logged-in user
+	ClientIP  string // initiating client, for the per-IP outstanding-state cap
 	ExpiresAt int64
 }
 
@@ -59,6 +61,47 @@ var (
 	ssoStates   = map[string]ssoStateEntry{}
 	ssoStatesMu sync.Mutex
 )
+
+// oauthStateCookie binds an in-flight OIDC/SSO authorization request to the
+// browser that started it. The OAuth `state` alone is a server-side nonce: it
+// proves the callback answers *some* login we started, not that it arrives in
+// the same browser. Without this cookie an attacker could hand a victim their
+// own authorize URL (login CSRF), or — on the ?bind=1 flow — have the victim's
+// IdP identity bound to the attacker's local account.
+const oauthStateCookie = "aiops_oauth_state"
+
+func (s *Server) setOAuthStateCookie(w http.ResponseWriter, r *http.Request, state string) {
+	http.SetCookie(w, &http.Cookie{
+		Name: oauthStateCookie, Value: state, Path: "/", HttpOnly: true,
+		Secure: s.isHTTPS(r), SameSite: http.SameSiteLaxMode, MaxAge: int((10 * time.Minute) / time.Second),
+	})
+}
+
+func (s *Server) clearOAuthStateCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name: oauthStateCookie, Value: "", Path: "/", HttpOnly: true,
+		Secure: s.isHTTPS(r), SameSite: http.SameSiteLaxMode, MaxAge: -1,
+	})
+}
+
+// oauthStateCookieMatches reports whether the callback's state equals the one
+// stored in this browser's state cookie (constant-time).
+func oauthStateCookieMatches(r *http.Request, state string) bool {
+	if state == "" {
+		return false
+	}
+	c, err := r.Cookie(oauthStateCookie)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(state)) == 1
+}
+
+// ssoBindSessionOK verifies that a bind callback is completed by the same
+// logged-in account that started it (full session, not a restricted one).
+func (s *Server) ssoBindSessionOK(r *http.Request, bindUser string) bool {
+	return bindUser != "" && s.auth.fullSessionUser(r) == bindUser
+}
 
 // ssoProfile is the normalized identity returned by a provider adapter.
 type ssoProfile struct {
@@ -177,11 +220,18 @@ func (s *Server) ssoBindUsername(r *http.Request) (string, bool) {
 	if r.URL.Query().Get("bind") != "1" {
 		return "", false
 	}
-	acc, ok := s.currentUser(r)
-	if !ok || strings.TrimSpace(acc.Username) == "" {
+	// Full sessions only: the login routes are public, so authMiddleware's
+	// restricted (MFA-enrollment) / password-change-only gates never run here.
+	// Accepting such a session let a user bind an IdP account and then SSO-login
+	// to a full session, skipping the forced TOTP enrollment / password change.
+	name := strings.TrimSpace(s.auth.fullSessionUser(r))
+	if name == "" {
 		return "", false
 	}
-	return acc.Username, true
+	if _, ok := s.cfg.UserByName(name); !ok {
+		return "", false
+	}
+	return name, true
 }
 
 func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
@@ -202,9 +252,11 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	state := randomOIDCToken(24)
 	nonce := randomOIDCToken(16)
+	ip := s.clientIP(r)
 	ssoStatesMu.Lock()
 	pruneExpiredUnixMap(ssoStates, time.Now().Unix(), maxSSOStates, func(e ssoStateEntry) int64 { return e.ExpiresAt })
-	ssoStates[state] = ssoStateEntry{Provider: provider, Nonce: nonce, BindUser: bindUser, ExpiresAt: time.Now().Add(10 * time.Minute).Unix()}
+	capUnixMapPerClient(ssoStates, ip, maxOAuthPerIP, func(e ssoStateEntry) string { return e.ClientIP }, func(e ssoStateEntry) int64 { return e.ExpiresAt })
+	ssoStates[state] = ssoStateEntry{Provider: provider, Nonce: nonce, BindUser: bindUser, ClientIP: ip, ExpiresAt: time.Now().Add(10 * time.Minute).Unix()}
 	ssoStatesMu.Unlock()
 	redirect := s.ssoRedirectURL(r, provider, cfg)
 	authURL, err := ssoAuthorizeURL(provider, cfg, redirect, state)
@@ -212,6 +264,7 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		s.redirectSSOError(w, r, provider, "config")
 		return
 	}
+	s.setOAuthStateCookie(w, r, state)
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
@@ -240,8 +293,14 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	st, ok := ssoStates[state]
 	delete(ssoStates, state)
 	ssoStatesMu.Unlock()
-	if !ok || st.Provider != provider || time.Now().Unix() > st.ExpiresAt || code == "" {
+	cookieOK := oauthStateCookieMatches(r, state)
+	s.clearOAuthStateCookie(w, r)
+	if !ok || !cookieOK || st.Provider != provider || time.Now().Unix() > st.ExpiresAt || code == "" {
 		s.redirectSSOError(w, r, provider, "state")
+		return
+	}
+	if st.BindUser != "" && !s.ssoBindSessionOK(r, st.BindUser) {
+		s.redirectSSOError(w, r, provider, "bind_auth")
 		return
 	}
 	redirect := s.ssoRedirectURL(r, provider, cfg)
@@ -281,7 +340,24 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) finishSSOLogin(w http.ResponseWriter, r *http.Request, username, provider string) {
-	sessTok := s.auth.issueSession(username)
+	acc, ok := s.cfg.UserByName(username)
+	if !ok {
+		s.redirectSSOError(w, r, provider, "no_user")
+		return
+	}
+	// Same post-authentication policy as completeLogin: a forced password change
+	// and the global MFA enrollment requirement must not be bypassable by
+	// signing in through an IdP instead of the password form. The SPA reads the
+	// resulting session type from /api/v1/me and opens the matching dialog.
+	var sessTok string
+	switch {
+	case acc.MustChangePassword:
+		sessTok = s.auth.issuePasswordChangeSession(username)
+	case s.cfg.MFARequired() && !acc.MFAEnabled:
+		sessTok = s.auth.issueRestrictedSession(username)
+	default:
+		sessTok = s.auth.issueSession(username)
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: sessTok, Path: "/", HttpOnly: true,
 		Secure: s.isHTTPS(r), SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL / time.Second),
@@ -421,48 +497,56 @@ func (s *Server) provisionSSOUser(req ssoProvisionReq) (string, error) {
 	if !validRole(req.Role) {
 		return "", fmt.Errorf("SSO user has no mapped role")
 	}
+	// IdP-supplied profile fields are attacker-influenced (nicknames etc.): clamp
+	// them to the same limits the profile API enforces before they reach the
+	// persisted config.
+	req.DisplayName = clampProfileDisplayName(req.DisplayName)
+	if req.Email = strings.TrimSpace(req.Email); req.Email != "" && !validEmail(req.Email) {
+		req.Email = ""
+	}
 	if existing, ok := s.cfg.UserByIdentity(req.Provider, req.Subject); ok {
 		display := req.DisplayName
 		email := req.Email
 		if display == "" {
 			display = existing.DisplayName
 		}
-		if email == "" {
+		if email == "" || s.cfg.emailUsedByOther(email, existing.Username) {
+			// Never sync an IdP email that another account already uses: email is
+			// the recovery identifier and UserByEmail resolves the first match.
 			email = existing.Email
 		}
 		_ = s.cfg.UpdateUserMeta(existing.Username, display, email, req.Role)
 		return existing.Username, nil
 	}
 
+	// An unbound subject NEVER attaches to an existing local account by name.
+	// The username hint comes from fields the IdP user controls (WeChat/DingTalk
+	// nickname, OIDC preferred_username, the local part of any email), so the old
+	// "legacy OIDC: same username → bind in place" branch let anyone who could
+	// pick the nickname "admin" log in as the local admin with no password/TOTP.
+	// Existing accounts are linked only through the authenticated ?bind=1 flow.
+	if !req.AutoCreate {
+		return "", fmt.Errorf("user not provisioned; enable auto_create or create locally")
+	}
 	base := deriveSSOUsername(req.Provider, req.UsernameHint, req.Email, req.Subject)
 	if base == "" {
 		return "", fmt.Errorf("SSO user has no usable username")
 	}
-	// Legacy OIDC: same username without identity yet → bind in place.
-	if existing, ok := s.cfg.UserByName(base); ok {
-		if err := s.cfg.BindUserIdentity(existing.Username, req.Provider, req.Subject); err != nil {
-			return "", err
-		}
-		display := req.DisplayName
-		email := req.Email
-		if display == "" {
-			display = existing.DisplayName
-		}
-		if email == "" {
-			email = existing.Email
-		}
-		_ = s.cfg.UpdateUserMeta(existing.Username, display, email, req.Role)
-		return existing.Username, nil
-	}
-
-	if !req.AutoCreate {
-		return "", fmt.Errorf("user not provisioned; enable auto_create or create locally")
-	}
 	username := allocateSSOUsername(s.cfg, base)
+	if username == "" {
+		return "", fmt.Errorf("SSO user has no usable username")
+	}
 	pw := randomOIDCToken(24) + "Aa1!"
 	display := req.DisplayName
 	if display == "" {
 		display = username
+	}
+	if req.Email != "" {
+		if other, taken := s.cfg.UserByEmail(req.Email); taken && other.Username != username {
+			// Email is a recovery identifier: never create a second account that
+			// shares it (UserByEmail resolves to the first match).
+			req.Email = ""
+		}
 	}
 	if err := s.cfg.CreateUser(username, pw, display, req.Email, req.Role); err != nil {
 		return "", fmt.Errorf("create user failed: %w", err)

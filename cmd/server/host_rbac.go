@@ -25,6 +25,13 @@ func (s *Server) userCanAccessHost(u AccountConfig, hostID string) bool {
 // 受限账号看一次主机列表就是 5000 次整表复制，看一次告警面是几千次；而这两个接口每个
 // 控制台每 5 秒各打一次。
 func (s *Server) hostAccessFor(u AccountConfig) func(hostID string) bool {
+	return hostAccessCheck(s.cfg, s.store, u)
+}
+
+// hostAccessCheck is hostAccessFor without a *Server, so components that only
+// hold the config + store (the Notifier routing alert e-mails) apply exactly the
+// same host-scope rules as the API filters.
+func hostAccessCheck(cfg *ConfigStore, store *Store, u AccountConfig) func(hostID string) bool {
 	if roleRank(u.Role) >= roleRank(RoleAdmin) || !u.hostScopeRestricted() {
 		return func(string) bool { return true }
 	}
@@ -38,12 +45,12 @@ func (s *Server) hostAccessFor(u AccountConfig) func(hostID string) bool {
 	}
 	var assign map[string]string
 	var allowedFolders map[string]bool
-	if len(u.AllowedFolderIDs) > 0 {
-		assign = s.cfg.HostFolderAssign()
+	if len(u.AllowedFolderIDs) > 0 && cfg != nil {
+		assign = cfg.HostFolderAssign()
 		allowedFolders = map[string]bool{}
 		for _, fid := range u.AllowedFolderIDs {
 			allowedFolders[fid] = true
-			for _, child := range s.cfg.FolderDescendantIDs(fid) {
+			for _, child := range cfg.FolderDescendantIDs(fid) {
 				allowedFolders[child] = true
 			}
 		}
@@ -52,7 +59,10 @@ func (s *Server) hostAccessFor(u AccountConfig) func(hostID string) bool {
 		if allowedIDs[hostID] {
 			return true
 		}
-		h, ok := s.store.GetHost(hostID)
+		if store == nil {
+			return false
+		}
+		h, ok := store.GetHost(hostID)
 		if !ok {
 			return false
 		}

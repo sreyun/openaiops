@@ -48,24 +48,52 @@ type oidcIDClaims struct {
 	Email             string          `json:"email"`
 	Name              string          `json:"name"`
 	PreferredUsername string          `json:"preferred_username"`
+	// Raw holds every claim of the validated token (e.g. the configured group
+	// claim, which has no fixed name). Never serialized.
+	Raw map[string]any `json:"-"`
 }
 
 var (
 	jwksCacheMu sync.Mutex
 	jwksCache   = map[string]cachedJWKS{}
+
+	discoveryCacheMu sync.Mutex
+	discoveryCache   = map[string]cachedDiscovery{}
 )
 
 type cachedJWKS struct {
 	keys      map[string]*rsa.PublicKey
 	expiresAt int64
+	fetchedAt int64
 }
 
+type cachedDiscovery struct {
+	doc       oidcDiscovery
+	expiresAt int64
+}
+
+const (
+	oidcJWKSCacheSec      = 600 // normal JWKS cache lifetime
+	oidcJWKSMinRefetchSec = 30  // at most one forced refetch per JWKS URI in this window
+	oidcDiscoveryCacheSec = 600 // discovery documents change rarely
+)
+
+// fetchOIDCDiscovery returns the issuer's discovery document, cached for
+// oidcDiscoveryCacheSec: /auth/oidc/login is public, and an uncached outbound
+// fetch on every anonymous hit made it an amplifier against the IdP.
 func fetchOIDCDiscovery(issuer string) (oidcDiscovery, error) {
 	issuer = strings.TrimRight(strings.TrimSpace(issuer), "/")
 	var d oidcDiscovery
 	if issuer == "" {
 		return d, fmt.Errorf("empty issuer")
 	}
+	now := time.Now().Unix()
+	discoveryCacheMu.Lock()
+	if c, ok := discoveryCache[issuer]; ok && now < c.expiresAt {
+		discoveryCacheMu.Unlock()
+		return c.doc, nil
+	}
+	discoveryCacheMu.Unlock()
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Get(issuer + "/.well-known/openid-configuration")
 	if err != nil {
@@ -75,12 +103,18 @@ func fetchOIDCDiscovery(issuer string) (oidcDiscovery, error) {
 	if resp.StatusCode != 200 {
 		return d, fmt.Errorf("discovery status %d", resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&d); err != nil {
 		return d, err
 	}
 	if d.AuthorizationEndpoint == "" || d.TokenEndpoint == "" {
 		return d, fmt.Errorf("incomplete discovery document")
 	}
+	discoveryCacheMu.Lock()
+	if len(discoveryCache) > 64 { // a handful of issuers at most; never grow unbounded
+		discoveryCache = map[string]cachedDiscovery{}
+	}
+	discoveryCache[issuer] = cachedDiscovery{doc: d, expiresAt: now + oidcDiscoveryCacheSec}
+	discoveryCacheMu.Unlock()
 	return d, nil
 }
 
@@ -118,16 +152,27 @@ func validateOIDCIDToken(raw, issuer, clientID, nonce, jwksURI string) (oidcIDCl
 	if jwksURI == "" {
 		return claims, fmt.Errorf("no jwks_uri")
 	}
-	pub, err := lookupOIDCJWK(jwksURI, hdr.Kid)
+	pubs, err := lookupOIDCJWKs(jwksURI, hdr.Kid)
 	if err != nil {
 		return claims, err
 	}
 	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], sig); err != nil {
+	verified := false
+	for _, pub := range pubs {
+		if rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], sig) == nil {
+			verified = true
+			break
+		}
+	}
+	if !verified {
 		return claims, fmt.Errorf("id_token signature invalid")
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return claims, err
+	}
+	var rawClaims map[string]any
+	if err := json.Unmarshal(payload, &rawClaims); err == nil {
+		claims.Raw = rawClaims
 	}
 	iss := strings.TrimRight(strings.TrimSpace(issuer), "/")
 	gotIss := strings.TrimRight(strings.TrimSpace(claims.Iss), "/")
@@ -170,30 +215,51 @@ func oidcAudContains(raw json.RawMessage, clientID string) bool {
 	return false
 }
 
-func lookupOIDCJWK(jwksURI, kid string) (*rsa.PublicKey, error) {
-	keys, err := loadOIDCJWKS(jwksURI)
+// lookupOIDCJWKs returns the candidate verification keys for kid. An unknown
+// kid usually means the IdP just rotated its signing key, so the cached JWKS is
+// refetched once (rate-limited per URI) before giving up — otherwise logins
+// failed for up to the whole cache lifetime after every IdP key rotation. With
+// no kid in the header every RSA key is a candidate (map order is random, so
+// picking "the first" made multi-key JWKS verification flaky).
+func lookupOIDCJWKs(jwksURI, kid string) ([]*rsa.PublicKey, error) {
+	keys, err := loadOIDCJWKS(jwksURI, false)
 	if err != nil {
 		return nil, err
 	}
 	if kid != "" {
 		if k, ok := keys[kid]; ok {
-			return k, nil
+			return []*rsa.PublicKey{k}, nil
+		}
+		if keys, err = loadOIDCJWKS(jwksURI, true); err != nil {
+			return nil, err
+		}
+		if k, ok := keys[kid]; ok {
+			return []*rsa.PublicKey{k}, nil
 		}
 		return nil, fmt.Errorf("jwks kid not found")
 	}
+	out := make([]*rsa.PublicKey, 0, len(keys))
 	for _, k := range keys {
-		return k, nil
+		out = append(out, k)
 	}
-	return nil, fmt.Errorf("empty jwks")
+	if len(out) == 0 {
+		return nil, fmt.Errorf("empty jwks")
+	}
+	return out, nil
 }
 
-func loadOIDCJWKS(jwksURI string) (map[string]*rsa.PublicKey, error) {
+// loadOIDCJWKS returns the JWKS for jwksURI from cache, fetching when the cache
+// is cold or expired. force bypasses a still-valid cache entry, but at most once
+// per oidcJWKSMinRefetchSec so forged kids cannot turn logins into a fetch flood.
+func loadOIDCJWKS(jwksURI string, force bool) (map[string]*rsa.PublicKey, error) {
 	now := time.Now().Unix()
 	jwksCacheMu.Lock()
 	if c, ok := jwksCache[jwksURI]; ok && now < c.expiresAt {
-		out := c.keys
-		jwksCacheMu.Unlock()
-		return out, nil
+		if !force || now-c.fetchedAt < oidcJWKSMinRefetchSec {
+			out := c.keys
+			jwksCacheMu.Unlock()
+			return out, nil
+		}
 	}
 	jwksCacheMu.Unlock()
 
@@ -230,7 +296,7 @@ func loadOIDCJWKS(jwksURI string) (map[string]*rsa.PublicKey, error) {
 		return nil, fmt.Errorf("no RSA keys in jwks")
 	}
 	jwksCacheMu.Lock()
-	jwksCache[jwksURI] = cachedJWKS{keys: keys, expiresAt: now + 600}
+	jwksCache[jwksURI] = cachedJWKS{keys: keys, expiresAt: now + oidcJWKSCacheSec, fetchedAt: now}
 	jwksCacheMu.Unlock()
 	return keys, nil
 }

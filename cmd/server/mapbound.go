@@ -1,10 +1,15 @@
 package main
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // pruneExpiredUnixMap deletes entries whose unix expiry is before now.
-// If still over max after prune, deletes arbitrary surplus keys (insertion order
-// is undefined — acceptable for ephemeral OAuth/SMS state).
+// If still over max after prune, evicts the entries that expire soonest (the
+// oldest ones, since callers use a fixed TTL) instead of arbitrary keys: random
+// eviction let a burst of anonymous OAuth logins delete a legitimate user's
+// in-flight state, so their callback failed with "state".
 func pruneExpiredUnixMap[V any](m map[string]V, now int64, max int, expiry func(V) int64) {
 	if m == nil {
 		return
@@ -17,13 +22,44 @@ func pruneExpiredUnixMap[V any](m map[string]V, now int64, max int, expiry func(
 	if max <= 0 || len(m) <= max {
 		return
 	}
-	n := len(m) - max
-	for k := range m {
-		delete(m, k)
-		n--
-		if n <= 0 {
-			break
+	type kv struct {
+		k   string
+		exp int64
+	}
+	all := make([]kv, 0, len(m))
+	for k, v := range m {
+		all = append(all, kv{k, expiry(v)})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].exp < all[j].exp })
+	for _, e := range all[:len(m)-max] {
+		delete(m, e.k)
+	}
+}
+
+// capUnixMapPerClient keeps fewer than perClient live entries owned by client
+// (evicting that client's oldest first) so one source cannot fill a shared
+// ephemeral-state map and push everyone else's entries out. Call it right
+// before inserting a new entry for client.
+func capUnixMapPerClient[V any](m map[string]V, client string, perClient int, owner func(V) string, expiry func(V) int64) {
+	if m == nil || client == "" || perClient <= 0 {
+		return
+	}
+	type kv struct {
+		k   string
+		exp int64
+	}
+	var mine []kv
+	for k, v := range m {
+		if owner(v) == client {
+			mine = append(mine, kv{k, expiry(v)})
 		}
+	}
+	if len(mine) < perClient {
+		return
+	}
+	sort.Slice(mine, func(i, j int) bool { return mine[i].exp < mine[j].exp })
+	for _, e := range mine[:len(mine)-perClient+1] {
+		delete(m, e.k)
 	}
 }
 
@@ -69,6 +105,7 @@ func capStringMap[V any](m map[string]V, max int) {
 const (
 	maxOIDCStates   = 4096
 	maxSSOStates    = 4096
+	maxOAuthPerIP   = 32 // outstanding OIDC/SSO login states per client IP
 	maxSMSCodes     = 2048
 	maxSMSLast      = 2048
 	maxTermAttempts = 4096

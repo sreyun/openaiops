@@ -1637,6 +1637,13 @@ async function initAuth() {
     if (r.ok) {
       const me = await r.json();
       setUser(me);
+      // MFA-enrollment-only session (e.g. SSO login while global MFA is enforced):
+      // same as the password-login path — enroll first, the app starts afterwards.
+      if (me.require_mfa_setup) {
+        $("loginView").classList.add("show");
+        openMfaSetup(true);
+        return;
+      }
       $("loginView").classList.remove("show");
       startApp();
       // v5.4.0: force password change if admin reset was used
@@ -1821,6 +1828,7 @@ async function openProfile(tab) {
     $("pfDisplay").value = me.display_name || "";
     $("pfEmail").value = me.email || "";
     $("pfPhone").value = me.phone || "";
+    if ($("pfCurPass")) $("pfCurPass").value = "";
     $("pfOld").value = ""; $("pfNew").value = "";
     setUser(me); // 用最新 /me 刷新顶栏与 CUR_ROLE（角色可能已变更）
     // 清空各 Tab 内联错误
@@ -1860,11 +1868,14 @@ async function saveProfile() {
   if (errEl) { errEl.textContent = ""; errEl.style.display = "none"; }
   try {
     const uname = $("pfUsername").value.trim();
+    const curPassEl = $("pfCurPass");
     const r = await fetch(`${API}/profile`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: uname, display_name: $("pfDisplay").value.trim(), email: $("pfEmail").value.trim(), phone: $("pfPhone").value.trim() })
+      // current_password: the server requires it only when email / phone change
+      body: JSON.stringify({ username: uname, display_name: $("pfDisplay").value.trim(), email: $("pfEmail").value.trim(), phone: $("pfPhone").value.trim(), current_password: curPassEl ? curPassEl.value : "" })
     });
     const j = await r.json().catch(() => ({}));
+    if (curPassEl) curPassEl.value = "";
     if (r.ok) { toast(I18N.t("toast.profile_saved"), "ok"); setUser({ display_name: $("pfDisplay").value.trim(), username: j.username || uname }); }
     else if (errEl) { errEl.textContent = j.error || I18N.t("toast.save_failed"); errEl.style.display = "block"; }
     else toast(j.error || I18N.t("toast.save_failed"), "err");

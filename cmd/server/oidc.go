@@ -32,6 +32,7 @@ type OIDCConfig struct {
 type oidcStateEntry struct {
 	Nonce     string
 	BindUser  string // non-empty = bind identity to this logged-in user (not login)
+	ClientIP  string // initiating client, for the per-IP outstanding-state cap
 	ExpiresAt int64
 }
 
@@ -108,10 +109,13 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	state := randomOIDCToken(24)
 	nonce := randomOIDCToken(16)
+	ip := s.clientIP(r)
 	oidcStatesMu.Lock()
 	pruneExpiredUnixMap(oidcStates, time.Now().Unix(), maxOIDCStates, func(e oidcStateEntry) int64 { return e.ExpiresAt })
-	oidcStates[state] = oidcStateEntry{Nonce: nonce, BindUser: bindUser, ExpiresAt: time.Now().Add(10 * time.Minute).Unix()}
+	capUnixMapPerClient(oidcStates, ip, maxOAuthPerIP, func(e oidcStateEntry) string { return e.ClientIP }, func(e oidcStateEntry) int64 { return e.ExpiresAt })
+	oidcStates[state] = oidcStateEntry{Nonce: nonce, BindUser: bindUser, ClientIP: ip, ExpiresAt: time.Now().Add(10 * time.Minute).Unix()}
 	oidcStatesMu.Unlock()
+	s.setOAuthStateCookie(w, r, state)
 
 	scopes := strings.TrimSpace(c.Scopes)
 	if scopes == "" {
@@ -148,8 +152,14 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	st, ok := oidcStates[state]
 	delete(oidcStates, state)
 	oidcStatesMu.Unlock()
-	if !ok || time.Now().Unix() > st.ExpiresAt || code == "" {
+	cookieOK := oauthStateCookieMatches(r, state)
+	s.clearOAuthStateCookie(w, r)
+	if !ok || !cookieOK || time.Now().Unix() > st.ExpiresAt || code == "" {
 		s.redirectSSOError(w, r, ssoProviderOIDC, "state")
+		return
+	}
+	if st.BindUser != "" && !s.ssoBindSessionOK(r, st.BindUser) {
+		s.redirectSSOError(w, r, ssoProviderOIDC, "bind_auth")
 		return
 	}
 
@@ -183,18 +193,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("OIDC userinfo failed; using id_token claims", "err", err)
 		info = map[string]any{}
 	}
-	if strClaim(info, "sub") == "" {
-		info["sub"] = claims.Sub
-	}
-	if strClaim(info, "email") == "" && claims.Email != "" {
-		info["email"] = claims.Email
-	}
-	if strClaim(info, "name") == "" && claims.Name != "" {
-		info["name"] = claims.Name
-	}
-	if strClaim(info, "preferred_username") == "" && claims.PreferredUsername != "" {
-		info["preferred_username"] = claims.PreferredUsername
-	}
+	info = mergeOIDCClaims(info, claims, c)
 	sub := claims.Sub
 	if sub == "" {
 		s.redirectSSOError(w, r, ssoProviderOIDC, "bad_profile")
@@ -291,6 +290,44 @@ func fetchOIDCUserInfo(endpoint, accessToken string) (map[string]any, error) {
 		return out, err
 	}
 	return out, nil
+}
+
+// mergeOIDCClaims combines the userinfo response with the validated ID token
+// claims. Userinfo whose sub differs from the ID token's is discarded (OIDC
+// Core §5.3.2). Missing profile fields fall back to the ID token, and so does
+// the configured group claim: many IdPs (Azure AD, Keycloak mappers, Okta) put
+// groups only in the signed ID token, and userinfo may fail entirely, which
+// left GroupRoleMap unable to match and every user on DefaultRole / no_role.
+func mergeOIDCClaims(info map[string]any, claims oidcIDClaims, c OIDCConfig) map[string]any {
+	if info == nil {
+		info = map[string]any{}
+	}
+	if us := strClaim(info, "sub"); us != "" && claims.Sub != "" && us != claims.Sub {
+		slog.Warn("OIDC userinfo sub mismatch; ignoring userinfo")
+		info = map[string]any{}
+	}
+	if strClaim(info, "sub") == "" {
+		info["sub"] = claims.Sub
+	}
+	if strClaim(info, "email") == "" && claims.Email != "" {
+		info["email"] = claims.Email
+	}
+	if strClaim(info, "name") == "" && claims.Name != "" {
+		info["name"] = claims.Name
+	}
+	if strClaim(info, "preferred_username") == "" && claims.PreferredUsername != "" {
+		info["preferred_username"] = claims.PreferredUsername
+	}
+	groupClaim := c.GroupClaim
+	if groupClaim == "" {
+		groupClaim = "groups"
+	}
+	if len(stringSliceClaim(info, groupClaim)) == 0 {
+		if v, ok := claims.Raw[groupClaim]; ok && v != nil {
+			info[groupClaim] = v
+		}
+	}
+	return info
 }
 
 func mapOIDCGroupsToRole(info map[string]any, c OIDCConfig) string {

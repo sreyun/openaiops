@@ -367,6 +367,9 @@ func main() {
 	// 配置文件支持 JSON 或 YAML/YML：优先用给定路径（存在即用，其扩展名决定解析格式），
 	// 否则自动探测同名 .yaml/.yml，方便用户改用更易读的 YAML 配置。
 	*cfgPath = shared.ResolveConfigPath(*cfgPath, "server_config.yaml", "server_config.yml")
+	// The rotatable-key store lives next to the config (the persistent volume in
+	// the official image) unless AIOPS_SECRET_KEY_STORE / AIOPS_DATA_DIR say otherwise.
+	setSecretKeyStoreDir(filepath.Dir(*cfgPath))
 
 	// Handle admin password reset flags before any server logic
 	if *resetAdmin {

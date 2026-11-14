@@ -2466,6 +2466,7 @@ window.DICT_EN = {
   "profile.display_name": "Display name",
   "profile.email": "Email",
   "profile.phone": "Phone",
+  "profile.current_password_contact": "Current password (required to change email or phone)",
   "profile.change_password": "Change password",
   "profile.old_password": "Old password",
   "profile.new_password": "New password (≥8 chars, upper+lower+digit+special)",

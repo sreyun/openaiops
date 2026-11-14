@@ -427,6 +427,10 @@ func (s *Server) handleSecurityRewrap(w http.ResponseWriter, r *http.Request) {
 	rew(&ai.MCPToken)
 	rew(&ai.WeKnoraAPIKey)
 	rew(&ai.SpeechAPIKey)
+	// Config secrets are plaintext in memory and re-sealed under the primary key
+	// by every save; values kept encrypted in memory (CI/CD tokens) are not, so
+	// re-wrap those explicitly before the save below persists them.
+	n += s.cfg.rewrapStoredCiphertext()
 	if err := s.cfg.SetAIConfig(ai); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
