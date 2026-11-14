@@ -74,6 +74,8 @@ type Server struct {
 	memoryCh  chan memoryJob // 异步记忆写入队列
 	memorySem chan struct{}  // Embedding API 并发信号量（最多 3 并发）
 	memoryWg  sync.WaitGroup // 等待 worker 排空
+	// pgLifecycleOnce guards startPGLifecycle (retention / backups / SLA / key rotation).
+	pgLifecycleOnce sync.Once
 }
 
 func NewServer(store *Store, cfg *ConfigStore, notifier *Notifier, distDir string, selfAddr string) *Server {
@@ -150,56 +152,85 @@ func NewServer(store *Store, cfg *ConfigStore, notifier *Notifier, distDir strin
 	s.memoryCh = make(chan memoryJob, 100)
 	s.memorySem = make(chan struct{}, 3)
 	s.startMemoryWorkers()
-	// 记忆生命周期管理定时任务：每天执行衰减 + 清理 + 容量裁剪
-	if s.pg != nil {
-		go func() {
-			// 启动后立即执行一次
-			s.pg.decayOldMemories()
-			s.pg.cleanupExpiredMemories()
-			s.pg.capMemoriesByKind(2000) // 每种 kind 最多 2000 条
-			if n := s.pg.archiveStaleSkills(); n > 0 {
-				slog.Info("已归档低质/过时技能", "count", n)
-			}
-			s.pg.cleanupFlowRecords() // 清理过期 Flow 记录
-			s.pg.cleanupContentAudit(s.cfg.Retention().ContentAuditDays)
-			s.pg.cleanupAuditAndEvents(s.cfg.Retention().AuditDays)
-			s.pg.cleanupAlertHistory(s.cfg.Retention().AlertHistoryDays)
-			s.pg.cleanupOldFlowPartitions(s.cfg.Retention().NetFlowMonths)
-			s.pg.cleanupAICallEvents(s.cfg.Retention().AICallDays)
-			s.pg.cleanupOpsHistory(s.cfg.Retention().OpsHistoryDays)
-			s.pg.cleanupAIToolAudit(s.cfg.Retention().AuditDays)
-			s.startBackupScheduler()
-			s.startTicketSLAWatcher()
-			s.startSecretRotateScheduler()
-			// 每 24 小时执行一次
-			ticker := time.NewTicker(24 * time.Hour)
-			defer ticker.Stop()
-			for range ticker.C {
-				s.pg.decayOldMemories()
-				s.pg.cleanupExpiredMemories()
-				s.pg.capMemoriesByKind(2000)
-				if n := s.pg.archiveStaleSkills(); n > 0 {
-					slog.Info("已归档低质/过时技能", "count", n)
-				}
-				s.pg.cleanupFlowRecords()
-				ret := s.cfg.Retention()
-				s.pg.cleanupContentAudit(ret.ContentAuditDays)
-				s.pg.cleanupAuditAndEvents(ret.AuditDays)
-				s.pg.cleanupAlertHistory(ret.AlertHistoryDays)
-				s.pg.cleanupOldFlowPartitions(ret.NetFlowMonths)
-				s.pg.cleanupAICallEvents(ret.AICallDays)
-				s.pg.cleanupOpsHistory(ret.OpsHistoryDays)
-				s.pg.cleanupAIToolAudit(ret.AuditDays)
-				// 自进化：默认仍提炼技能；开启 SelfEvolveEnabled 时额外写成长日记并做完整维护。
-				if s.cfg.AIConfig().SelfEvolveEnabled {
-					s.maybeRunScheduledSelfEvolve()
-				} else {
-					_, _ = s.distillSkills(14)
-				}
-			}
-		}()
-	}
+	// 记忆生命周期 / 数据保留清理 / 定时备份 / 工单 SLA / 密钥轮换都依赖 PG，但
+	// NewServer 时 s.pg 还没绑定（main 先 NewServer 再 bindPG），原先写在这里的
+	// `if s.pg != nil` 永远为假——生产环境里它们一个都没启动过。改由 bindPG 末尾
+	// 的 startPGLifecycle 拉起。
 	return s
+}
+
+// pgLifecycleStart is the body startPGLifecycle runs (once). Tests swap it to
+// observe the wiring without starting real background loops.
+var pgLifecycleStart = (*Server).runPGLifecycle
+
+// startPGLifecycle starts every PG-dependent background job exactly once. It is
+// called from bindPG, the only place s.pg is assigned.
+func (s *Server) startPGLifecycle() {
+	if s == nil || s.pg == nil {
+		return
+	}
+	s.pgLifecycleOnce.Do(func() { pgLifecycleStart(s) })
+}
+
+func (s *Server) runPGLifecycle() {
+	// Schedulers own their tickers; start them before the (possibly long) first
+	// retention pass so a slow cleanup on a large database cannot delay them.
+	s.startBackupScheduler()
+	s.startTicketSLAWatcher()
+	// Scheduled key rotation writes the new primary key ONLY to the key store
+	// file. When that file sits in the working directory (no AIOPS_SECRET_KEY_STORE
+	// / AIOPS_DATA_DIR — e.g. /app in the shipped image, outside the /app/data
+	// volume), recreating the container after an unattended rotation would lose
+	// the key and with it every encrypted config secret. Rotate on a schedule
+	// only when the operator has pointed the store at an explicit location.
+	if secretKeyStoreExplicit() {
+		s.startSecretRotateScheduler()
+	} else {
+		slog.Info("定时轮换配置加密密钥未启用：密钥库位于工作目录，容器重建可能丢失新密钥；如需定时轮换请设置 AIOPS_SECRET_KEY_STORE 或 AIOPS_DATA_DIR 到持久化目录",
+			"key_store", secretKeyStorePath())
+	}
+	go superviseLoop("pg-retention", s.runPGRetentionLoop)
+}
+
+// secretKeyStoreExplicit reports whether the config-encryption key store was
+// placed explicitly (and therefore deliberately on persistent storage).
+func secretKeyStoreExplicit() bool {
+	return strings.TrimSpace(os.Getenv("AIOPS_SECRET_KEY_STORE")) != "" ||
+		strings.TrimSpace(os.Getenv("AIOPS_DATA_DIR")) != ""
+}
+
+// runPGRetentionLoop applies memory lifecycle + data retention immediately and
+// then every 24h. Retention values are re-read from config on every pass.
+func (s *Server) runPGRetentionLoop() {
+	pass := func() {
+		s.pg.decayOldMemories()
+		s.pg.cleanupExpiredMemories()
+		s.pg.capMemoriesByKind(2000) // 每种 kind 最多 2000 条
+		if n := s.pg.archiveStaleSkills(); n > 0 {
+			slog.Info("已归档低质/过时技能", "count", n)
+		}
+		s.pg.cleanupFlowRecords() // 清理过期 Flow 记录
+		ret := s.cfg.Retention()
+		s.pg.cleanupContentAudit(ret.ContentAuditDays)
+		s.pg.cleanupAuditAndEvents(ret.AuditDays)
+		s.pg.cleanupAlertHistory(ret.AlertHistoryDays)
+		s.pg.cleanupOldFlowPartitions(ret.NetFlowMonths)
+		s.pg.cleanupAICallEvents(ret.AICallDays)
+		s.pg.cleanupOpsHistory(ret.OpsHistoryDays)
+		s.pg.cleanupAIToolAudit(ret.AuditDays)
+	}
+	pass() // 启动后立即执行一次
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		pass()
+		// 自进化：默认仍提炼技能；开启 SelfEvolveEnabled 时额外写成长日记并做完整维护。
+		if s.cfg.AIConfig().SelfEvolveEnabled {
+			s.maybeRunScheduledSelfEvolve()
+		} else {
+			_, _ = s.distillSkills(14)
+		}
+	}
 }
 
 // Routes builds the HTTP handler using Go 1.22 method+path patterns.
@@ -463,6 +494,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/backup-config", s.handleGetBackupCfg)
 	mux.HandleFunc("POST /api/v1/admin/backup-config", s.handleSetBackupCfg)
 	mux.HandleFunc("GET /api/v1/admin/support-bundle", s.handleSupportBundle)
+	// License card (settings page): the open-source build reports "no gate".
+	mux.HandleFunc("GET /api/v1/license", s.handleLicense)
+	mux.HandleFunc("POST /api/v1/admin/license", s.handleLicenseUnsupported)
+	mux.HandleFunc("DELETE /api/v1/admin/license", s.handleLicenseUnsupported)
 	mux.HandleFunc("GET /api/v1/admin/cmd-policy", s.handleGetCmdPolicy)
 	mux.HandleFunc("POST /api/v1/admin/cmd-policy", s.handleSetCmdPolicy)
 	mux.HandleFunc("GET /api/v1/admin/ai/billing-reconcile", s.handleAIBillingReconcile)
@@ -929,7 +964,9 @@ func (s *Server) Routes() http.Handler {
 				http.Error(w, "not found", 404)
 				return
 			}
-			w.Write(data)
+			// The cache name embeds the release version so every upgrade ships
+			// different sw.js bytes — otherwise browsers never update the worker.
+			_, _ = w.Write(stampServiceWorker(data))
 		})
 	}
 	// Windows Agent 升级助手正文。注册在 distDir 判断之外：它是服务端生成的，
@@ -982,12 +1019,11 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if checksumOnly {
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
+		sum, err := distFileSHA256(full, fi, f)
+		if err != nil {
 			http.Error(w, "checksum failed", http.StatusInternalServerError)
 			return
 		}
-		sum := fmt.Sprintf("%x", h.Sum(nil))
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.Header().Set("ETag", `"`+sum+`"`)
@@ -998,6 +1034,38 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.Header().Set("Accept-Ranges", "bytes")
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
+// distDigestEntry memoizes one dist file's SHA-256, keyed by its identity.
+type distDigestEntry struct {
+	size  int64
+	mtime int64
+	sum   string
+}
+
+// distDigests caches /dl/<file>.sha256 results. /dl/ is public and bypasses
+// the API rate limiter, so recomputing a full SHA-256 over a multi-megabyte
+// agent binary per request let any anonymous client pin the server's CPUs
+// with a few hundred tiny requests per second.
+var distDigests sync.Map // cleaned path -> distDigestEntry
+
+// distFileSHA256 returns the hex SHA-256 of the open file f (stat fi) at path,
+// recomputing only when the file's size or modification time changed (a
+// release replaces the binary, which changes both).
+func distFileSHA256(path string, fi os.FileInfo, f io.Reader) (string, error) {
+	size, mtime := fi.Size(), fi.ModTime().UnixNano()
+	if v, ok := distDigests.Load(path); ok {
+		if e := v.(distDigestEntry); e.size == size && e.mtime == mtime {
+			return e.sum, nil
+		}
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	sum := fmt.Sprintf("%x", h.Sum(nil))
+	distDigests.Store(path, distDigestEntry{size: size, mtime: mtime, sum: sum})
+	return sum, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

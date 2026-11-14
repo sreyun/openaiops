@@ -181,11 +181,14 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	label := s.hostLabelForID(id)
 	ok := s.store.DeleteHost(id)
 	lastHistoryFallbackReason.Delete(id) // 主机没了，它的降级留痕也该走
-	_ = s.cfg.SetCategory(id, "") // drop override + folder assign for the removed host
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "common.host_not_found")})
 		return
 	}
+	// 主机没了，配置里它的分类覆盖与分组归属一并**删掉**（forgetHost），而不是
+	// SetCategory(id, "")——后者会写下"显式未分组"哨兵：config 随主机来去单向增长，
+	// 且同一台机器的 Agent 日后重新注册时会被哨兵钉在"未分组"、拿不回原分组。
+	_ = s.cfg.forgetHost(id)
 	// 主机删了，连带清掉该 host_id 下的 Hyper-V 清单，避免虚拟机树留下幽灵宿主机。
 	s.removeHyperVForHost(id)
 	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "warning", Host: label, Message: Tz("log.delete_host", label)})
@@ -201,6 +204,8 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 	// SNMP 网络设备 + NetFlow 流量异常并入实时列表
 	alerts = append(alerts, EvaluateSNMP(s.snmp, s.cfg.Thresholds())...)
 	alerts = append(alerts, EvaluateNetFlow(s.nf, s.cfg.Thresholds())...)
+	// 列表与通知看到的是同一条信息：告警属于哪个分组（v0.20.38 清理时被误删）。
+	alerts = s.cfg.decorateAlertGroups(alerts)
 	since := s.notifier.ActiveSince()
 	states := s.store.AlertStates()
 	for i := range alerts {
@@ -282,24 +287,68 @@ func (s *Server) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
 
 // handleEvents returns recent plugin-generated events (the Python/AI layer's findings).
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.visibleEvents(r))
+}
+
+// visibleEvents returns the recent plugin events the caller may see: a
+// host-scoped (non-admin) user only gets events of hosts inside their scope,
+// like /alerts, /hosts and the log endpoints.
+func (s *Server) visibleEvents(r *http.Request) []storedEvent {
 	events := s.store.RecentEvents()
+	if allow := s.hostLogVisibility(r); allow != nil {
+		kept := make([]storedEvent, 0, len(events))
+		for _, ev := range events {
+			if allow(ev.HostID) {
+				kept = append(kept, ev)
+			}
+		}
+		events = kept
+	}
 	if events == nil {
 		events = []storedEvent{}
 	}
-	writeJSON(w, http.StatusOK, events)
+	return events
 }
 
 // handleActivity returns the unified activity log (operations + system + plugin).
 // Messages / Host fields are sanitized so operators never see raw host IDs.
+//
+// The ring also carries every audited terminal command (KindTerminal), which
+// routinely contains passwords, keys and business data. The dedicated
+// /api/v1/terminal/commands endpoint is operator+ and host-scoped; this feed
+// applies the same two gates: no terminal lines below operator, and host-tagged
+// lines of hosts outside a restricted user's scope are dropped.
 func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	items := s.store.RecentActivity()
-	if items == nil {
-		items = []LogEntry{}
+	u, _ := s.currentUser(r)
+	showTerminal := roleRank(u.Role) >= roleRank(RoleOperator)
+	var inScope map[string]bool // nil = unrestricted
+	if u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
+		inScope = map[string]bool{}
+		for _, h := range s.store.ListHosts() {
+			if h == nil || !s.userCanAccessHost(u, h.ID) {
+				continue
+			}
+			// Activity lines tag the host by display label, bare hostname or id.
+			inScope[h.ID] = true
+			inScope[hostDisplayLabelFromHost(h)] = true
+			if h.Hostname != "" {
+				inScope[h.Hostname] = true
+			}
+		}
 	}
-	labels := s.buildHostLabelMap()
-	out := make([]LogEntry, len(items))
-	for i, e := range items {
-		out[i] = s.sanitizeActivityEntry(e, labels)
+	// One redactor per request: it sorts the host-id list once instead of once
+	// per entry (1000 entries × N hosts on a polled endpoint).
+	rd := s.newActivityRedactor(s.buildHostLabelMap())
+	out := make([]LogEntry, 0, len(items))
+	for _, e := range items {
+		if e.Kind == KindTerminal && !showTerminal {
+			continue
+		}
+		if inScope != nil && e.Host != "" && !inScope[e.Host] {
+			continue
+		}
+		out = append(out, rd.sanitize(e))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -349,7 +398,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		"offline_hosts":    len(hosts) - online,
 		"critical_alerts":  crit,
 		"warning_alerts":   warn,
-		"plugin_events":    len(s.store.RecentEvents()),
+		"plugin_events":    len(s.visibleEvents(r)),
 		"server_time_unix": now,
 		"version":          appVersion,
 		"terminal_enabled": s.cfg.TerminalEnabled(),

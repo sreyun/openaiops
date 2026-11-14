@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -459,9 +460,31 @@ func sanitizeWebTarget(t *WebScanTarget, globalAllowPrivate bool) error {
 	return nil
 }
 
+// cgnatNet is the RFC 6598 shared address space (100.64.0.0/10): carrier /
+// cloud-internal, never a public scan target, and home of the Alibaba Cloud
+// instance-metadata service 100.100.100.200.
+var cgnatNet = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(10, 32)}
+
 func ipBlockedWhenPrivateDenied(ip net.IP) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsMulticast() || ip.IsUnspecified()
+		ip.IsMulticast() || ip.IsUnspecified() || cgnatNet.Contains(ip)
+}
+
+// webScanIPBlocked decides whether a web-scan request may reach ip. Cloud
+// instance-metadata endpoints are refused even with allow_private (scanning
+// them is never legitimate; reaching them hands out the instance's IAM/RAM
+// credentials); everything ipBlockedWhenPrivateDenied covers is refused unless
+// allow_private is on.
+func webScanIPBlocked(ip net.IP, allowPrivate bool) bool {
+	if ip == nil {
+		return true
+	}
+	for _, m := range cloudMetadataIPs {
+		if ip.Equal(m) {
+			return true
+		}
+	}
+	return !allowPrivate && ipBlockedWhenPrivateDenied(ip)
 }
 
 func assertURLAllowed(raw string, allowPrivate bool) error {
@@ -476,28 +499,121 @@ func assertURLAllowed(raw string, allowPrivate bool) error {
 	if host == "" {
 		return fmt.Errorf("empty host")
 	}
-	if !allowPrivate {
-		if ip := net.ParseIP(host); ip != nil {
-			if ipBlockedWhenPrivateDenied(ip) {
-				return fmt.Errorf("禁止扫描私网/保留地址（需管理员开启「允许私网」）")
-			}
-		} else {
-			// Fail closed: unresolved hosts must not bypass SSRF guards.
-			addrs, err := net.LookupIP(host)
-			if err != nil {
-				return fmt.Errorf("无法解析目标主机（已拒绝）：%v", err)
-			}
-			if len(addrs) == 0 {
-				return fmt.Errorf("目标主机无解析结果（已拒绝）")
-			}
-			for _, ip := range addrs {
-				if ipBlockedWhenPrivateDenied(ip) {
-					return fmt.Errorf("目标解析到私网地址（需管理员开启「允许私网」）")
-				}
-			}
+	lh := strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, m := range cloudMetadataHosts {
+		if lh == m {
+			return fmt.Errorf("禁止扫描云实例元数据地址")
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if webScanIPBlocked(ip, allowPrivate) {
+			return fmt.Errorf("禁止扫描私网/保留地址（需管理员开启「允许私网」）")
+		}
+		return nil
+	}
+	if allowPrivate {
+		// Names are re-checked against the real peer IP at connect time
+		// (webScanDialControl), so metadata stays blocked without a lookup here.
+		return nil
+	}
+	// Fail closed: unresolved hosts must not bypass SSRF guards. This is only the
+	// pre-check — the built-in scanner re-validates the address it actually
+	// connects to, which closes the DNS-rebinding gap between the two lookups.
+	addrs, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("无法解析目标主机（已拒绝）：%v", err)
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("目标主机无解析结果（已拒绝）")
+	}
+	for _, ip := range addrs {
+		if webScanIPBlocked(ip, false) {
+			return fmt.Errorf("目标解析到私网地址（需管理员开启「允许私网」）")
 		}
 	}
 	return nil
+}
+
+// webScanDialControl is a net.Dialer.Control hook that re-checks the address a
+// web-scan connection is actually about to reach (after DNS resolution and on
+// every redirect hop). assertURLAllowed resolves the name once; the HTTP client
+// resolves it again, so a name that answers with a public IP first and a
+// private / metadata IP second would otherwise pass the check and be dialled.
+func webScanDialControl(allowPrivate bool) func(network, address string, _ syscall.RawConn) error {
+	return func(network, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			host = address
+		}
+		if webScanIPBlocked(net.ParseIP(strings.Trim(host, "[]")), allowPrivate) {
+			return fmt.Errorf("SSRF 保护：拒绝连接 %s（私网/保留/云元数据地址）", host)
+		}
+		return nil
+	}
+}
+
+// webScanProxyAddrs returns the host:port of the environment HTTP(S) proxies.
+// When a request goes through a proxy the dialled address is the proxy (often
+// on a private network), so the dial-time check exempts exactly those
+// addresses and the target is validated in the Proxy hook instead.
+func webScanProxyAddrs() map[string]bool {
+	out := map[string]bool{}
+	for _, scheme := range []string{"http", "https"} {
+		req := &http.Request{URL: &url.URL{Scheme: scheme, Host: "example.com"}}
+		p, err := http.ProxyFromEnvironment(req)
+		if err != nil || p == nil || p.Hostname() == "" {
+			continue
+		}
+		port := p.Port()
+		if port == "" {
+			switch strings.ToLower(p.Scheme) {
+			case "https":
+				port = "443"
+			case "socks5", "socks5h":
+				port = "1080"
+			default:
+				port = "80"
+			}
+		}
+		out[net.JoinHostPort(p.Hostname(), port)] = true
+	}
+	return out
+}
+
+// newWebScanTransport is http.DefaultTransport plus the web-scan SSRF guard at
+// connect time (see webScanDialControl). Proxy behaviour is preserved; for
+// proxied requests the target host is checked by name in the Proxy hook.
+func newWebScanTransport(allowPrivate bool) *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{ForceAttemptHTTP2: true, MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second, ExpectContinueTimeout: time.Second}
+	}
+	proxyAddrs := webScanProxyAddrs()
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		p, err := http.ProxyFromEnvironment(req)
+		if err != nil || p == nil {
+			return p, err
+		}
+		if blocked, why := ssrfBlockedTarget(req.URL.Hostname(), false); blocked {
+			return nil, fmt.Errorf("SSRF 保护：拒绝经代理连接 %s（%s）", req.URL.Hostname(), why)
+		}
+		if ip := net.ParseIP(req.URL.Hostname()); ip != nil && webScanIPBlocked(ip, allowPrivate) {
+			return nil, fmt.Errorf("SSRF 保护：拒绝经代理连接 %s（私网/保留地址）", req.URL.Hostname())
+		}
+		return p, nil
+	}
+	guarded := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: webScanDialControl(allowPrivate)}
+	plain := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if proxyAddrs[addr] {
+			return plain.DialContext(ctx, network, addr)
+		}
+		return guarded.DialContext(ctx, network, addr)
+	}
+	return tr
 }
 
 func randomHex(n int) string {
@@ -2346,8 +2462,9 @@ func webAuthWarmup(t WebScanTarget, allowPrivate bool) ([]string, error) {
 	}
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{
-		Timeout: 45 * time.Second,
-		Jar:     jar,
+		Timeout:   45 * time.Second,
+		Jar:       jar,
+		Transport: newWebScanTransport(allowPrivate), // re-check the real peer IP (DNS rebinding)
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 8 {
 				return fmt.Errorf("登录重定向过多")
@@ -2360,6 +2477,7 @@ func webAuthWarmup(t WebScanTarget, allowPrivate bool) ([]string, error) {
 			return nil
 		},
 	}
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("预认证请求失败：%w", err)

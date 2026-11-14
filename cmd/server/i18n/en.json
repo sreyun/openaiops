@@ -483,6 +483,7 @@
   "backup.full_hint": "Restore PostgreSQL from the backup list; push the metrics dump back via /api/v1/import/native; untar recordings into the recordings directory. See docs/DEPLOY_GUIDE.md.",
   "license.not_installed": "No license installed — writes are degraded to read-only. Collection, alerting and agent reporting keep running. Ask your vendor for a license and upload it under License & usage.",
   "license.read_only_invalid": "License is invalid (signature or deployment ID mismatch) — writes are read-only. Re-issue it with the deployment ID shown in the console.",
+  "license.not_supported": "This open-source build has no license gate — there is nothing to install or remove.",
   "ai.config_saved": "Saved AI settings",
   "log.forward_agent_offline": "Port forwarding failed: the target host agent is offline",
   "log.alert_ack": "Acknowledged alert: %s (%s)",

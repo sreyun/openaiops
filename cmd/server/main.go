@@ -327,6 +327,16 @@ func gzipMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// applySecretKeyStoreForCLI applies a rotated config-encryption key store (if
+// one exists) to the process environment for the one-shot recovery commands.
+// Unlike initSecretKeyStoreFromEnv it never seeds a new store file: a CLI run
+// from another working directory must not drop a key file there.
+func applySecretKeyStoreForCLI() {
+	if st, err := loadSecretKeyStore(); err == nil && st.Current.Passphrase != "" {
+		applySecretKeyStoreToEnv(st)
+	}
+}
+
 // mustOpenPG connects to PostgreSQL, retrying briefly so a docker-compose cold
 // start (PG still initializing behind its healthcheck) doesn't abort the boot.
 // There is no embedded fallback: after the retry window a connection failure is
@@ -368,7 +378,17 @@ func main() {
 	// 否则自动探测同名 .yaml/.yml，方便用户改用更易读的 YAML 配置。
 	*cfgPath = shared.ResolveConfigPath(*cfgPath, "server_config.yaml", "server_config.yml")
 
-	// Handle admin password reset flags before any server logic
+	// Handle admin password reset flags before any server logic.
+	//
+	// The reset paths load the config, change one account and save the WHOLE
+	// config back — so the config-encryption keys must be in place first, the
+	// same way the server applies them at boot. After a key rotation the
+	// current key lives in the key store (secret_keys.json), not in the shell's
+	// AIOPS_SECRET_KEY; without it every enc:v2 secret failed to decrypt and
+	// the reset's save used to persist the loss.
+	if *resetAdmin || *resetAdminAPI != "" || *resetAdminMFA {
+		applySecretKeyStoreForCLI()
+	}
 	if *resetAdmin {
 		runResetAdmin(*cfgPath)
 		return

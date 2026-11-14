@@ -2772,6 +2772,9 @@ func (s *Server) bindPG(ps *pgStore) {
 			s.pgFlush(ps, tick%pgFlushHeavyEveryNth == 0)
 		}
 	}()
+	// Retention cleanups, scheduled backups, ticket-SLA watcher and key rotation
+	// need s.pg, which only exists from here on (NewServer runs before bindPG).
+	s.startPGLifecycle()
 }
 
 const (

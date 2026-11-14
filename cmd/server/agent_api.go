@@ -126,13 +126,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A brand-new host consumes one install-token use. Validate-and-count is a
+	// single atomic step taken BEFORE the host is admitted: checking above and
+	// counting afterwards let N concurrent registrations all pass a max_uses=1
+	// token. Losers of that race are refused exactly like an invalid token.
+	if isNew && req.Token != "" && !s.cfg.TryConsumeInstallToken(req.Token) && s.cfg.AgentTokenRequired() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": Tr(r, "agent.invalid_token")})
+		return
+	}
 	if allowFPRebind {
 		s.store.RegisterHostRebindFP(hostID, req.Hostname, req.Fingerprint)
 	} else {
 		s.store.RegisterHost(hostID, req.Hostname, req.Fingerprint)
-	}
-	if isNew && req.Token != "" {
-		s.cfg.ConsumeInstallTokenUse(req.Token)
 	}
 	resp := map[string]any{
 		"status": "ok",

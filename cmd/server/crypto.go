@@ -227,52 +227,71 @@ func encryptConfigSecrets(c *ServerConfig) {
 // decryptConfigSecrets reverses encryptConfigSecrets, restoring plaintext in the
 // in-memory config after load.
 func decryptConfigSecrets(c *ServerConfig) {
-	c.SMTP.Password = decryptSecret(c.SMTP.Password)
-	c.AI.APIKey = decryptSecret(c.AI.APIKey)
-	c.AI.EmbedAPIKey = decryptSecret(c.AI.EmbedAPIKey)
-	c.AI.RerankAPIKey = decryptSecret(c.AI.RerankAPIKey)
-	c.AI.MCPToken = decryptSecret(c.AI.MCPToken)
-	c.AI.MCPScopedTokensJSON = decryptSecret(c.AI.MCPScopedTokensJSON)
-	c.AI.MCPClientsJSON = decryptSecret(c.AI.MCPClientsJSON)
-	c.AI.WeKnoraAPIKey = decryptSecret(c.AI.WeKnoraAPIKey)
-	c.RelaySecret = decryptSecret(c.RelaySecret)
-	c.Dingtalk.Secret = decryptSecret(c.Dingtalk.Secret)
-	c.OIDC.ClientSecret = decryptSecret(c.OIDC.ClientSecret)
-	c.SSO.Feishu.AppSecret = decryptSecret(c.SSO.Feishu.AppSecret)
-	c.SSO.Dingtalk.AppSecret = decryptSecret(c.SSO.Dingtalk.AppSecret)
-	c.SSO.Wechat.AppSecret = decryptSecret(c.SSO.Wechat.AppSecret)
-	c.SSO.Wecom.AppSecret = decryptSecret(c.SSO.Wecom.AppSecret)
-	c.CustomWebhook.Headers = decryptSecret(c.CustomWebhook.Headers)
-	c.Account.MFASecret = decryptSecret(c.Account.MFASecret)
+	c.SMTP.Password = decryptConfigValue(c.SMTP.Password)
+	c.AI.APIKey = decryptConfigValue(c.AI.APIKey)
+	c.AI.EmbedAPIKey = decryptConfigValue(c.AI.EmbedAPIKey)
+	c.AI.RerankAPIKey = decryptConfigValue(c.AI.RerankAPIKey)
+	c.AI.MCPToken = decryptConfigValue(c.AI.MCPToken)
+	c.AI.MCPScopedTokensJSON = decryptConfigValue(c.AI.MCPScopedTokensJSON)
+	c.AI.MCPClientsJSON = decryptConfigValue(c.AI.MCPClientsJSON)
+	c.AI.WeKnoraAPIKey = decryptConfigValue(c.AI.WeKnoraAPIKey)
+	c.RelaySecret = decryptConfigValue(c.RelaySecret)
+	c.Dingtalk.Secret = decryptConfigValue(c.Dingtalk.Secret)
+	c.OIDC.ClientSecret = decryptConfigValue(c.OIDC.ClientSecret)
+	c.SSO.Feishu.AppSecret = decryptConfigValue(c.SSO.Feishu.AppSecret)
+	c.SSO.Dingtalk.AppSecret = decryptConfigValue(c.SSO.Dingtalk.AppSecret)
+	c.SSO.Wechat.AppSecret = decryptConfigValue(c.SSO.Wechat.AppSecret)
+	c.SSO.Wecom.AppSecret = decryptConfigValue(c.SSO.Wecom.AppSecret)
+	c.CustomWebhook.Headers = decryptConfigValue(c.CustomWebhook.Headers)
+	c.Account.MFASecret = decryptConfigValue(c.Account.MFASecret)
 	for i := range c.Users {
-		c.Users[i].MFASecret = decryptSecret(c.Users[i].MFASecret)
+		c.Users[i].MFASecret = decryptConfigValue(c.Users[i].MFASecret)
 	}
 	// API 业务监控：与 encryptConfigSecrets 对称，load 后就地还原为明文（供探测与 UI 回显）
 	for i := range c.APISystems {
 		for k, v := range c.APISystems[i].CommonHeaders {
-			c.APISystems[i].CommonHeaders[k] = decryptSecret(v)
+			c.APISystems[i].CommonHeaders[k] = decryptConfigValue(v)
 		}
-		c.APISystems[i].CommonBody = decryptSecret(c.APISystems[i].CommonBody)
+		c.APISystems[i].CommonBody = decryptConfigValue(c.APISystems[i].CommonBody)
 		for j := range c.APISystems[i].Endpoints {
 			for k, v := range c.APISystems[i].Endpoints[j].Headers {
-				c.APISystems[i].Endpoints[j].Headers[k] = decryptSecret(v)
+				c.APISystems[i].Endpoints[j].Headers[k] = decryptConfigValue(v)
 			}
-			c.APISystems[i].Endpoints[j].Body = decryptSecret(c.APISystems[i].Endpoints[j].Body)
+			c.APISystems[i].Endpoints[j].Body = decryptConfigValue(c.APISystems[i].Endpoints[j].Body)
 		}
 	}
 	for i := range c.ScrapeTargets {
 		for k, v := range c.ScrapeTargets[i].Headers {
-			c.ScrapeTargets[i].Headers[k] = decryptSecret(v)
+			c.ScrapeTargets[i].Headers[k] = decryptConfigValue(v)
 		}
 	}
-	c.PromWriteToken = decryptSecret(c.PromWriteToken)
+	c.PromWriteToken = decryptConfigValue(c.PromWriteToken)
 	for i := range c.K8sClusters {
-		c.K8sClusters[i].Token = decryptSecret(c.K8sClusters[i].Token)
-		c.K8sClusters[i].KubeconfigYAML = decryptSecret(c.K8sClusters[i].KubeconfigYAML)
+		c.K8sClusters[i].Token = decryptConfigValue(c.K8sClusters[i].Token)
+		c.K8sClusters[i].KubeconfigYAML = decryptConfigValue(c.K8sClusters[i].KubeconfigYAML)
 	}
 	for i := range c.MySQLConnections {
-		c.MySQLConnections[i].Password = decryptSecret(c.MySQLConnections[i].Password)
+		c.MySQLConnections[i].Password = decryptConfigValue(c.MySQLConnections[i].Password)
 	}
-	c.Backup.Remote.SecretKey = decryptSecret(c.Backup.Remote.SecretKey)
-	c.Backup.Remote.AccessKey = decryptSecret(c.Backup.Remote.AccessKey)
+	c.Backup.Remote.SecretKey = decryptConfigValue(c.Backup.Remote.SecretKey)
+	c.Backup.Remote.AccessKey = decryptConfigValue(c.Backup.Remote.AccessKey)
+}
+
+// decryptConfigValue is decryptSecret for the load path: when a value is
+// encrypted but cannot be decrypted (key missing, rotated key store not
+// applied, wrong key) it keeps the ciphertext instead of returning "".
+//
+// Returning "" there was destructive: the next save() persisted the empty
+// string, permanently wiping every MFA seed, SMTP/AI/OIDC/SSO secret, K8s
+// token and SQL password — e.g. after a key rotation when -reset-admin ran in
+// a shell whose AIOPS_SECRET_KEY was stale. encryptSecret passes ciphertext
+// through unchanged, so a kept value survives saves and decrypts again once
+// the right key is available. A genuinely encrypted value is never "" (empty
+// plaintext is never encrypted), so "" from decryptSecret always means failure.
+func decryptConfigValue(v string) string {
+	pt := decryptSecret(v)
+	if pt == "" && isEncryptedSecret(v) {
+		return v
+	}
+	return pt
 }

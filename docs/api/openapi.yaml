@@ -206,6 +206,18 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+  /api/v1/admin/backups/full:
+    post:
+      operationId: s_handleCreateFullBackup
+      summary: "POST /api/v1/admin/backups/full"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   "/api/v1/admin/backups/{id}/download":
     get:
       operationId: s_handleDownloadBackup
@@ -242,6 +254,52 @@ paths:
           required: true
           schema:
             type: string
+  /api/v1/admin/brand:
+    get:
+      operationId: s_handleGetAdminBrand
+      summary: "GET /api/v1/admin/brand"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+    post:
+      operationId: s_handleSetAdminBrand
+      summary: "POST /api/v1/admin/brand"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/admin/brand/logo:
+    delete:
+      operationId: s_handleDeleteBrandLogo
+      summary: "DELETE /api/v1/admin/brand/logo"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+    post:
+      operationId: s_handleUploadBrandLogo
+      summary: "POST /api/v1/admin/brand/logo"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/admin/cmd-policy:
     get:
       operationId: s_handleGetCmdPolicy
@@ -257,6 +315,29 @@ paths:
     post:
       operationId: s_handleSetCmdPolicy
       summary: "POST /api/v1/admin/cmd-policy"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/admin/license:
+    delete:
+      operationId: s_handleLicenseUnsupported_delete_api_v1_admin_license
+      summary: "DELETE /api/v1/admin/license"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+    post:
+      operationId: s_handleLicenseUnsupported_post_api_v1_admin_license
+      summary: "POST /api/v1/admin/license"
       responses:
         '200':
           description: OK
@@ -335,10 +416,34 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+  /api/v1/admin/support-bundle:
+    get:
+      operationId: s_handleSupportBundle
+      summary: "GET /api/v1/admin/support-bundle"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/agent-dist/manifest:
     get:
       operationId: s_handleAgentDistManifest
       summary: "GET /api/v1/agent-dist/manifest"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/agent/backfill:
+    post:
+      operationId: s_handleAgentBackfill
+      summary: "POST /api/v1/agent/backfill"
       responses:
         '200':
           description: OK
@@ -634,10 +739,34 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+  /api/v1/agents/auto-update-status:
+    get:
+      operationId: s_handleAgentAutoUpdateStatusGet
+      summary: "GET /api/v1/agents/auto-update-status"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/agents/update:
     post:
       operationId: s_handleAgentUpdateStart
       summary: "POST /api/v1/agents/update"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/agents/update/evidence:
+    post:
+      operationId: s_handleAgentUpdateEvidence
+      summary: "POST /api/v1/agents/update/evidence"
       responses:
         '200':
           description: OK
@@ -702,7 +831,7 @@ paths:
                 additionalProperties: true
   /api/v1/ai/chat:
     post:
-      operationId: s_handleAIChat
+      operationId: s_handleAIChat_post_api_v1_ai_chat
       summary: "POST /api/v1/ai/chat"
       responses:
         '200':
@@ -772,7 +901,7 @@ paths:
                 type: object
                 additionalProperties: true
     post:
-      operationId: s_handleUpsertAIExperiment
+      operationId: s_handleUpsertAIExperiment_post_api_v1_ai_experiments
       summary: "POST /api/v1/ai/experiments"
       responses:
         '200':
@@ -813,7 +942,7 @@ paths:
           schema:
             type: string
     put:
-      operationId: s_handleUpsertAIExperiment
+      operationId: s_handleUpsertAIExperiment_put_api_v1_ai_experiments__id_
       summary: "PUT /api/v1/ai/experiments/{id}"
       responses:
         '200':
@@ -829,6 +958,18 @@ paths:
           required: true
           schema:
             type: string
+  /api/v1/ai/followup:
+    post:
+      operationId: s_handleAIFollowup
+      summary: "POST /api/v1/ai/followup"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/ai/inspect:
     post:
       operationId: s_handleRunInspection
@@ -1607,7 +1748,7 @@ paths:
                 additionalProperties: true
   /api/v1/auth/dingtalk/callback:
     get:
-      operationId: s_handleSSOCallback
+      operationId: s_handleSSOCallback_get_api_v1_auth_dingtalk_callback
       summary: "GET /api/v1/auth/dingtalk/callback"
       responses:
         '200':
@@ -1619,7 +1760,7 @@ paths:
                 additionalProperties: true
   /api/v1/auth/dingtalk/login:
     get:
-      operationId: s_handleSSOLogin
+      operationId: s_handleSSOLogin_get_api_v1_auth_dingtalk_login
       summary: "GET /api/v1/auth/dingtalk/login"
       responses:
         '200':
@@ -1631,7 +1772,7 @@ paths:
                 additionalProperties: true
   /api/v1/auth/feishu/callback:
     get:
-      operationId: s_handleSSOCallback
+      operationId: s_handleSSOCallback_get_api_v1_auth_feishu_callback
       summary: "GET /api/v1/auth/feishu/callback"
       responses:
         '200':
@@ -1643,7 +1784,7 @@ paths:
                 additionalProperties: true
   /api/v1/auth/feishu/login:
     get:
-      operationId: s_handleSSOLogin
+      operationId: s_handleSSOLogin_get_api_v1_auth_feishu_login
       summary: "GET /api/v1/auth/feishu/login"
       responses:
         '200':
@@ -1779,7 +1920,7 @@ paths:
                 additionalProperties: true
   /api/v1/auth/wechat/callback:
     get:
-      operationId: s_handleSSOCallback
+      operationId: s_handleSSOCallback_get_api_v1_auth_wechat_callback
       summary: "GET /api/v1/auth/wechat/callback"
       responses:
         '200':
@@ -1791,7 +1932,7 @@ paths:
                 additionalProperties: true
   /api/v1/auth/wechat/login:
     get:
-      operationId: s_handleSSOLogin
+      operationId: s_handleSSOLogin_get_api_v1_auth_wechat_login
       summary: "GET /api/v1/auth/wechat/login"
       responses:
         '200':
@@ -1803,7 +1944,7 @@ paths:
                 additionalProperties: true
   /api/v1/auth/wecom/callback:
     get:
-      operationId: s_handleSSOCallback
+      operationId: s_handleSSOCallback_get_api_v1_auth_wecom_callback
       summary: "GET /api/v1/auth/wecom/callback"
       responses:
         '200':
@@ -1815,7 +1956,7 @@ paths:
                 additionalProperties: true
   /api/v1/auth/wecom/login:
     get:
-      operationId: s_handleSSOLogin
+      operationId: s_handleSSOLogin_get_api_v1_auth_wecom_login
       summary: "GET /api/v1/auth/wecom/login"
       responses:
         '200':
@@ -1825,6 +1966,36 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+  /api/v1/brand:
+    get:
+      operationId: s_handleGetBrand
+      summary: "GET /api/v1/brand"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  "/api/v1/brand/logo/{name}":
+    get:
+      operationId: s_handleGetBrandLogo
+      summary: "GET /api/v1/brand/logo/{name}"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
   /api/v1/changes:
     get:
       operationId: s_handleListChanges
@@ -1927,7 +2098,7 @@ paths:
             type: string
   "/api/v1/changes/{id}/blast-radius":
     get:
-      operationId: s_handleChangeImpact
+      operationId: s_handleChangeImpact_get_api_v1_changes__id__blast_radius
       summary: "GET /api/v1/changes/{id}/blast-radius"
       responses:
         '200':
@@ -1981,7 +2152,7 @@ paths:
             type: string
   "/api/v1/changes/{id}/impact":
     get:
-      operationId: s_handleChangeImpact
+      operationId: s_handleChangeImpact_get_api_v1_changes__id__impact
       summary: "GET /api/v1/changes/{id}/impact"
       responses:
         '200':
@@ -2123,6 +2294,18 @@ paths:
           required: true
           schema:
             type: string
+  /api/v1/chat:
+    post:
+      operationId: s_handleAIChat_post_api_v1_chat
+      summary: "POST /api/v1/chat"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/checks:
     get:
       operationId: s_handleGetChecks
@@ -2200,6 +2383,202 @@ paths:
           required: true
           schema:
             type: string
+  /api/v1/cicd/connections:
+    get:
+      operationId: s_handleCICDConnectionList
+      summary: "GET /api/v1/cicd/connections"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+    post:
+      operationId: s_handleCICDConnectionCreate
+      summary: "POST /api/v1/cicd/connections"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/cicd/connections/test:
+    post:
+      operationId: s_handleCICDConnectionTest
+      summary: "POST /api/v1/cicd/connections/test"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  "/api/v1/cicd/connections/{id}":
+    delete:
+      operationId: s_handleCICDConnectionDelete
+      summary: "DELETE /api/v1/cicd/connections/{id}"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+    put:
+      operationId: s_handleCICDConnectionUpdate
+      summary: "PUT /api/v1/cicd/connections/{id}"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+  "/api/v1/cicd/jobs/{id}/log":
+    get:
+      operationId: s_handleCICDJobLog
+      summary: "GET /api/v1/cicd/jobs/{id}/log"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+  /api/v1/cicd/overview:
+    get:
+      operationId: s_handleCICDOverview
+      summary: "GET /api/v1/cicd/overview"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/cicd/runs:
+    get:
+      operationId: s_handleCICDRuns
+      summary: "GET /api/v1/cicd/runs"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  "/api/v1/cicd/runs/{id}/cancel":
+    post:
+      operationId: s_handleCICDRunCancel
+      summary: "POST /api/v1/cicd/runs/{id}/cancel"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+  "/api/v1/cicd/runs/{id}/diagnose":
+    post:
+      operationId: s_handleCICDRunDiagnose
+      summary: "POST /api/v1/cicd/runs/{id}/diagnose"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+  "/api/v1/cicd/runs/{id}/jobs":
+    get:
+      operationId: s_handleCICDRunJobs
+      summary: "GET /api/v1/cicd/runs/{id}/jobs"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+  "/api/v1/cicd/runs/{id}/retry":
+    post:
+      operationId: s_handleCICDRunRetry
+      summary: "POST /api/v1/cicd/runs/{id}/retry"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+  /api/v1/cicd/trigger:
+    post:
+      operationId: s_handleCICDTrigger
+      summary: "POST /api/v1/cicd/trigger"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/config:
     get:
       operationId: s_handleGetConfig
@@ -3466,6 +3845,18 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+  /api/v1/hosts/folder/batch:
+    post:
+      operationId: s_handleSetHostFolderBatch
+      summary: "POST /api/v1/hosts/folder/batch"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/hosts/meta:
     get:
       operationId: s_handleHostsMeta
@@ -4240,7 +4631,7 @@ paths:
                 type: object
                 additionalProperties: true
     post:
-      operationId: s_handleUpsertK8sCluster
+      operationId: s_handleUpsertK8sCluster_post_api_v1_k8s_clusters
       summary: "POST /api/v1/k8s/clusters"
       responses:
         '200':
@@ -4286,7 +4677,7 @@ paths:
           schema:
             type: string
     put:
-      operationId: s_handleUpsertK8sCluster
+      operationId: s_handleUpsertK8sCluster_put_api_v1_k8s_clusters__id_
       summary: "PUT /api/v1/k8s/clusters/{id}"
       responses:
         '200':
@@ -4631,6 +5022,18 @@ paths:
           required: true
           schema:
             type: string
+  /api/v1/license:
+    get:
+      operationId: s_handleLicense
+      summary: "GET /api/v1/license"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/login:
     post:
       operationId: s_handleLogin
@@ -4693,7 +5096,7 @@ paths:
                 additionalProperties: true
   /api/v1/mcp:
     delete:
-      operationId: s_handleMCP
+      operationId: s_handleMCP_delete_api_v1_mcp
       summary: "DELETE /api/v1/mcp"
       responses:
         '200':
@@ -4704,7 +5107,7 @@ paths:
                 type: object
                 additionalProperties: true
     get:
-      operationId: s_handleMCP
+      operationId: s_handleMCP_get_api_v1_mcp
       summary: "GET /api/v1/mcp"
       responses:
         '200':
@@ -4715,7 +5118,7 @@ paths:
                 type: object
                 additionalProperties: true
     post:
-      operationId: s_handleMCP
+      operationId: s_handleMCP_post_api_v1_mcp
       summary: "POST /api/v1/mcp"
       responses:
         '200':
@@ -5050,6 +5453,18 @@ paths:
     post:
       operationId: s_handleSetPassword
       summary: "POST /api/v1/password"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/platform/faults:
+    get:
+      operationId: s_handlePlatformFaults
+      summary: "GET /api/v1/platform/faults"
       responses:
         '200':
           description: OK
@@ -5515,6 +5930,36 @@ paths:
           required: true
           schema:
             type: string
+  /api/v1/resource-notes:
+    get:
+      operationId: s_handleGetResourceNotes
+      summary: "GET /api/v1/resource-notes"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  "/api/v1/resource-notes/{key}":
+    put:
+      operationId: s_handlePutResourceNote
+      summary: "PUT /api/v1/resource-notes/{key}"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
   /api/v1/resources/search:
     get:
       operationId: s_handleResourceSearch
@@ -5931,7 +6376,7 @@ paths:
                 type: object
                 additionalProperties: true
     post:
-      operationId: s_handleUpsertWebTarget
+      operationId: s_handleUpsertWebTarget_post_api_v1_security_web_targets
       summary: "POST /api/v1/security/web/targets"
       responses:
         '200':
@@ -5972,7 +6417,7 @@ paths:
           schema:
             type: string
     put:
-      operationId: s_handleUpsertWebTarget
+      operationId: s_handleUpsertWebTarget_put_api_v1_security_web_targets__id_
       summary: "PUT /api/v1/security/web/targets/{id}"
       responses:
         '200':
@@ -6328,7 +6773,7 @@ paths:
                 type: object
                 additionalProperties: true
     post:
-      operationId: s_handleUpsertMySQLConnection
+      operationId: s_handleUpsertMySQLConnection_post_api_v1_sql_connections
       summary: "POST /api/v1/sql/connections"
       responses:
         '200':
@@ -6374,7 +6819,7 @@ paths:
           schema:
             type: string
     put:
-      operationId: s_handleUpsertMySQLConnection
+      operationId: s_handleUpsertMySQLConnection_put_api_v1_sql_connections__id_
       summary: "PUT /api/v1/sql/connections/{id}"
       responses:
         '200':
@@ -6466,6 +6911,42 @@ paths:
     post:
       operationId: s_handleSQLWorkbenchQuery
       summary: "POST /api/v1/sql/connections/{id}/query"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+  "/api/v1/sql/connections/{id}/query/export":
+    post:
+      operationId: s_handleSQLQueryExport
+      summary: "POST /api/v1/sql/connections/{id}/query/export"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+  "/api/v1/sql/connections/{id}/query/stream":
+    post:
+      operationId: s_handleSQLQueryStream
+      summary: "POST /api/v1/sql/connections/{id}/query/stream"
       responses:
         '200':
           description: OK
@@ -6897,7 +7378,7 @@ paths:
             type: string
   /api/v1/topology/auto-discover:
     get:
-      operationId: s_handleDiscoverAutoTopology
+      operationId: s_handleDiscoverAutoTopology_get_api_v1_topology_auto_discover
       summary: "GET /api/v1/topology/auto-discover"
       responses:
         '200':
@@ -6908,7 +7389,7 @@ paths:
                 type: object
                 additionalProperties: true
     post:
-      operationId: s_handleDiscoverAutoTopology
+      operationId: s_handleDiscoverAutoTopology_post_api_v1_topology_auto_discover
       summary: "POST /api/v1/topology/auto-discover"
       responses:
         '200':
@@ -7065,6 +7546,18 @@ paths:
           required: true
           schema:
             type: string
+  /api/v1/vm/diagnostics:
+    get:
+      operationId: s_handleVMDiagnostics
+      summary: "GET /api/v1/vm/diagnostics"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/weather:
     get:
       operationId: s_handleWeather
