@@ -542,7 +542,9 @@ func sreParseID(r *http.Request) (int64, bool) {
 // ----------------------------------------------------------------------------
 
 func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.scopeIncidentsForUser(r, s.filterIncidentsForUser(r, s.incidents.List())))
+	// filterIncidentsForUser also replaces stored topology-RCA timeline text for
+	// host-scoped callers (it names hosts outside their scope).
+	writeJSON(w, http.StatusOK, s.filterIncidentsForUser(r, s.incidents.List()))
 }
 
 func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {

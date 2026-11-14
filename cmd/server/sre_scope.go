@@ -160,21 +160,6 @@ func (s *Server) scopeIncidentForUser(r *http.Request, inc Incident) Incident {
 	})
 }
 
-// scopeIncidentsForUser is scopeIncidentForUser for lists: re-computing the RCA
-// of every listed incident would cost a topology walk (and PG queries) per row,
-// so stored entries are replaced with a pointer to the detail view.
-func (s *Server) scopeIncidentsForUser(r *http.Request, list []Incident) []Incident {
-	if s.requestHostScope(r) == nil {
-		return list
-	}
-	text := Tr(r, "incident.topology_rca_scoped")
-	out := make([]Incident, len(list))
-	for i, inc := range list {
-		out[i] = redactTopologyRCAEvents(inc, func() string { return text })
-	}
-	return out
-}
-
 // scopeIncidentBriefForUser is the cheap single-incident variant used for the
 // echo of mutations (ack / resolve / comment / assign): the UI re-opens the
 // detail view afterwards, which re-renders the scoped RCA.
