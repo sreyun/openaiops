@@ -50,7 +50,7 @@ func (s *Server) wireSRE() {
 	s.incidents.onChange = func(inc Incident, isNew bool) {
 		ref := strconv.FormatInt(inc.ID, 10)
 		if isNew {
-			s.messages.push("incident", inc.Severity, "新事件："+inc.Title, incidentMsgBody(inc), "sre", ref)
+			s.messages.pushHost(inc.HostID, "incident", inc.Severity, "新事件："+inc.Title, incidentMsgBody(inc), "sre", ref)
 			if inc.Severity == "critical" {
 				go s.autoDiagnose(inc)
 			}
@@ -67,7 +67,7 @@ func (s *Server) wireSRE() {
 				fmt.Sprintf("【新告警事件】%s\n严重程度：%s | 类型：%s | 主机：%s | 来源：%s",
 					inc.Title, inc.Severity, inc.Type, inc.Hostname, inc.Source), false)
 		} else {
-			s.messages.push("incident", "success", "事件已恢复："+inc.Title, "", "sre", ref)
+			s.messages.pushHost(inc.HostID, "incident", "success", "事件已恢复："+inc.Title, "", "sre", ref)
 			// 学习闭环 C：人工解决 / 告警恢复 / 工单联动解决均走此路径，沉淀结构化结案卡
 			go s.learnFromResolution(inc, resolutionNoteFromIncident(inc))
 		}
@@ -295,7 +295,7 @@ func (s *Server) autoDiagnose(inc Incident) {
 	}
 	labeled := "【快速诊断】\n" + out
 	s.incidents.AddEvent(inc.ID, "note", "ai-"+kind+"-quick", labeled)
-	s.messages.push("ai", "info", "AI 快速诊断 · "+inc.Title, trimLine(out, 220), "sre", strconv.FormatInt(inc.ID, 10))
+	s.messages.pushHost(inc.HostID, "ai", "info", "AI 快速诊断 · "+inc.Title, trimLine(out, 220), "sre", strconv.FormatInt(inc.ID, 10))
 	s.store.MarkDirty()
 	// 事件自动诊断结果同样向量化入库，供后续 RAG 相似案例检索（此前仅手动诊断/诊断对话会向量化）。
 	go s.saveDiagnosisEmbedding(inc.ID, inc, labeled)
@@ -652,6 +652,9 @@ func (s *Server) handleCommentIncident(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
+		return
+	}
+	if rejectOversizedAttachments(w, in.Attachments) {
 		return
 	}
 	inc, found := s.incidents.Comment(id, s.actorName(r), in.Text, in.Attachments)
@@ -1365,6 +1368,9 @@ func (s *Server) handleCreateTicket(w http.ResponseWriter, r *http.Request) {
 	if !s.requireTicketHostBindings(w, r, in.IncidentID, in.Links) {
 		return
 	}
+	if rejectOversizedAttachments(w, in.Attachments) {
+		return
+	}
 	tk, err := s.tickets.Create(in, s.actorName(r))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -1500,6 +1506,9 @@ func (s *Server) handleCommentTicket(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
+		return
+	}
+	if rejectOversizedAttachments(w, in.Attachments) {
 		return
 	}
 	tk, err := s.tickets.Comment(id, s.actorName(r), in.Text, in.Attachments)

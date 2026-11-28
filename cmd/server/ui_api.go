@@ -250,10 +250,12 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []LogEntry{}
 	}
-	labels := s.buildHostLabelMap()
+	// One redactor per request: the host-ID index (sorted once) and the hostname →
+	// label map are shared by every entry instead of being rebuilt per log line.
+	rd := s.newActivityRedactor(s.buildHostLabelMap())
 	out := make([]LogEntry, len(items))
 	for i, e := range items {
-		out[i] = s.sanitizeActivityEntry(e, labels)
+		out[i] = rd.sanitize(e)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -284,19 +286,8 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			online++
 		}
 	}
-	crit, warn := 0, 0
-	summ := append(append(Evaluate(hosts, th), s.checks.DownAlerts()...), EvaluateForward(s.forward.Snapshot(), th)...)
-	summ = append(summ, EvaluateHyperV(s.hv)...)
-	summ = append(summ, EvaluateSNMP(s.snmp, th)...)
-	summ = append(summ, EvaluateNetFlow(s.nf, th)...)
-	summ = s.filterAlertsForUser(r, summ)
-	for _, a := range summ {
-		if a.Level == "critical" {
-			crit++
-		} else {
-			warn++
-		}
-	}
+	// Same population as the WebSocket "summary" frame (summaryAlertSet).
+	crit, warn := countAlertLevels(s.filterAlertsForUser(r, s.summaryAlertSet(hosts, th)))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total_hosts":      len(hosts),
 		"online_hosts":     online,

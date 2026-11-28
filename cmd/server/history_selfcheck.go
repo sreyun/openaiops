@@ -69,7 +69,7 @@ func (s *Server) verifyDurableHistoryAfterStart(bootAt int64) {
 	slog.Error(title, "host", shortID(probe.ID), "hostname", probe.Hostname,
 		"probe_from", from, "probe_to", to, "vm_query_ok", ok, "samples", len(samples))
 	if s.messages != nil {
-		s.messages.push("system", "critical", title, body, "hosts", probe.ID)
+		s.messages.pushHost(probe.ID, "system", "critical", title, body, "hosts", probe.ID)
 	}
 	if s.store != nil {
 		s.store.AddLog(LogEntry{

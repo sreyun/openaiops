@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,9 +24,24 @@ const (
 	apiRateRetryAfterSec  = 5
 )
 
+const (
+	// apiRatePruneAbove: idle keys are swept only once the map is this large …
+	apiRatePruneAbove = 10000
+	// … and at most once per apiRatePruneEverySec. The sweep used to run on EVERY
+	// allowed request once the map passed 10k keys — under one global mutex, and
+	// deleting nothing while all keys were recent — so an attacker holding >10k live
+	// keys made every API request in the process pay an O(keys) scan.
+	apiRatePruneEverySec = 10
+	// apiRateMaxKeys hard-caps the map within one window: a new key past the cap
+	// evicts an arbitrary existing one (resetting its window, i.e. erring on the
+	// lenient side) instead of growing without bound or refusing new clients.
+	apiRateMaxKeys = 50000
+)
+
 type apiRateLimiter struct {
-	mu   sync.Mutex
-	hits map[string][]int64
+	mu        sync.Mutex
+	hits      map[string][]int64
+	lastPrune int64
 }
 
 func newAPIRateLimiter() *apiRateLimiter {
@@ -43,7 +59,7 @@ func (l *apiRateLimiter) allow(key string, max int) bool {
 	cut := now - apiRateWindowSec
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	arr := l.hits[key]
+	arr, known := l.hits[key]
 	n := 0
 	for _, t := range arr {
 		if t > cut {
@@ -56,21 +72,32 @@ func (l *apiRateLimiter) allow(key string, max int) bool {
 		l.hits[key] = arr
 		return false
 	}
-	l.hits[key] = append(arr, now)
-	// Opportunistic prune of idle keys when map grows large.
-	if len(l.hits) > 10000 {
+	if len(l.hits) > apiRatePruneAbove && now-l.lastPrune >= apiRatePruneEverySec {
+		l.lastPrune = now
 		for k, v := range l.hits {
-			if len(v) == 0 || v[len(v)-1] < cut {
+			if len(v) == 0 || v[len(v)-1] <= cut {
 				delete(l.hits, k)
 			}
 		}
 	}
+	if !known && len(l.hits) >= apiRateMaxKeys {
+		for k := range l.hits {
+			delete(l.hits, k)
+			break
+		}
+	}
+	l.hits[key] = append(arr, now)
 	return true
 }
 
 func apiRateLimitSkip(path string) bool {
 	if path == "/healthz" || path == "/" {
 		return true
+	}
+	// The public status page is anonymous and (on a cache miss) evaluates every SLO;
+	// limit it like the anonymous API instead of leaving it unthrottled.
+	if path == "/status" {
+		return false
 	}
 	if strings.HasPrefix(path, "/dl/") || strings.HasPrefix(path, "/js/") ||
 		strings.HasPrefix(path, "/css/") {
@@ -97,7 +124,18 @@ func (s *Server) apiRateBucket(r *http.Request) (key string, max int) {
 			return "u:" + user, apiRateMaxAuthPerUser
 		}
 	}
-	return "ip:" + ip, apiRateMaxAnonPerIP
+	return "ip:" + anonRateKeyIP(ip), apiRateMaxAnonPerIP
+}
+
+// anonRateKeyIP buckets IPv6 clients by /64: one subscriber routinely owns a whole
+// /64 (often more), so per-address keys let a single client rotate addresses to
+// dodge the anonymous limit and flood the key map. IPv4 stays per address.
+func anonRateKeyIP(ip string) string {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 func (s *Server) apiRateLimitMiddleware(next http.Handler) http.Handler {

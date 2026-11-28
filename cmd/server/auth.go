@@ -207,6 +207,11 @@ func (s *Server) routeAllowed(r *http.Request, role string) bool {
 	if strings.HasPrefix(p, "/api/v1/auth/sso/identities/") {
 		return true
 	}
+	// 消息中心的已读标记是每个账号自己的状态（messageHub.markReadFor），viewer 也要能清
+	// 自己的未读角标；原来落到「非 GET → operator+」被 403，铃铛角标永远清不掉。
+	if r.Method == http.MethodPost && (p == "/api/v1/messages/read" || p == "/api/v1/messages/read-all") {
+		return true
+	}
 	if strings.HasPrefix(p, "/api/v1/users") || p == "/api/v1/mfa/global" || strings.HasPrefix(p, "/api/v1/admin/") ||
 		p == "/api/v1/security/secret-rotate" || p == "/api/v1/security/rewrap-secrets" || p == "/api/v1/security/key-status" { // user mgmt + admin ops: admin only
 		return rank >= roleRank(RoleAdmin)

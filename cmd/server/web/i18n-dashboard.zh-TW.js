@@ -2978,6 +2978,7 @@ window.DICT_TW = {
   "sre.empty_reply": "（空回覆）",
   "sre.remove": "移除",
   "sre.max_4_images": "最多 4 張圖片",
+  "sre.image_too_large": "圖片過大（單張不超過 1.5MB），請壓縮後重試",
   "sre.image": "圖片",
   "sre.exceeds_4mb": "超過 4MB",
   "sre.file": "檔案",

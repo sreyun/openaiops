@@ -40,13 +40,11 @@ func (s *Server) handleAIPrompts(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]promptInfo, 0, len(names))
 	for _, n := range names {
-		_, ver, err := defaultPromptStore.loadTemplate(n)
+		// Source is where the text was actually read from: with an overrides dir
+		// configured, a template without a file there is still the embedded one.
+		_, ver, src, err := defaultPromptStore.loadTemplateSource(n)
 		if err != nil {
 			continue
-		}
-		src := "embedded"
-		if overrides {
-			src = "override"
 		}
 		out = append(out, promptInfo{Name: n, Version: ver, Source: src})
 	}

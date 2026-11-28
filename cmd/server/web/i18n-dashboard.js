@@ -3040,6 +3040,7 @@
   "sre.empty_reply": "（空回复）",
   "sre.remove": "移除",
   "sre.max_4_images": "最多 4 张图片",
+  "sre.image_too_large": "图片过大（单张不超过 1.5MB），请压缩后重试",
   "sre.image": "图片",
   "sre.exceeds_4mb": "超过 4MB",
   "sre.file": "文件",

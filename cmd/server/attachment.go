@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"strings"
 	"unicode/utf8"
 )
@@ -20,6 +21,43 @@ const (
 	maxAttachImageBytes      = 2 * 1024 * 1024 // base64 字符串长度上限约 2MB
 	maxAttachTextRunes       = 100_000
 )
+
+// oversizedAttachment returns the name of the first image attachment whose base64
+// payload exceeds maxAttachImageBytes (sanitizeAttachments drops such images), so
+// a handler can answer 400 instead of silently losing the image.
+func oversizedAttachment(in []Attachment) (string, bool) {
+	for _, a := range in {
+		// Same classification as sanitizeAttachments.
+		data := strings.TrimSpace(a.Data)
+		kind := strings.ToLower(strings.TrimSpace(a.Kind))
+		if kind != "image" && kind != "file" {
+			if data != "" {
+				kind = "image"
+			} else {
+				kind = "file"
+			}
+		}
+		if kind == "image" && len(data) > maxAttachImageBytes {
+			name := strings.TrimSpace(a.Name)
+			if name == "" {
+				name = "image"
+			}
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// rejectOversizedAttachments answers 400 for an oversized image attachment.
+func rejectOversizedAttachments(w http.ResponseWriter, in []Attachment) bool {
+	if name, bad := oversizedAttachment(in); bad {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "图片附件过大（" + name + "）：单张图片 base64 不能超过 2MB，请压缩后重试",
+		})
+		return true
+	}
+	return false
+}
 
 // sanitizeAttachments 裁剪数量与体积，丢弃空条目。
 func sanitizeAttachments(in []Attachment) []Attachment {
@@ -47,8 +85,11 @@ func sanitizeAttachments(in []Attachment) []Attachment {
 			if a.Data == "" {
 				continue
 			}
+			// Never store a cut-off image: truncating base64 mid-stream yields an
+			// undecodable / broken image that was then persisted on the timeline.
+			// HTTP handlers reject oversized images up front (oversizedAttachment).
 			if len(a.Data) > maxAttachImageBytes {
-				a.Data = a.Data[:maxAttachImageBytes]
+				continue
 			}
 			if a.Name == "" {
 				a.Name = "image"

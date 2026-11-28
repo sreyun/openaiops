@@ -2978,6 +2978,7 @@ window.DICT_EN = {
   "sre.empty_reply": "(empty reply)",
   "sre.remove": "Remove",
   "sre.max_4_images": "Up to 4 images",
+  "sre.image_too_large": "Image too large (max 1.5 MB each); please compress it and retry",
   "sre.image": "Image",
   "sre.exceeds_4mb": "exceeds 4MB",
   "sre.file": "File",
