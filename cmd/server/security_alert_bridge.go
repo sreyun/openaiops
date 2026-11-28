@@ -48,14 +48,36 @@ func findingLevelRank(level string) int {
 	}
 }
 
+// securityIncidentKey is the incident dedup key for a security / slow-SQL
+// subject. It is stable per subject and alert type — NOT per scan or report:
+// the alert Scope carries the scan/report ID (for messages and links), and an
+// incident keyed on it would open a fresh, never-resolving incident for every
+// scan of a host with a persistent critical finding.
+func securityIncidentKey(subjectID, typ string) string {
+	scope := "security"
+	if typ == "slow_sql" {
+		scope = "slow_sql"
+	}
+	return alertKey(Alert{HostID: subjectID, Type: typ, Scope: scope})
+}
+
+// resolveSecurityIncident closes the subject's open incident once a completed
+// scan/report no longer has anything critical open (the "recovered" half of the
+// incident lifecycle these alerts never had).
+func (s *Server) resolveSecurityIncident(subjectID, typ, note string) {
+	if s == nil || s.incidents == nil {
+		return
+	}
+	if s.incidents.resolveByKey(securityIncidentKey(subjectID, typ), note) > 0 {
+		s.store.MarkDirty()
+	}
+}
+
 func (s *Server) notifyHostSecurityScanCompleted(scan *HostScanResult) {
 	if s == nil || scan == nil || scan.Status != "completed" || s.notifier == nil {
 		return
 	}
 	cfg := s.cfg.Get()
-	if !cfg.AlertsEnabled {
-		return
-	}
 	hostLabel := scan.Hostname
 	if hostLabel == "" {
 		hostLabel = scan.HostID
@@ -80,6 +102,13 @@ func (s *Server) notifyHostSecurityScanCompleted(scan *HostScanResult) {
 				sample = append(sample, fmt.Sprintf("[高危] %s", strings.TrimSpace(f.Title)))
 			}
 		}
+	}
+	if crit == 0 {
+		// 只有危急项会开事件单；本次扫描已无开放危急项 → 关闭该主机的安全事件单。
+		s.resolveSecurityIncident(scan.HostID, "host_security", "主机安全扫描已无开放的危急风险（扫描 "+scan.ID+"）")
+	}
+	if !cfg.AlertsEnabled {
+		return
 	}
 	// Always evaluate baseline rise (even without open high/crit).
 	s.raiseSecurityBaselineEarlyWarning("host_security", scan.HostID, hostLabel, scan.BaselineDiff)
@@ -112,7 +141,7 @@ func (s *Server) notifyHostSecurityScanCompleted(scan *HostScanResult) {
 	s.notifier.enqueuePush(cfg, a, true)
 	var incidentID int64
 	if level == "critical" && s.incidents != nil {
-		incidentID = s.incidents.OnAlertTransition(a, alertKey(a), true)
+		incidentID = s.incidents.OnAlertTransition(a, securityIncidentKey(scan.HostID, "host_security"), true)
 	}
 	s.triggerSecurityRemediation(a, incidentID)
 }
@@ -122,9 +151,6 @@ func (s *Server) notifyWebSecurityScanCompleted(scan *WebScanResult) {
 		return
 	}
 	cfg := s.cfg.Get()
-	if !cfg.AlertsEnabled {
-		return
-	}
 	findings := mergeWebFindingStatus(s.secFindings, scan.TargetID, scan.Findings)
 	crit, high := 0, 0
 	var sample []string
@@ -146,21 +172,25 @@ func (s *Server) notifyWebSecurityScanCompleted(scan *WebScanResult) {
 			}
 		}
 	}
+	if crit == 0 {
+		s.resolveSecurityIncident(scan.TargetID, "web_security", "Web 扫描已无开放的危急风险（扫描 "+scan.ID+"）")
+	}
+	if !cfg.AlertsEnabled {
+		return
+	}
+	name := scan.TargetName
+	if name == "" {
+		name = scan.BaseURL
+	}
+	// 与主机侧一致：每次完成的扫描都评估一次风险上升趋势，且只评估一次——
+	// 放在 30 分钟告警去重之前，否则窗口内的复扫新增再多也不会预警。
+	s.raiseSecurityBaselineEarlyWarning("web_security", scan.TargetID, name, scan.BaselineDiff)
 	if crit == 0 && high == 0 {
-		name := scan.TargetName
-		if name == "" {
-			name = scan.BaseURL
-		}
-		s.raiseSecurityBaselineEarlyWarning("web_security", scan.TargetID, name, scan.BaselineDiff)
 		return
 	}
 	level := "warning"
 	if crit > 0 {
 		level = "critical"
-	}
-	name := scan.TargetName
-	if name == "" {
-		name = scan.BaseURL
 	}
 	msg := fmt.Sprintf("Web 扫描「%s」发现开放风险：危急 %d · 高危 %d", name, crit, high)
 	if len(sample) > 0 {
@@ -184,14 +214,13 @@ func (s *Server) notifyWebSecurityScanCompleted(scan *WebScanResult) {
 	s.notifier.enqueuePush(cfg, a, true)
 	var incidentID int64
 	if level == "critical" && s.incidents != nil {
-		incidentID = s.incidents.OnAlertTransition(a, alertKey(a), true)
+		incidentID = s.incidents.OnAlertTransition(a, securityIncidentKey(scan.TargetID, "web_security"), true)
 	}
 	// Match rules on both web_security (alert type) and web_vuln (plan alias).
 	s.triggerSecurityRemediation(a, incidentID)
 	a2 := a
 	a2.Type = "web_vuln"
 	s.triggerSecurityRemediation(a2, incidentID)
-	s.raiseSecurityBaselineEarlyWarning("web_security", scan.TargetID, name, scan.BaselineDiff)
 }
 
 // raiseSecurityBaselineEarlyWarning triggers when consecutive scans show rising
@@ -238,13 +267,7 @@ func (s *Server) notifySlowSQLReport(c MySQLConnection, rep *SlowSQLReport) {
 		return
 	}
 	cfg := c.SlowSQL.withDefaults()
-	if cfg.AlertDisabled {
-		return
-	}
 	serverCfg := s.cfg.Get()
-	if !serverCfg.AlertsEnabled {
-		return
-	}
 	minAvg := cfg.AlertMinAvgLatencyMs
 	if minAvg <= 0 {
 		minAvg = cfg.MinAvgLatencyMs
@@ -263,12 +286,16 @@ func (s *Server) notifySlowSQLReport(c MySQLConnection, rep *SlowSQLReport) {
 			worst = it
 		}
 	}
-	if hot == 0 {
-		return
-	}
 	level := "warning"
-	if worst.AvgLatencyMs >= minAvg*10 || worst.SumLatencyMs >= 60000 {
+	if hot > 0 && (worst.AvgLatencyMs >= minAvg*10 || worst.SumLatencyMs >= 60000) {
 		level = "critical"
+	}
+	if level != "critical" {
+		// 只有 critical 会开事件单；本次报告已无危急项 → 关闭该数据源的慢 SQL 事件单。
+		s.resolveSecurityIncident("mysql:"+c.ID, "slow_sql", "慢 SQL 报告已无危急项（报告 "+rep.ID+"）")
+	}
+	if hot == 0 || cfg.AlertDisabled || !serverCfg.AlertsEnabled {
+		return
 	}
 	now := time.Now().Unix()
 	dedupe := fmt.Sprintf("slow_sql|%s|%s", c.ID, level)
@@ -293,11 +320,12 @@ func (s *Server) notifySlowSQLReport(c MySQLConnection, rep *SlowSQLReport) {
 	s.store.AddLog(LogEntry{Kind: KindSystem, Level: level, Actor: "慢SQL", Host: c.Name, Message: msg})
 	s.notifier.enqueuePush(serverCfg, a, true)
 	if level == "critical" && s.incidents != nil {
-		incID := s.incidents.OnAlertTransition(a, alertKey(a), true)
+		incKey := securityIncidentKey(a.HostID, "slow_sql")
+		incID := s.incidents.OnAlertTransition(a, incKey, true)
 		if incID > 0 {
 			s.incidents.AddLinks(incID, []OpsLink{
 				{Type: "datasource", ID: c.ID, Role: "affects", Name: c.Name},
-				{Type: "alert", ID: alertKey(a), Role: "caused_by", Name: "slow_sql"},
+				{Type: "alert", ID: incKey, Role: "caused_by", Name: "slow_sql"},
 			}, "慢SQL", "慢 SQL 报告关联数据源 "+c.Name)
 		}
 	}

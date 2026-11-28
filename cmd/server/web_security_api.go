@@ -95,6 +95,7 @@ func (s *Server) handleWebScanGet(w http.ResponseWriter, r *http.Request) {
 	if s.secFindings != nil && scan.TargetID != "" && len(scan.Findings) > 0 {
 		cp := *scan
 		cp.Findings = mergeWebFindingStatus(s.secFindings, scan.TargetID, scan.Findings)
+		cp.Compliance = summarizeWebCompliance(cp.Findings) // 按当前处置状态重算合规汇总
 		writeJSON(w, http.StatusOK, &cp)
 		return
 	}

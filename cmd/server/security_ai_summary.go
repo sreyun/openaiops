@@ -58,7 +58,7 @@ func (s *Server) maybeHostSecurityAISummary(scan *HostScanResult) {
 			return
 		}
 		if len(text) > 8000 {
-			text = text[:8000]
+			text = utf8Prefix(text, 8000) // 按字节封顶但不截断多字节字符
 		}
 		now := time.Now().Unix()
 		s.hostSec.mu.Lock()
@@ -99,7 +99,7 @@ func (s *Server) maybeWebSecurityAISummary(scan *WebScanResult) {
 			return
 		}
 		if len(text) > 8000 {
-			text = text[:8000]
+			text = utf8Prefix(text, 8000) // 按字节封顶但不截断多字节字符
 		}
 		now := time.Now().Unix()
 		s.webSec.mu.Lock()

@@ -2151,23 +2151,12 @@ func mergeOneMCPClientWithSaved(c MCPClientConfig, savedJSON string) MCPClientCo
 					c.Headers[k] = ov
 				}
 			}
+			// 浏览器拿到的 URL 是脱敏版（maskMCPURLForAPI），测试/同步前还原内嵌凭据。
+			c.URL = restoreMaskedMCPURL(c.URL, old.URL)
 			break
 		}
 	}
 	return c
-}
-
-func maskOneMCPClient(c MCPClientConfig) MCPClientConfig {
-	out := c
-	out.Headers = map[string]string{}
-	for k, v := range c.Headers {
-		if headerLooksSecret(k) && v != "" {
-			out.Headers[k] = "****"
-		} else {
-			out.Headers[k] = v
-		}
-	}
-	return out
 }
 
 // handleAITerminalAccess 开启/关闭「AI 终端只读巡检」权限（独立开关）。

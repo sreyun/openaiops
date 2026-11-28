@@ -89,42 +89,62 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "MCP server disabled", http.StatusNotFound)
 		return
 	}
+	// 本端点不走全局 API 限流（apiRateLimitSkip），也不走 Cookie 鉴权：失败的 Bearer
+	// 尝试按来源 IP 计数，超限后整个窗口内一律 429（含正确令牌，避免留下判定口子）。
+	guard := s.mcpAccess()
+	ip := s.clientIP(r)
+	if guard.authBlocked(ip) {
+		w.Header().Set("Retry-After", itoa(mcpAuthFailWindowSec))
+		http.Error(w, "too many failed MCP auth attempts", http.StatusTooManyRequests)
+		return
+	}
 	tok := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
 	ok, scopes, tokName := resolveMCPAuth(cfg, tok)
 	if !ok {
+		guard.authFailed(ip)
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	switch r.Method {
-	case http.MethodGet:
-		s.handleMCPGetSSE(w, r, scopes, tokName)
-		return
-	case http.MethodDelete:
-		// Streamable HTTP：客户端结束会话；本服务无服务端会话态，直接 200。
-		w.WriteHeader(http.StatusOK)
-		return
-	case http.MethodPost:
-		// continue
+	case http.MethodGet, http.MethodPost, http.MethodDelete:
 	default:
 		http.Error(w, "method not allowed (use GET/POST/DELETE)", http.StatusMethodNotAllowed)
 		return
 	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	// 每令牌速率限制对 GET（SSE 建连）同样生效，否则可无限开长连接绕过。
+	tokenKey := mcpTokenFingerprint(tok) + ":" + tokName
 	limit := cfg.MCPRateLimitPerMin
 	if limit <= 0 {
 		limit = 60
 	}
-	if s.aiGov != nil {
-		if ok, used, lim := s.aiGov.checkAndIncrMCPRate(mcpTokenFingerprint(tok)+":"+tokName, limit); !ok {
+	if s.aiGov != nil && r.Method != http.MethodDelete {
+		if ok, used, lim := s.aiGov.checkAndIncrMCPRate(tokenKey, limit); !ok {
 			w.Header().Set("Retry-After", "60")
 			s.autoDefendOnMCPAbuse(tokName)
 			http.Error(w, "MCP rate limit exceeded ("+itoa(used)+"/"+itoa(lim)+" per min)", http.StatusTooManyRequests)
 			return
 		}
 	}
+
+	switch r.Method {
+	case http.MethodGet:
+		if !guard.acquireSSE(tokenKey) {
+			w.Header().Set("Retry-After", "30")
+			http.Error(w, "too many concurrent MCP SSE streams for this token", http.StatusTooManyRequests)
+			return
+		}
+		defer guard.releaseSSE(tokenKey)
+		s.handleMCPGetSSE(w, r, scopes, tokName)
+		return
+	case http.MethodDelete:
+		// Streamable HTTP：客户端结束会话；本服务无服务端会话态，直接 200。
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req jsonRPCReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeMCPError(w, r, nil, -32700, "parse error")
@@ -170,11 +190,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	case "tools/call":
 		s.mcpToolCall(w, r, req, scopes, tokName)
 	case "resources/list":
-		s.writeMCPResult(w, r, req.ID, map[string]any{"resources": s.mcpResourceList()})
+		s.writeMCPResult(w, r, req.ID, map[string]any{"resources": s.mcpResourceList(scopes)})
 	case "resources/templates/list":
 		s.writeMCPResult(w, r, req.ID, map[string]any{"resourceTemplates": []any{}})
 	case "resources/read":
-		s.mcpResourceRead(w, r, req)
+		s.mcpResourceRead(w, r, req, scopes, tokName)
 	case "prompts/list":
 		s.writeMCPResult(w, r, req.ID, map[string]any{"prompts": mcpPromptList()})
 	case "prompts/get":
@@ -313,14 +333,38 @@ func (s *Server) mcpToolCall(w http.ResponseWriter, r *http.Request, req jsonRPC
 	s.writeMCPResult(w, r, req.ID, out)
 }
 
-func (s *Server) mcpResourceList() []map[string]any {
-	return []map[string]any{
-		{"uri": "aiops://overview", "name": "平台总览", "description": "在线主机/告警/事件摘要", "mimeType": "application/json"},
-		{"uri": "aiops://duty", "name": "值班态势", "description": "值班晨报上下文", "mimeType": "application/json"},
-	}
+// mcpResourceDef maps a static MCP resource to the read-only tool that backs it.
+// Resource reads run that tool, so they must obey the same token scopes as
+// tools/call — otherwise a token scoped to e.g. ["logs"] could still pull the
+// host inventory or the duty context through resources/read.
+type mcpResourceDef struct {
+	URI, Name, Description string
+	Tool                   string
+	Args                   map[string]any
+	Fallback               string
 }
 
-func (s *Server) mcpResourceRead(w http.ResponseWriter, r *http.Request, req jsonRPCReq) {
+var mcpResourceDefs = []mcpResourceDef{
+	{URI: "aiops://overview", Name: "平台总览", Description: "在线主机/告警/事件摘要",
+		Tool: "list_hosts", Args: map[string]any{"limit": 50},
+		Fallback: `{"hint":"call list_hosts / list_alerts via tools"}`},
+	{URI: "aiops://duty", Name: "值班态势", Description: "值班晨报上下文",
+		Tool: "get_duty_context", Args: map[string]any{},
+		Fallback: `{"hint":"get_duty_context unavailable"}`},
+}
+
+func (s *Server) mcpResourceList(scopes []string) []map[string]any {
+	out := []map[string]any{}
+	for _, d := range mcpResourceDefs {
+		if !mcpToolAllowedByScopes(d.Tool, scopes) {
+			continue
+		}
+		out = append(out, map[string]any{"uri": d.URI, "name": d.Name, "description": d.Description, "mimeType": "application/json"})
+	}
+	return out
+}
+
+func (s *Server) mcpResourceRead(w http.ResponseWriter, r *http.Request, req jsonRPCReq, scopes []string, tokName string) {
 	var p struct {
 		URI string `json:"uri"`
 	}
@@ -328,29 +372,40 @@ func (s *Server) mcpResourceRead(w http.ResponseWriter, r *http.Request, req jso
 		s.writeMCPError(w, r, req.ID, -32602, "invalid params: uri required")
 		return
 	}
-	text := ""
-	switch strings.TrimSpace(p.URI) {
-	case "aiops://overview":
-		if s.sreyun != nil {
-			if t, ok := s.sreyun.lookupTool("list_hosts"); ok {
-				text, _ = t.Execute(map[string]any{"limit": 50})
-			}
+	uri := strings.TrimSpace(p.URI)
+	var def *mcpResourceDef
+	for i := range mcpResourceDefs {
+		if mcpResourceDefs[i].URI == uri {
+			def = &mcpResourceDefs[i]
+			break
 		}
-		if text == "" {
-			text = `{"hint":"call list_hosts / list_alerts via tools"}`
-		}
-	case "aiops://duty":
-		if s.sreyun != nil {
-			if t, ok := s.sreyun.lookupTool("get_duty_context"); ok {
-				text, _ = t.Execute(map[string]any{})
-			}
-		}
-		if text == "" {
-			text = `{"hint":"get_duty_context unavailable"}`
-		}
-	default:
+	}
+	if def == nil {
 		s.writeMCPError(w, r, req.ID, -32002, "resource not found: "+p.URI)
 		return
+	}
+	if !mcpToolAllowedByScopes(def.Tool, scopes) {
+		s.writeMCPError(w, r, req.ID, -32002, "resource not found or out of scope: "+p.URI)
+		return
+	}
+	text := ""
+	if s.sreyun != nil {
+		if t, ok := s.sreyun.lookupTool(def.Tool); ok {
+			if s.aiGov != nil {
+				s.aiGov.recordTool(aiToolAuditEntry{
+					Actor: "mcp:" + tokName, Tool: def.Tool, Action: "resources/read", Approved: true,
+					Detail: "uri=" + uri + " scopes=" + strings.Join(scopes, ","),
+				})
+			}
+			args := make(map[string]any, len(def.Args))
+			for k, v := range def.Args {
+				args[k] = v
+			}
+			text, _ = t.Execute(args)
+		}
+	}
+	if text == "" {
+		text = def.Fallback
 	}
 	s.writeMCPResult(w, r, req.ID, map[string]any{
 		"contents": []map[string]any{{

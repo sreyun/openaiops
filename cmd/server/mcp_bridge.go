@@ -116,7 +116,8 @@ func (h *SreyunCore) execListExternalMCPTools(_ map[string]any) (string, error) 
 			continue
 		}
 		n++
-		fmt.Fprintf(&b, "- id=%s name=%s url=%s tools=%d\n", c.ID, c.Name, c.URL, len(c.SyncedTools))
+		// 只给出 scheme://host：完整 URL 可能内嵌密钥（路径/查询参数/userinfo），不能进模型上下文。
+		fmt.Fprintf(&b, "- id=%s name=%s server=%s tools=%d\n", c.ID, c.Name, mcpURLOrigin(c.URL), len(c.SyncedTools))
 		for _, t := range c.SyncedTools {
 			flag := ""
 			if t.Blocked {

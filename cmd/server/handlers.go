@@ -58,6 +58,7 @@ type Server struct {
 	pg           *pgStore                 // PostgreSQL persistence (optional, for pgvector/RAG)
 	sreyun       *SreyunCore              // Sreyun Agent (autonomous SRE agent)
 	mcpClients   *MCPClientManager        // external MCP Servers bridged into Sreyun tools
+	mcpGuard     *mcpAccessGuard          // MCP server：鉴权失败限流 + SSE 并发上限（懒初始化，见 mcpAccess）
 	aiStats      *aiStatsHub              // AI 调用观测（延迟/失败率/粗估 token，管理页仪表）
 	aiGov        *aiGovHub                // AI 治理：配额 + 写工具审计
 	assistStore  *assistStore             // Assist 服务端原文（反馈防投毒）

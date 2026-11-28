@@ -36,10 +36,12 @@ func (h *SreyunCore) registerSecurityTools() {
 }
 
 func (h *SreyunCore) execQuerySecurityPosture(args map[string]any) (string, error) {
-	counts := h.s.countOpenSecurityFindingsDetail()
+	// 与安全总览接口同口径：主机组授权受限的调用者只统计范围内主机。
+	canHost := h.scopePredicate(scopeActorFromArgs(args))
+	counts := h.s.countOpenSecurityFindingsDetail(canHost)
 	hostCfg := h.s.cfg.HostSecurity()
 	webCfg := h.s.cfg.WebSecurity()
-	hostRunning, hostStuck := h.s.hostSec.scanActivity(hostCfg.TimeoutSec)
+	hostRunning, hostStuck := h.s.hostSec.scanActivity(hostCfg.TimeoutSec, canHost)
 	webRunning, webStuck := h.s.webSec.scanActivity(webCfg.TimeoutSec)
 
 	recent := h.s.listRecentSecurityDefense(8)

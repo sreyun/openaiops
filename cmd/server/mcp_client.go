@@ -10,9 +10,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -128,7 +131,10 @@ func encodeMCPClientsJSON(list []MCPClientConfig) string {
 	return string(b)
 }
 
-// maskMCPClientsJSONForAPI redacts Authorization / token-like header values for browser GET.
+// maskMCPClientsJSONForAPI redacts secrets for browser GET (viewer+ can read the
+// AI config and /config): token-like header values, and credentials embedded in
+// the server URL (userinfo, query values, secret-looking path segments — many
+// hosted MCP servers authenticate with https://host/mcp/<key>/sse or ?api_key=).
 func maskMCPClientsJSONForAPI(raw string) string {
 	list, err := parseMCPClientsJSON(raw)
 	if err != nil || len(list) == 0 {
@@ -138,22 +144,195 @@ func maskMCPClientsJSONForAPI(raw string) string {
 		return ""
 	}
 	for i := range list {
-		for k, v := range list[i].Headers {
-			if v == "" {
-				continue
-			}
-			if headerLooksSecret(k) || strings.Contains(v, "****") {
-				list[i].Headers[k] = "****"
-			}
-		}
+		list[i] = maskOneMCPClient(list[i])
 	}
 	return encodeMCPClientsJSON(list)
 }
 
+// maskOneMCPClient returns a copy of c that is safe to send to the browser.
+func maskOneMCPClient(c MCPClientConfig) MCPClientConfig {
+	out := c
+	out.Headers = make(map[string]string, len(c.Headers))
+	for k, v := range c.Headers {
+		if v != "" && (headerLooksSecret(k) || strings.Contains(v, "****")) {
+			out.Headers[k] = "****"
+		} else {
+			out.Headers[k] = v
+		}
+	}
+	out.URL = maskMCPURLForAPI(c.URL)
+	if out.URL != c.URL && out.LastSyncError != "" {
+		// Transport errors quote the request URL (password-stripped by net/http).
+		out.LastSyncError = strings.ReplaceAll(out.LastSyncError, c.URL, out.URL)
+		if u, err := url.Parse(c.URL); err == nil {
+			out.LastSyncError = strings.ReplaceAll(out.LastSyncError, u.Redacted(), out.URL)
+		}
+	}
+	return out
+}
+
 func headerLooksSecret(k string) bool {
 	low := strings.ToLower(strings.TrimSpace(k))
-	return low == "authorization" || low == "x-api-key" || low == "api-key" ||
-		strings.Contains(low, "token") || strings.Contains(low, "secret") || strings.Contains(low, "password")
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{"auth", "token", "secret", "password", "passwd", "key", "cookie", "session", "credential", "signature"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+const mcpURLMask = "****"
+
+// mcpPathSegmentLooksSecret flags path segments that look like embedded keys
+// (long, mixing letters and digits, e.g. UUIDs or sk-… style tokens).
+func mcpPathSegmentLooksSecret(seg string) bool {
+	if len(seg) < 16 {
+		return false
+	}
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+			hasLetter = true
+		case r == '-' || r == '_' || r == '.' || r == '~':
+		default:
+			return false
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+// maskMCPURLForAPI redacts credentials carried in an MCP server URL. The
+// result keeps scheme/host/route so the UI stays readable; restoreMaskedMCPURL
+// puts the saved values back when the browser submits it unchanged.
+func maskMCPURLForAPI(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return mcpURLMask
+	}
+	var b strings.Builder
+	if u.Scheme != "" {
+		b.WriteString(u.Scheme)
+		b.WriteString("://")
+	}
+	if u.User != nil {
+		b.WriteString(mcpURLMask)
+		b.WriteByte('@')
+	}
+	b.WriteString(u.Host)
+	path := u.EscapedPath()
+	if path != "" {
+		segs := strings.Split(path, "/")
+		for i, seg := range segs {
+			if mcpPathSegmentLooksSecret(seg) {
+				segs[i] = mcpURLMask
+			}
+		}
+		b.WriteString(strings.Join(segs, "/"))
+	}
+	if u.RawQuery != "" {
+		pairs := strings.Split(u.RawQuery, "&")
+		for i, p := range pairs {
+			if k, _, ok := strings.Cut(p, "="); ok {
+				pairs[i] = k + "=" + mcpURLMask
+			}
+		}
+		b.WriteByte('?')
+		b.WriteString(strings.Join(pairs, "&"))
+	}
+	if u.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(u.EscapedFragment())
+	}
+	return b.String()
+}
+
+// restoreMaskedMCPURL undoes maskMCPURLForAPI against the saved URL: masked
+// userinfo, path segments (same position) and query values (same key) take the
+// saved value, while anything the admin actually edited is kept.
+func restoreMaskedMCPURL(in, saved string) string {
+	in = strings.TrimSpace(in)
+	saved = strings.TrimSpace(saved)
+	if !strings.Contains(in, mcpURLMask) || saved == "" {
+		return in
+	}
+	if in == maskMCPURLForAPI(saved) {
+		return saved
+	}
+	iu, err1 := url.Parse(in)
+	su, err2 := url.Parse(saved)
+	if err1 != nil || err2 != nil {
+		return saved
+	}
+	var b strings.Builder
+	if iu.Scheme != "" {
+		b.WriteString(iu.Scheme)
+		b.WriteString("://")
+	}
+	if iu.User != nil {
+		// Username() is unescaped; String() would render the mask as %2A%2A%2A%2A.
+		if iu.User.Username() == mcpURLMask && su.User != nil {
+			b.WriteString(su.User.String())
+		} else {
+			b.WriteString(iu.User.String())
+		}
+		b.WriteByte('@')
+	}
+	b.WriteString(iu.Host)
+	if p := iu.EscapedPath(); p != "" {
+		inSegs := strings.Split(p, "/")
+		savedSegs := strings.Split(su.EscapedPath(), "/")
+		for i, seg := range inSegs {
+			if seg == mcpURLMask && i < len(savedSegs) {
+				inSegs[i] = savedSegs[i]
+			}
+		}
+		b.WriteString(strings.Join(inSegs, "/"))
+	}
+	if iu.RawQuery != "" {
+		savedQ := map[string]string{}
+		for _, p := range strings.Split(su.RawQuery, "&") {
+			if k, v, ok := strings.Cut(p, "="); ok {
+				if _, dup := savedQ[k]; !dup {
+					savedQ[k] = v
+				}
+			}
+		}
+		pairs := strings.Split(iu.RawQuery, "&")
+		for i, p := range pairs {
+			if k, v, ok := strings.Cut(p, "="); ok && v == mcpURLMask {
+				if sv, has := savedQ[k]; has {
+					pairs[i] = k + "=" + sv
+				}
+			}
+		}
+		b.WriteByte('?')
+		b.WriteString(strings.Join(pairs, "&"))
+	}
+	if iu.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(iu.EscapedFragment())
+	}
+	return b.String()
+}
+
+// mcpURLOrigin returns scheme://host for display in places (LLM prompts,
+// inventories) that only need to identify the server, never its credentials.
+func mcpURLOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return mcpURLMask
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // mergeMCPClientsJSON merges inbound (possibly masked) clients with saved secrets.
@@ -192,6 +371,8 @@ func mergeMCPClientsJSON(incoming, saved string) string {
 				}
 			}
 		}
+		// GET 返回的 URL 已脱敏（userinfo / 查询参数值 / 疑似密钥的路径段）。
+		inList[i].URL = restoreMaskedMCPURL(inList[i].URL, old.URL)
 		if len(inList[i].SyncedTools) == 0 && len(old.SyncedTools) > 0 {
 			inList[i].SyncedTools = old.SyncedTools
 			inList[i].LastSyncUnix = old.LastSyncUnix
@@ -240,10 +421,24 @@ func externalMCPToolName(serverID, toolName string) string {
 
 // ---- HTTP JSON-RPC client ----
 
+// mcpHTTPClient is shared by every caller of one external MCP server (all AI
+// sessions bridging to it), so its session state is guarded.
 type mcpHTTPClient struct {
 	cfg        MCPClientConfig
 	httpClient *http.Client
-	sessionID  string
+	nextID     atomic.Int64 // JSON-RPC ids: small integers (JS servers parse ids as float64)
+
+	mu          sync.Mutex // guards sessionID / initialized
+	sessionID   string
+	initialized bool
+	initMu      sync.Mutex // serialises the initialize handshake
+}
+
+// mcpCallStatus describes how one HTTP round trip ended, for the session
+// recovery logic in call.
+type mcpCallStatus struct {
+	code    int    // HTTP status (0 = transport error)
+	session string // Mcp-Session-Id the request carried
 }
 
 func newMCPHTTPClient(c MCPClientConfig) *mcpHTTPClient {
@@ -263,9 +458,65 @@ func newMCPHTTPClient(c MCPClientConfig) *mcpHTTPClient {
 	}
 }
 
+// call sends one JSON-RPC request. Stateful Streamable-HTTP servers (the
+// default in the official SDKs) answer 404 once they expire our session and
+// 400 when a request arrives without one; either way the client re-runs the
+// initialize handshake once and retries, instead of reusing a dead session
+// until the next config reload.
 func (c *mcpHTTPClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	res, st, err := c.callOnce(ctx, method, params)
+	if err == nil || method == "initialize" || strings.HasPrefix(method, "notifications/") {
+		return res, err
+	}
+	expired := st.code == http.StatusNotFound && st.session != ""
+	missing := st.code == http.StatusBadRequest && st.session == ""
+	if !expired && !missing {
+		return res, err
+	}
+	c.invalidateSession(st.session)
+	if ierr := c.ensureInitialized(ctx); ierr != nil {
+		return nil, err
+	}
+	res, _, err = c.callOnce(ctx, method, params)
+	return res, err
+}
+
+func (c *mcpHTTPClient) currentSession() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionID
+}
+
+// invalidateSession forgets the session a failed request used (unless another
+// caller already replaced it) so the next ensureInitialized re-handshakes.
+func (c *mcpHTTPClient) invalidateSession(used string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionID == used {
+		c.sessionID = ""
+		c.initialized = false
+	}
+}
+
+// ensureInitialized runs the initialize handshake once per session. Synced tool
+// caches let callers skip tools/list, but never the handshake: a stateful
+// server rejects tools/call without an initialized session.
+func (c *mcpHTTPClient) ensureInitialized(ctx context.Context) error {
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
+	c.mu.Lock()
+	done := c.initialized
+	c.mu.Unlock()
+	if done {
+		return nil
+	}
+	return c.initialize(ctx)
+}
+
+func (c *mcpHTTPClient) callOnce(ctx context.Context, method string, params any) (json.RawMessage, mcpCallStatus, error) {
+	var st mcpCallStatus
 	isNotify := strings.HasPrefix(method, "notifications/")
-	id := time.Now().UnixNano()
+	id := c.nextID.Add(1)
 	reqBody := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  method,
@@ -278,17 +529,20 @@ func (c *mcpHTTPClient) call(ctx context.Context, method string, params any) (js
 	}
 	raw, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, err
+		return nil, st, err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL, bytes.NewReader(raw))
 	if err != nil {
-		return nil, err
+		return nil, st, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
 	httpReq.Header.Set("MCP-Protocol-Version", mcpClientProtocolVersion)
-	if c.sessionID != "" {
-		httpReq.Header.Set("Mcp-Session-Id", c.sessionID)
+	if method != "initialize" { // initialize 由服务端分配新会话，不能带旧会话 ID
+		st.session = c.currentSession()
+	}
+	if st.session != "" {
+		httpReq.Header.Set("Mcp-Session-Id", st.session)
 	}
 	for k, v := range c.cfg.Headers {
 		if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
@@ -298,39 +552,38 @@ func (c *mcpHTTPClient) call(ctx context.Context, method string, params any) (js
 	}
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, st, err
 	}
 	defer resp.Body.Close()
-	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+	st.code = resp.StatusCode
+	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		c.mu.Lock()
 		c.sessionID = sid
+		c.mu.Unlock()
 	}
 	limited := io.LimitReader(resp.Body, mcpClientMaxBodyBytes+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, err
+		return nil, st, err
 	}
 	if len(body) > mcpClientMaxBodyBytes {
-		return nil, fmt.Errorf("MCP 响应过大（>%d bytes）", mcpClientMaxBodyBytes)
+		return nil, st, fmt.Errorf("MCP 响应过大（>%d bytes）", mcpClientMaxBodyBytes)
 	}
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
-		return nil, nil
+		return nil, st, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 240 {
-			msg = msg[:240] + "…"
-		}
-		return nil, fmt.Errorf("MCP HTTP %d: %s", resp.StatusCode, msg)
+		return nil, st, fmt.Errorf("MCP HTTP %d: %s", resp.StatusCode, truncateUTF8Plain(strings.TrimSpace(string(body)), 240))
 	}
 	if isNotify || len(bytes.TrimSpace(body)) == 0 {
-		return nil, nil
+		return nil, st, nil
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	var payload []byte
 	if strings.Contains(ct, "text/event-stream") {
-		payload, err = extractJSONFromSSE(body)
+		payload, err = extractJSONFromSSE(body, id)
 		if err != nil {
-			return nil, err
+			return nil, st, err
 		}
 	} else {
 		payload = bytes.TrimSpace(body)
@@ -343,39 +596,93 @@ func (c *mcpHTTPClient) call(ctx context.Context, method string, params any) (js
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(payload, &rpc); err != nil {
-		return nil, fmt.Errorf("解析 MCP 响应失败: %w", err)
+		return nil, st, fmt.Errorf("解析 MCP 响应失败: %w", err)
 	}
 	if rpc.Error != nil {
-		return nil, fmt.Errorf("MCP error %d: %s", rpc.Error.Code, rpc.Error.Message)
+		return nil, st, fmt.Errorf("MCP error %d: %s", rpc.Error.Code, rpc.Error.Message)
 	}
-	return rpc.Result, nil
+	return rpc.Result, st, nil
 }
 
-func extractJSONFromSSE(body []byte) ([]byte, error) {
+// truncateUTF8Plain cuts s to at most max bytes without splitting a rune and
+// appends "…" when something was dropped.
+func truncateUTF8Plain(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return utf8Prefix(s, max) + "…"
+}
+
+// extractJSONFromSSE picks the JSON-RPC response to request wantID out of an
+// SSE body. Servers may push notifications (progress, logging) or their own
+// requests on the same stream before the response, so every event is parsed
+// and only a message without "method" that carries this id with a result or
+// error is accepted.
+func extractJSONFromSSE(body []byte, wantID int64) ([]byte, error) {
 	sc := bufio.NewScanner(bytes.NewReader(body))
-	sc.Buffer(make([]byte, 0, 64*1024), mcpClientMaxBodyBytes)
-	var dataLines []string
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-		}
-		if line == "" && len(dataLines) > 0 {
-			break
+	sc.Buffer(make([]byte, 0, 64*1024), mcpClientMaxBodyBytes+1)
+	var events [][]byte
+	var data []string
+	flush := func() {
+		if len(data) > 0 {
+			events = append(events, []byte(strings.Join(data, "\n")))
+			data = nil
 		}
 	}
-	if len(dataLines) == 0 {
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r")
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	flush()
+	if len(events) == 0 {
+		if err := sc.Err(); err != nil {
+			return nil, err
+		}
 		trim := bytes.TrimSpace(body)
 		if len(trim) > 0 && trim[0] == '{' {
 			return trim, nil
 		}
 		return nil, fmt.Errorf("SSE 响应中无 data 帧")
 	}
-	return []byte(strings.Join(dataLines, "\n")), sc.Err()
+	for _, ev := range events {
+		if mcpIsResponseFor(ev, wantID) {
+			return ev, nil
+		}
+	}
+	return nil, fmt.Errorf("SSE 响应中没有与请求 id=%d 对应的 JSON-RPC 响应（共 %d 个事件）", wantID, len(events))
+}
+
+// mcpIsResponseFor reports whether raw is the JSON-RPC response to wantID.
+func mcpIsResponseFor(raw []byte, wantID int64) bool {
+	var msg struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &msg) != nil || msg.Method != "" {
+		return false // not JSON, or a notification / server-initiated request
+	}
+	if len(msg.Result) == 0 && len(msg.Error) == 0 {
+		return false
+	}
+	id := strings.TrimSpace(string(msg.ID))
+	want := strconv.FormatInt(wantID, 10)
+	if id == want || id == `"`+want+`"` {
+		return true
+	}
+	// An error answer to a request the server could not parse carries id null.
+	return (id == "" || id == "null") && len(msg.Error) > 0
 }
 
 func (c *mcpHTTPClient) initialize(ctx context.Context) error {
-	_, err := c.call(ctx, "initialize", map[string]any{
+	_, _, err := c.callOnce(ctx, "initialize", map[string]any{
 		"protocolVersion": mcpClientProtocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
@@ -386,7 +693,10 @@ func (c *mcpHTTPClient) initialize(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, _ = c.call(ctx, "notifications/initialized", map[string]any{})
+	_, _, _ = c.callOnce(ctx, "notifications/initialized", map[string]any{})
+	c.mu.Lock()
+	c.initialized = true
+	c.mu.Unlock()
 	return nil
 }
 
@@ -494,9 +804,19 @@ func SyncMCPClient(ctx context.Context, c MCPClientConfig) (MCPClientConfig, err
 // ---- Manager + Sreyun bridge ----
 
 type mcpClientRuntime struct {
-	cfg   MCPClientConfig
+	cfg MCPClientConfig
+	cli *mcpHTTPClient
+
+	mu    sync.RWMutex // guards tools: ensureTools fills it while ListBridgedTools reads
 	tools []mcpToolDesc
-	cli   *mcpHTTPClient
+}
+
+// toolsSnapshot returns the cached tool list. The slice is replaced wholesale,
+// never mutated in place, so the returned header is safe to range over.
+func (rt *mcpClientRuntime) toolsSnapshot() []mcpToolDesc {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return rt.tools
 }
 
 // MCPClientManager holds enabled external MCP clients and their tool caches.
@@ -552,7 +872,7 @@ func (m *MCPClientManager) ListBridgedTools() []mcpBridgedTool {
 	defer m.mu.RUnlock()
 	var out []mcpBridgedTool
 	for _, rt := range m.list {
-		for _, t := range rt.tools {
+		for _, t := range rt.toolsSnapshot() {
 			if !mcpToolAllowedByClientPolicy(t.Name, rt.cfg) {
 				continue
 			}
@@ -565,11 +885,13 @@ func (m *MCPClientManager) ListBridgedTools() []mcpBridgedTool {
 	return out
 }
 
+// ensureTools fills the runtime's tool cache from tools/list when it is empty
+// (no synced tools). The network calls run without holding rt.mu.
 func (m *MCPClientManager) ensureTools(ctx context.Context, rt *mcpClientRuntime) error {
-	if len(rt.tools) > 0 {
+	if len(rt.toolsSnapshot()) > 0 {
 		return nil
 	}
-	if err := rt.cli.initialize(ctx); err != nil {
+	if err := rt.cli.ensureInitialized(ctx); err != nil {
 		return err
 	}
 	tools, err := rt.cli.listTools(ctx)
@@ -585,7 +907,9 @@ func (m *MCPClientManager) ensureTools(ctx context.Context, rt *mcpClientRuntime
 			filtered = append(filtered, t)
 		}
 	}
+	rt.mu.Lock()
 	rt.tools = filtered
+	rt.mu.Unlock()
 	return nil
 }
 
@@ -604,6 +928,11 @@ func (m *MCPClientManager) Call(ctx context.Context, serverID, toolName string, 
 	}
 	if !mcpToolAllowedByClientPolicy(toolName, rt.cfg) {
 		return "", fmt.Errorf("工具 %s 被策略拦截（危险名默认拒绝，请加入 allowlist）", toolName)
+	}
+	// 握手与工具缓存分开：Reload 从 SyncedTools 预填了工具列表，但新的运行时从未与
+	// 服务端握手，有状态的 Streamable HTTP 服务端会直接拒绝未初始化会话的 tools/call。
+	if err := rt.cli.ensureInitialized(ctx); err != nil {
+		return "", err
 	}
 	if err := m.ensureTools(ctx, rt); err != nil {
 		return "", err
