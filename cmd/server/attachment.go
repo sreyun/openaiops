@@ -130,7 +130,7 @@ func sanitizeAttachments(in []Attachment) []Attachment {
 // (empty means the default image/png).
 func attachmentImageMimeOK(mime string) bool {
 	switch strings.ToLower(strings.TrimSpace(mime)) {
-	case "", "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp":
+	case "", "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/avif":
 		return true
 	}
 	return false

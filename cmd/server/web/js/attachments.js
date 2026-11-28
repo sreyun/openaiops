@@ -15,7 +15,7 @@ function attachChipsHTML(atts, opts){
     const name = esc(a.name || (a.kind==="image"?"image":"file"));
     // Only a real base64 image becomes a data: link — the stored data is user
     // supplied and was put into the href unescaped (attribute injection).
-    if (a.kind==="image" && a.data && /^[A-Za-z0-9+/=\s]+$/.test(a.data) && /^image\/(png|jpe?g|gif|webp|bmp)$/i.test(a.mime || "image/png")) {
+    if (a.kind==="image" && a.data && /^[A-Za-z0-9+/=\s]+$/.test(a.data) && /^image\/(png|jpe?g|gif|webp|bmp|avif)$/i.test(a.mime || "image/png")) {
       const mime = esc(a.mime || "image/png");
       return `<a class="attach-chip img" href="data:${mime};base64,${esc(String(a.data).replace(/\s+/g, ""))}" target="_blank" rel="noopener" title="${name}">🖼 ${name}${rem?`<button type="button" data-att-rm="${i}" aria-label="移除">✕</button>`:""}</a>`;
     }
@@ -72,6 +72,12 @@ async function ingestFilesIntoAttachments(fileList, targetArr, opts){
       // 服务端单张图片 base64 上限 2MB（≈ 原图 1.5MB），超限的会被拒绝——在这里先拦下并提示。
       if (f.size > ATTACH_MAX_IMAGE_RAW_BYTES){
         if (typeof toast==="function") toast(`${I18N.t("sre.image_too_large","图片过大（单张不超过 1.5MB），请压缩后重试")}：${f.name}`,"err");
+        continue;
+      }
+      // Same raster allow-list as the server (SVG can carry script): say so
+      // instead of letting the server drop the attachment silently.
+      if (f.type && !/^image\/(png|jpe?g|gif|webp|bmp|avif)$/i.test(f.type)){
+        if (typeof toast==="function") toast(`${I18N.t("sre.image_type_unsupported","仅支持 PNG / JPEG / GIF / WebP / BMP / AVIF 图片")}：${f.name}`,"err");
         continue;
       }
       await new Promise((resolve,reject)=>{

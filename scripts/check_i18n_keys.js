@@ -30,7 +30,8 @@ const html = fs.readFileSync("cmd/server/web/index.html", "utf8");
 const used = new Set();
 let m;
 const reT = /(?:I18N\.t|oaT)\(\s*"([^"]+)"/g;
-while ((m = reT.exec(app))) { if (!m[1].includes("${")) used.add(m[1]); }
+// Keys built by concatenation ("hw." + name) end in "." or "_": not checkable here.
+while ((m = reT.exec(app))) { if (!m[1].includes("${") && !/[._]$/.test(m[1])) used.add(m[1]); }
 const reAttr = /data-i18n(?:-[a-z]+)?="([^"]+)"/g;
 while ((m = reAttr.exec(html))) used.add(m[1]);
 // also scan app.js template strings for data-i18n usages
