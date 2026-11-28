@@ -75,12 +75,36 @@ type winBasicsCache struct {
 
 var winBasics = &winBasicsCache{}
 
-func winEnsureBasics() {
+// winBasicsSnap is an immutable copy of the batched CIM basics. Callers used to
+// read winBasics fields after winEnsureBasics returned, without the mutex,
+// while a concurrent refresh rewrote them.
+type winBasicsSnap struct {
+	disk      []winDiskRow
+	memTot    uint64
+	memFree   uint64
+	cpuLoad   float64
+	model     string
+	bootStamp string
+	rawOK     bool
+}
+
+// winEnsureBasics refreshes the cache when it expired and returns a snapshot.
+// Failures are cached too (for a longer window): a broken PowerShell used to be
+// retried by every caller, up to six 18-second PowerShell runs per host_inspect.
+func winEnsureBasics() winBasicsSnap {
 	winBasics.mu.Lock()
 	defer winBasics.mu.Unlock()
-	if time.Now().Before(winBasics.expiry) && winBasics.rawOK {
-		return
+	if !time.Now().Before(winBasics.expiry) {
+		winRefreshBasicsLocked()
 	}
+	return winBasicsSnap{
+		disk:   append([]winDiskRow(nil), winBasics.disk...),
+		memTot: winBasics.memTot, memFree: winBasics.memFree, cpuLoad: winBasics.cpuLoad,
+		model: winBasics.model, bootStamp: winBasics.bootStamp, rawOK: winBasics.rawOK,
+	}
+}
+
+func winRefreshBasicsLocked() {
 	out := winRunPS(18, winPSBasicsBatchScript)
 	sec := map[string]string{}
 	cur := ""
@@ -145,18 +169,22 @@ func winEnsureBasics() {
 		}
 	}
 	winBasics.rawOK = len(winBasics.disk) > 0 || winBasics.memTot > 0 || winBasics.cpuLoad > 0 || winBasics.model != "" || winBasics.bootStamp != ""
-	winBasics.expiry = time.Now().Add(20 * time.Second)
+	if winBasics.rawOK {
+		winBasics.expiry = time.Now().Add(20 * time.Second)
+	} else {
+		winBasics.expiry = time.Now().Add(60 * time.Second)
+	}
 }
 
 // winCollectBootStamp returns yyyyMMddHHmmss from the batched CIM snapshot.
 func winCollectBootStamp() string {
-	winEnsureBasics()
-	return winBasics.bootStamp
+	wb := winEnsureBasics()
+	return wb.bootStamp
 }
 
 func winCIMDiskUsageText(ctx context.Context) ([]byte, int) {
-	winEnsureBasics()
-	if rows := winBasics.disk; len(rows) > 0 {
+	wb := winEnsureBasics()
+	if rows := wb.disk; len(rows) > 0 {
 		var b strings.Builder
 		b.WriteString("$ powershell Get-CimInstance Win32_LogicalDisk (batched)\n")
 		b.WriteString(formatWinDiskUsageHuman(rows))
@@ -188,11 +216,11 @@ func winCIMDiskUsageText(ctx context.Context) ([]byte, int) {
 }
 
 func winCIMMemInfoText(ctx context.Context) ([]byte, int) {
-	winEnsureBasics()
-	if winBasics.memTot > 0 {
+	wb := winEnsureBasics()
+	if wb.memTot > 0 {
 		var b strings.Builder
 		b.WriteString("$ powershell Get-CimInstance Win32_OperatingSystem (batched)\n")
-		fmt.Fprintf(&b, "FreePhysicalMemory=%d\nTotalVisibleMemorySize=%d\n", winBasics.memFree/1024, winBasics.memTot/1024)
+		fmt.Fprintf(&b, "FreePhysicalMemory=%d\nTotalVisibleMemorySize=%d\n", wb.memFree/1024, wb.memTot/1024)
 		return []byte(b.String()), 0
 	}
 	out := winRunPS(10, winPSMemScript)
@@ -207,11 +235,11 @@ func winCIMMemInfoText(ctx context.Context) ([]byte, int) {
 }
 
 func winCIMCPULoadText(ctx context.Context) ([]byte, int) {
-	winEnsureBasics()
-	if winBasics.cpuLoad > 0 || winBasics.rawOK {
+	wb := winEnsureBasics()
+	if wb.cpuLoad > 0 || wb.rawOK {
 		var b strings.Builder
 		b.WriteString("$ powershell Get-CimInstance Win32_Processor (batched)\n")
-		fmt.Fprintf(&b, "LoadPercentage=%.1f\n", winBasics.cpuLoad)
+		fmt.Fprintf(&b, "LoadPercentage=%.1f\n", wb.cpuLoad)
 		return []byte(b.String()), 0
 	}
 	out := winRunPS(12, winPSCPUScript)
@@ -290,9 +318,9 @@ func parseWinDiskKVBlocks(out string) []winDiskRow {
 }
 
 func winCollectDiskRows() []winDiskRow {
-	winEnsureBasics()
-	if len(winBasics.disk) > 0 {
-		return append([]winDiskRow(nil), winBasics.disk...)
+	wb := winEnsureBasics()
+	if len(wb.disk) > 0 {
+		return append([]winDiskRow(nil), wb.disk...)
 	}
 	out := winRunPS(12, winPSDiskScript)
 	rows := parseWinDiskKVBlocks(out)
@@ -321,9 +349,9 @@ func winCollectDiskRows() []winDiskRow {
 }
 
 func winCollectMemBytes() (total, avail uint64) {
-	winEnsureBasics()
-	if winBasics.memTot > 0 {
-		return winBasics.memTot, winBasics.memFree
+	wb := winEnsureBasics()
+	if wb.memTot > 0 {
+		return wb.memTot, wb.memFree
 	}
 	out := winRunPS(10, winPSMemScript)
 	var freeKB, totalKB uint64
@@ -346,9 +374,9 @@ func winCollectMemBytes() (total, avail uint64) {
 }
 
 func winCollectCPULoadPct() float64 {
-	winEnsureBasics()
-	if winBasics.cpuLoad > 0 || winBasics.rawOK {
-		return winBasics.cpuLoad
+	wb := winEnsureBasics()
+	if wb.cpuLoad > 0 || wb.rawOK {
+		return wb.cpuLoad
 	}
 	out := winRunPS(12, winPSCPUScript)
 	parse := func(s string) float64 {
@@ -368,9 +396,9 @@ func winCollectCPULoadPct() float64 {
 }
 
 func winCollectComputerModel() string {
-	winEnsureBasics()
-	if winBasics.model != "" {
-		return winBasics.model
+	wb := winEnsureBasics()
+	if wb.model != "" {
+		return wb.model
 	}
 	out := winRunPS(6, winPSModelScript)
 	for _, ln := range strings.Split(out, "\n") {

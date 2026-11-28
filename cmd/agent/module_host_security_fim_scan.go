@@ -340,7 +340,9 @@ type fimExcluder struct {
 	userPrefixes []string
 	// allow 是运维点名要扫的子树；落在里面的路径不受 prefixes 影响。
 	allow []string
-	names map[string]bool
+	// selfPrefixes 是 Agent 自己的状态目录，先于 allow 判定，永远排除。
+	selfPrefixes []string
+	names        map[string]bool
 }
 
 // newFIMExcluder builds the skip set.
@@ -404,6 +406,12 @@ func (e *fimExcluder) skipName(name string) bool {
 
 func (e *fimExcluder) skipPath(norm string) bool {
 	key := fimMatchKey(norm)
+	// Agent 自己的状态目录（基线 / 文本缓存）永远排除，且排在"点名子树"豁免之前：
+	// fim_roots=/opt 时 /opt/aiops-agent/fim_text_cache 原来会被扫进去，基线每轮重写、
+	// 下一轮又报它变了。
+	if underAny(key, e.selfPrefixes) {
+		return true
+	}
 	// 运维自己写的排除项最优先——那是他明确要排除的东西。
 	if underAny(key, e.userPrefixes) {
 		return true
@@ -737,6 +745,13 @@ func fimWalkVolume(group []string, opts fimOptions, excl *fimExcluder, patterns 
 				if resume != "" && fimSubtreeBefore(np, resume) {
 					return fs.SkipDir
 				}
+				// Same rule as for files: a tab / newline in the path would corrupt the
+				// tab-separated baseline line and re-report the directory as "added"
+				// on every scan. Its subtree is still walked.
+				if strings.ContainsAny(np, "\t\n\r") {
+					out.skipped++
+					return nil
+				}
 				fi, err := d.Info()
 				if err != nil {
 					out.skipped++
@@ -827,7 +842,7 @@ func collectFIMChanges(opts fimOptions) ([]hostSecFileChange, hostSecFIMStats) {
 	basePath := fimBaselinePath()
 	prev, hadBaseline := fimLoadBaseline(basePath)
 	// Exclude our own state dir so the baseline file never reports itself.
-	excl.prefixes = append(excl.prefixes, fimMatchKey(fimNormPath(fimDataDir())))
+	excl.selfPrefixes = append(excl.selfPrefixes, fimMatchKey(fimNormPath(fimDataDir())))
 
 	// 续扫游标：上一轮在哪儿被截断，这一轮就从哪儿接着走（见 fim_cursor.go）。
 	state := fimLoadScanState()
@@ -935,6 +950,11 @@ type fimStagedBaseline struct {
 
 var fimStagedMu sync.Mutex
 var fimStaged fimStagedBaseline
+
+// fimCycleMu serialises host_security_scan's FIM cycle (walk → stage → commit →
+// transport-trim re-commit → clear) so one scan's staged state is never
+// replaced by another's in between.
+var fimCycleMu sync.Mutex
 
 func fimStageBaselineCommit(basePath string, prev, cur map[string]fimEntry, visitedDirs, blockedDirs, prevDirs map[string]bool) {
 	fimStagedMu.Lock()

@@ -194,6 +194,11 @@ func moduleHostSecurityScan(ctx context.Context, args map[string]string) ([]byte
 		rep.Meta["deep"] = true
 	}
 	rep.FileHashes = collectSampleHashes(30)
+	// IOC and ClamAV (up to 120s) run BEFORE the FIM walk: the FIM baseline is
+	// staged by the walk and committed below with the finally reported set, and
+	// that window has to stay short (see fimCycleMu).
+	rep.IOC = collectIOCFindings(rep.Processes, rep.Listeners, rep.FileHashes)
+	rep.Malware = runClamAVScan(enableClam, samplePathsForClam())
 	if enableFIM {
 		opts := fimParseOptions(args)
 		opts.ContentDiff = enableFIMDiff
@@ -206,6 +211,11 @@ func moduleHostSecurityScan(ctx context.Context, args map[string]string) ([]byte
 			rep.FileTextDiffs = diffs
 			rep.Meta["fim_inventory_count"] = len(inv)
 		} else {
+			// One scan at a time from walk to final commit: the staged baseline is
+			// shared state, and an overlapping scan used to overwrite it (or clear
+			// it) between this scan's walk and its transport-trim re-commit.
+			fimCycleMu.Lock()
+			defer fimCycleMu.Unlock()
 			changes, stats := collectFIMChanges(opts)
 			rep.FileChanges = changes
 			rep.FIMStats = &stats
@@ -213,9 +223,6 @@ func moduleHostSecurityScan(ctx context.Context, args map[string]string) ([]byte
 			rep.Meta["fim_changes"] = len(changes)
 		}
 	}
-	rep.IOC = collectIOCFindings(rep.Processes, rep.Listeners, rep.FileHashes)
-	rep.Malware = runClamAVScan(enableClam, samplePathsForClam())
-
 	raw, err := json.Marshal(rep)
 	if err != nil {
 		fimClearStagedBaseline()

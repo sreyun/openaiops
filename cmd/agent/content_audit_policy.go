@@ -30,6 +30,10 @@ var defaultAuditRedactKeys = map[string]bool{
 	"token": true, "access_token": true, "refresh_token": true, "id_token": true,
 	"api_key": true, "apikey": true, "access_key": true, "private_key": true,
 	"credential": true, "credentials": true, "session": true, "session_id": true,
+	// Common query-string credential names (Google ?key=, x-api-key, GitLab
+	// private_token, Azure SAS sig, ...).
+	"key": true, "x_api_key": true, "auth": true, "auth_token": true, "private_token": true,
+	"sig": true, "jwt": true, "client_assertion": true,
 }
 
 type auditRedactRule struct {
@@ -77,7 +81,7 @@ func applyContentAuditPolicy(cfg SNIConfig, ev *shared.ContentAuditEvent) bool {
 
 	var labels []string
 	var count int
-	ev.Path, labels, count = redactAuditURL(ev.Path, labels, count)
+	ev.Path, labels, count = redactAuditURLKeys(ev.Path, cfg.ContentAuditRedactKeys, labels, count)
 	switch mode {
 	case contentBodyMetadata:
 		_, labels, count = redactAuditText(ev.Body, cfg.ContentAuditRedactKeys, labels, count)
@@ -221,27 +225,55 @@ func redactAuditString(s string, labels []string, count int) (string, []string, 
 	return s, labels, count
 }
 
-func redactAuditURL(raw string, labels []string, count int) (string, []string, int) {
+// redactAuditURLKeys redacts credentials in a request target: query parameters
+// whose name is a known credential key (defaults plus the configured
+// content_audit_redact_keys), and token-shaped values (sk-..., AKIA..., JWTs,
+// bearer tokens) anywhere in the path or in the other query values.
+func redactAuditURLKeys(raw string, extra []string, labels []string, count int) (string, []string, int) {
 	if raw == "" {
 		return raw, labels, count
 	}
 	u, err := url.ParseRequestURI(raw)
-	if err != nil || u.RawQuery == "" {
-		return raw, labels, count
+	if err != nil {
+		return redactAuditString(raw, labels, count)
 	}
-	q := u.Query()
-	changed := false
-	for key := range q {
-		if defaultAuditRedactKeys[normalizeAuditKey(key)] ||
-			strings.Contains(normalizeAuditKey(key), "signature") {
-			q.Set(key, "[REDACTED]")
-			labels = append(labels, "query_credential")
-			count++
-			changed = true
+	keys := map[string]bool{}
+	for _, k := range extra {
+		if k = normalizeAuditKey(k); k != "" {
+			keys[k] = true
 		}
 	}
+	changed := false
+	if u.RawQuery != "" {
+		q := u.Query()
+		for key, vals := range q {
+			nk := normalizeAuditKey(key)
+			if defaultAuditRedactKeys[nk] || keys[nk] || strings.Contains(nk, "signature") {
+				q.Set(key, "[REDACTED]")
+				labels = append(labels, "query_credential")
+				count++
+				changed = true
+				continue
+			}
+			for i, v := range vals {
+				var nv string
+				nv, labels, count = redactAuditString(v, labels, count)
+				if nv != v {
+					vals[i] = nv
+					changed = true
+				}
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	if np, l2, c2 := redactAuditString(u.Path, labels, count); np != u.Path {
+		u.Path, u.RawPath = np, ""
+		labels, count = l2, c2
+		changed = true
+	}
 	if changed {
-		u.RawQuery = q.Encode()
 		return u.String(), labels, count
 	}
 	return raw, labels, count

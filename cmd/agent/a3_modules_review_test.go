@@ -84,3 +84,29 @@ func TestPSSingleQuoteUnicodeQuotes(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// r1-16: the agent's own FIM state dir stays excluded even when an operator
+// lists an ancestor directory in fim_roots.
+func TestFIMSelfExclusionBeatsExplicitRoot(t *testing.T) {
+	e := newFIMExcluder(nil, []string{"/opt"})
+	e.selfPrefixes = append(e.selfPrefixes, fimMatchKey(fimNormPath("/opt/aiops-agent/fim_text_cache")))
+	if !e.skipPath(fimNormPath("/opt/aiops-agent/fim_text_cache/baseline.tsv")) {
+		t.Fatal("own state dir walked under an explicit root")
+	}
+	if e.skipPath(fimNormPath("/opt/app/bin/run")) {
+		t.Fatal("explicit root content excluded")
+	}
+}
+
+// r1-10: ?key= style API keys, configured redact keys and token-shaped path
+// segments are redacted in the recorded request target.
+func TestRedactAuditURLKeys(t *testing.T) {
+	got, _, n := redactAuditURLKeys("/v1/models?key=AIzaSyA1234567890abcdefghijklmnopqrstu&tenant=acme&x-trace=ok", []string{"tenant"}, nil, 0)
+	if strings.Contains(got, "AIzaSy") || strings.Contains(got, "acme") || !strings.Contains(got, "x-trace=ok") || n < 2 {
+		t.Fatalf("query not redacted: %s (n=%d)", got, n)
+	}
+	got, _, _ = redactAuditURLKeys("/proxy/sk-abcdefghijklmnopqrstuvwxyz0123456789ABCD/chat", nil, nil, 0)
+	if strings.Contains(got, "sk-abcdefghijklmnopqrstuvwxyz") {
+		t.Fatalf("token in path not redacted: %s", got)
+	}
+}
