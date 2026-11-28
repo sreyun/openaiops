@@ -296,11 +296,6 @@ function wsTagLabel(tag) {
   if (hit) return wsT(hit[1], hit[2] || hit[0]);
   return tag;
 }
-function wsSevLabel(sev) {
-  const hit = WS_SEV_OPTS.find(x => x[0] === sev);
-  if (hit) return wsT(hit[1], hit[2] || hit[0]);
-  return sev;
-}
 function wsFmtTime(ts) {
   if (!ts) return "—";
   try { return new Date(ts * 1000).toLocaleString(); } catch (_) { return "—"; }

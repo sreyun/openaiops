@@ -6334,9 +6334,12 @@ async function undoAIChat(){
   if(AI_CHAT_SESSION){ try{ await fetch(`${API}/hermes/sessions/${AI_CHAT_SESSION}/undo`,{method:"POST"}); }catch(e){} refreshAISessionsSoon(); }
   const inp=$("aiChatInput"); if(inp&&lastUser){ inp.value=lastUser; inp.focus(); }
 }
-function copyText(t){
-  if(navigator.clipboard&&navigator.clipboard.writeText){ return navigator.clipboard.writeText(t).catch(()=>_fallbackCopy(t)); }
-  _fallbackCopy(t);
+// copyText copies t (clipboard API, falling back to execCommand on plain http)
+// and toasts unless opts.silent (callers that show their own feedback).
+function copyText(t,opts){
+  const done=()=>{ if(!(opts&&opts.silent)&&typeof toast==="function") toast(I18N.t("sre.copied","已复制"),"ok"); };
+  if(navigator.clipboard&&navigator.clipboard.writeText){ return navigator.clipboard.writeText(t).then(done).catch(()=>{ _fallbackCopy(t); done(); }); }
+  _fallbackCopy(t); done();
 }
 function _fallbackCopy(t){ const ta=document.createElement("textarea"); ta.value=t; ta.style.position="fixed"; ta.style.opacity="0"; document.body.appendChild(ta); ta.select(); try{document.execCommand("copy");}catch(e){} ta.remove(); }
 // 给一条 AI 回复挂上图标化操作栏（朗读 / 复制 / 导出 / 重答 / 👍👎），低频文案全部收进 title
@@ -6347,7 +6350,7 @@ function addCopyTool(div,rawText,opts){
   div._aiActions=actions;
   // 代码块独立复制（复制对应 <pre> 内容）
   div.querySelectorAll(".ai-code-copy").forEach(b=>{
-    b.onclick=()=>{ const w=b.closest(".ai-code-wrap"); const c=w&&w.querySelector("pre code"); if(c){ copyText(c.textContent); b.textContent=I18N.t("sre.copied","已复制"); setTimeout(()=>b.textContent=I18N.t("sre.copy","复制"),1200); } };
+    b.onclick=()=>{ const w=b.closest(".ai-code-wrap"); const c=w&&w.querySelector("pre code"); if(c){ copyText(c.textContent,{silent:true}); b.textContent=I18N.t("sre.copied","已复制"); setTimeout(()=>b.textContent=I18N.t("sre.copy","复制"),1200); } };
   });
   const existing=div.querySelector(".ai-msg-tools"); if(existing) existing.remove();
   const bar=document.createElement("div"); bar.className="ai-msg-tools";
@@ -6364,7 +6367,7 @@ function addCopyTool(div,rawText,opts){
   };
   bar.appendChild(iconBtn("ai-speak-btn",I18N.t("sre.speak_title","朗读本条回复"),ico.speak,()=>speakAIText(rawText, bar.querySelector(".ai-speak-btn"))));
   bar.appendChild(iconBtn("",I18N.t("sre.copy_reply","复制回复"),ico.copy,e=>{
-    copyText(rawText);
+    copyText(rawText,{silent:true});
     const b=e.currentTarget; b.classList.add("ok"); setTimeout(()=>b.classList.remove("ok"),900);
   }));
   if(opts.export!==false && (rawText || actions.length) && typeof exportModel==="function"){

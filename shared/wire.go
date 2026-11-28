@@ -414,7 +414,7 @@ type RedfishStorage struct {
 	Location     string  `json:"location,omitempty"` // 槽位，如 "Bay 3" / "Disk 0:1:3"
 	Manufacturer string  `json:"manufacturer,omitempty"`
 	RotationRPM  int     `json:"rotation_rpm,omitempty"`
-	LifeLeftPct  float64 `json:"life_left_pct,omitempty"` // SSD 剩余寿命；-1 = 未知
+	LifeLeftPct  float64 `json:"life_left_pct"` // SSD 剩余寿命；-1 = 未知。不能 omitempty：0% 是真实值，省略后界面会显示成"未知"
 	SpeedGbps    float64 `json:"speed_gbps,omitempty"`
 	HotspareType string  `json:"hotspare_type,omitempty"`
 	State        string  `json:"state,omitempty"`

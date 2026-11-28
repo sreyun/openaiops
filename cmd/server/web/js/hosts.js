@@ -612,8 +612,10 @@ function hostFolderIdNorm(h) {
   return fid && fid !== "__ungrouped__" ? fid : "__ungrouped__";
 }
 
-/** 分组自身 + 全部子孙分组的 id。整组搬迁要连子分组一起搬，否则"选中本组"名不副实。 */
-function folderSubtreeIds(folderId, folders) {
+/** 分组自身 + 全部子孙分组的 id。整组搬迁要连子分组一起搬，否则"选中本组"名不副实。
+ *  注意：模块拼接成一个脚本，函数声明同名时后一个覆盖前一个——这里原来也叫
+ *  folderSubtreeIds，被下面 (folders, id) 版本覆盖后，按分组批量选择与主机列表全部失效。 */
+function folderSubtreeIdList(folderId, folders) {
   const list = folders || (HOST_FOLDERS.folders || []);
   for (const n of list) {
     if (n.id === folderId) {
@@ -622,7 +624,7 @@ function folderSubtreeIds(folderId, folders) {
       walk(n.children);
       return out;
     }
-    const hit = folderSubtreeIds(folderId, n.children || []);
+    const hit = folderSubtreeIdList(folderId, n.children || []);
     if (hit.length) return hit;
   }
   return [];
@@ -635,7 +637,7 @@ function hostIdsInFolderSubtree(folderId) {
   if (folderId === "__ungrouped__") {
     return hosts.filter(h => hostFolderIdNorm(h) === "__ungrouped__").map(h => h.id);
   }
-  const ids = new Set(folderSubtreeIds(folderId));
+  const ids = new Set(folderSubtreeIdList(folderId));
   if (!ids.size) return [];
   return hosts.filter(h => ids.has(hostFolderIdNorm(h))).map(h => h.id);
 }

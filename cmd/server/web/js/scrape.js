@@ -140,11 +140,15 @@ async function loadRules() {
   try {
     const d = await fetch(`${API}/prom-rules`).then(r => r.json());
     LAST_RULES = (d && d.rules) || [];
-    renderRules(LAST_RULES);
+    renderPromRules(LAST_RULES);
   } catch (e) { /* ignore */ }
 }
 
-function renderRules(rules) {
+// Prometheus rule UI. Named apart from sre.js's renderRules / openRuleModal / saveRule
+// (auto-remediation rules): all modules share one script, and these later
+// declarations used to replace the SRE ones, so the remediation rule page drove
+// this metric-rule UI instead.
+function renderPromRules(rules) {
   const wrap = $("promRules");
   if (!wrap) return;
   if (!rules.length) {
@@ -164,7 +168,7 @@ function renderRules(rules) {
     </div>`).join("");
 }
 
-function openRuleModal(r) {
+function openPromRuleModal(r) {
   $("ruleId").value = r ? r.id : "";
   $("ruleName").value = r ? r.name : "";
   $("ruleExpr").value = r ? r.expr : "";
@@ -177,7 +181,7 @@ function openRuleModal(r) {
   $("ruleMask").classList.add("show");
 }
 
-async function saveRule() {
+async function savePromRule() {
   const body = {
     id: $("ruleId").value,
     name: $("ruleName").value.trim(),
@@ -219,13 +223,13 @@ async function delRule(id) {
   catch (e) { toast("删除失败：" + e, "err"); }
 }
 
-safeAddEventListener("ruleAddBtn", "click", () => openRuleModal(null));
-safeAddEventListener("ruleSaveBtn", "click", saveRule);
+safeAddEventListener("ruleAddBtn", "click", () => openPromRuleModal(null));
+safeAddEventListener("ruleSaveBtn", "click", savePromRule);
 safeAddEventListener("ruleTestBtn", "click", testRule);
 safeAddEventListener("promRules", "click", e => {
   const btn = e.target.closest("[data-ract]"); if (!btn) return;
   const id = btn.dataset.id, act = btn.dataset.ract;
-  if (act === "edit") openRuleModal(LAST_RULES.find(x => x.id === id));
+  if (act === "edit") openPromRuleModal(LAST_RULES.find(x => x.id === id));
   else if (act === "del") delRule(id);
 });
 

@@ -876,10 +876,8 @@ document.querySelectorAll("#fwdModeTabs .fwd-mode-tab").forEach(btn => {
   btn.addEventListener("click", () => switchFwdMode(btn.dataset.fwdmode));
 });
 
-// 复制文本到剪贴板
-function copyText(text) {
-  navigator.clipboard?.writeText(text).then(() => toast(I18N.t("toast.copied_detail") + text, "ok"));
-}
+// 复制文本到剪贴板：copyText 定义在 sre.js（带非安全上下文回退）。这里原来还有一个同名
+// 声明，模块拼接后它覆盖了 sre.js 的版本，http 部署下复制直接失效。
 
 /* ============================================================
    CSP 加固：把所有内联 on*= 事件处理器统一改为「事件委托」
