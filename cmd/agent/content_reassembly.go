@@ -377,12 +377,8 @@ func headerVal(lines []string, name string) string {
 	return ""
 }
 
-// parseReqComplete 解析请求；仅当 body 按 Content-Length 收全（或无 body / 已达 cap 截断）才 ok。
-func parseReqComplete(buf []byte) (reqHead, bool) {
-	return parseReqCompleteT(buf, false, false)
-}
-
-// parseReqCompleteT is parseReqComplete aware of the reassembly state:
+// parseReqCompleteT 解析请求；仅当 body 按 Content-Length 收全（或无 body / 已达 cap 截断）才 ok。
+// It is aware of the reassembly state:
 //   - capped: the buffer hit the per-direction cap, so the rest of the body will
 //     never arrive. A message whose headers are complete is then complete with
 //     the body prefix it has (it used to wait for Content-Length bytes forever
@@ -440,13 +436,8 @@ func parseReqCompleteT(buf []byte, capped, final bool) (reqHead, bool) {
 	return h, true
 }
 
-// parseRespComplete 解析响应；按 Content-Length / chunked / SSE / 连接关闭 判定收全。
-func parseRespComplete(buf []byte) (respHead, bool) {
-	return parseRespCompleteT(buf, false, false)
-}
-
-// parseRespCompleteT is parseRespComplete with the capped / final semantics of
-// parseReqCompleteT.
+// parseRespCompleteT 解析响应；按 Content-Length / chunked / SSE / 连接关闭 判定收全，
+// with the capped / final semantics of parseReqCompleteT.
 func parseRespCompleteT(buf []byte, capped, final bool) (respHead, bool) {
 	if len(buf) < 12 || !bytes.HasPrefix(buf, []byte("HTTP/")) {
 		return respHead{}, false

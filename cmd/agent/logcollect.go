@@ -163,15 +163,10 @@ func isLogFileName(name string) bool {
 	return false
 }
 
-// readNewLines returns the lines appended after `off` plus the new offset.
-// A file smaller than `off` is treated as rotated/truncated and re-read from 0;
-// a very large gap only tails the last ~2MB to bound a single cycle.
-func readNewLines(path string, off int64) ([]string, int64) {
-	return readNewLinesCap(path, off, 0)
-}
-
-// readNewLinesCap is readNewLines returning at most maxLines lines (0 = no
-// cap); the offset advances only past the lines returned, so the rest is read
+// readNewLinesCap returns up to maxLines lines (0 = no cap) appended after `off`
+// plus the new offset. A file smaller than `off` is treated as rotated/truncated
+// and re-read from 0; a very large gap only tails the last ~2MB to bound a single
+// cycle. The offset advances only past the lines returned, so the rest is read
 // next cycle instead of being skipped.
 func readNewLinesCap(path string, off int64, maxLines int) ([]string, int64) {
 	f, err := os.Open(path)
