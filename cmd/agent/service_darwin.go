@@ -226,7 +226,7 @@ func consoleUser() (int, string) {
 }
 
 func reapLeftoverDesktopWorkers(selfExe string) {
-	out, err := exec.Command("pgrep", "-f", "--desktop-worker").Output()
+	out, err := exec.Command("pgrep", "-f", "--", "--desktop-worker").Output()
 	if err != nil {
 		return
 	}

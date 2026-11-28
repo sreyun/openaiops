@@ -63,18 +63,34 @@ func listChildPIDs(parent int) []int {
 	if parent <= 1 {
 		return nil
 	}
-	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(parent) + "/task/" + strconv.Itoa(parent) + "/children"); err == nil {
-		var out []int
+	// /proc/<pid>/task/<tid>/children lists the children forked by that one
+	// thread, so read it for every thread. An existing-but-empty file is an
+	// authoritative "no children": falling back to a full /proc scan there cost
+	// one scan per leaf process, five passes per escaped command. The scan is
+	// only for kernels without CONFIG_PROC_CHILDREN (no children file at all).
+	base := "/proc/" + strconv.Itoa(parent) + "/task"
+	tasks, err := os.ReadDir(base)
+	if err != nil {
+		return listChildPIDsScan(parent)
+	}
+	readAny := false
+	var out []int
+	for _, t := range tasks {
+		raw, err := os.ReadFile(base + "/" + t.Name() + "/children")
+		if err != nil {
+			continue
+		}
+		readAny = true
 		for _, f := range strings.Fields(string(raw)) {
 			if n, err := strconv.Atoi(f); err == nil && n > 1 {
 				out = append(out, n)
 			}
 		}
-		if len(out) > 0 {
-			return out
-		}
 	}
-	return listChildPIDsScan(parent)
+	if !readAny {
+		return listChildPIDsScan(parent)
+	}
+	return out
 }
 
 func listChildPIDsScan(parent int) []int {

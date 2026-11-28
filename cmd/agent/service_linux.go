@@ -272,8 +272,16 @@ func superviseLinuxDesktopWorker(ctx context.Context, exe, cfgPath string) {
 	}
 	defer stopWorker()
 
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	// Poll every 3s while a graphical session exists (to follow logins, logouts
+	// and display changes quickly); back off to 60s on a headless box so the
+	// supervisor does not spawn loginctl/who processes every 3s forever.
+	const (
+		desktopPollActive = 3 * time.Second
+		desktopPollIdle   = 60 * time.Second
+	)
+	wait := desktopPollActive
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 
 	for {
 		sess, ok := detectLinuxDesktopSession()
@@ -291,14 +299,19 @@ func superviseLinuxDesktopWorker(ctx context.Context, exe, cfgPath string) {
 						"wayland", sess.waylandDisplay != "")
 				}
 			}
+			wait = desktopPollActive
 		} else {
 			stopWorker()
+			if wait *= 2; wait > desktopPollIdle {
+				wait = desktopPollIdle
+			}
 		}
 
+		timer.Reset(wait)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
