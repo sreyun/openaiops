@@ -15,13 +15,22 @@ function extractObject(source, marker) {
 }
 const zh = extractObject(fs.readFileSync("cmd/server/web/i18n-dashboard.js", "utf8"), "var DICT_ZH =");
 const en = extractObject(fs.readFileSync("cmd/server/web/i18n-dashboard.en.js", "utf8"), "window.DICT_EN =");
-const app = fs.readFileSync("cmd/server/web/app.js", "utf8");
+// app.js is concatenated from js/*.js at build / serve time; scan the modules
+// when the bundle is not on disk (the normal source checkout).
+function readAppSource() {
+  const bundle = "cmd/server/web/app.js";
+  if (fs.existsSync(bundle)) return fs.readFileSync(bundle, "utf8");
+  const dir = "cmd/server/web/js";
+  return fs.readdirSync(dir).filter(f => f.endsWith(".js")).sort()
+    .map(f => fs.readFileSync(dir + "/" + f, "utf8")).join("\n");
+}
+const app = readAppSource();
 const html = fs.readFileSync("cmd/server/web/index.html", "utf8");
 
 const used = new Set();
 let m;
-const reT = /I18N\.t\(\s*"([^"]+)"/g;
-while ((m = reT.exec(app))) used.add(m[1]);
+const reT = /(?:I18N\.t|oaT)\(\s*"([^"]+)"/g;
+while ((m = reT.exec(app))) { if (!m[1].includes("${")) used.add(m[1]); }
 const reAttr = /data-i18n(?:-[a-z]+)?="([^"]+)"/g;
 while ((m = reAttr.exec(html))) used.add(m[1]);
 // also scan app.js template strings for data-i18n usages

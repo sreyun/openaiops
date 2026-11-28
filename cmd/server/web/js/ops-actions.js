@@ -259,32 +259,45 @@ async function applyOpsActionPlan(text, opts) {
     if (typeof toast === "function") toast(plan.summary || oaT("ops.plan_empty", "无可执行动作"), "ok");
     return false;
   }
-  const lines = actions.map((a, i) => `${i + 1}. [${(a.risk || "medium").toUpperCase()}] ${actionLabel(a)}`).join("\n");
+  // Server-side whitelist FIRST (prompt-injection hard gate): the confirmation
+  // prompts must show the server's validated risk, not the risk field of the
+  // AI output, which a prompt injection can label "low".
+  let validated;
+  try {
+    validated = await apiJSON("/ops/actions/validate", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan: { summary: plan.summary || "", actions } }),
+    });
+  } catch (e) {
+    if (typeof toast === "function") toast(oaT("ops.plan_blocked", "动作计划被服务端拦截") + ": " + (e.message || e), "err");
+    return false;
+  }
+  const vActions = (validated.plan && Array.isArray(validated.plan.actions) && validated.plan.actions.length) ? validated.plan.actions : actions;
+  const riskOf = a => String((a && a.risk) || "high").toLowerCase(); // missing risk = treat as high
+  const lines = vActions.map((a, i) => `${i + 1}. [${riskOf(a).toUpperCase()}] ${actionLabel(a)}`).join("\n");
   const summary = plan.summary ? (plan.summary + "\n\n") : "";
   if (!confirm(summary + oaT("ops.confirm_apply", "确认按顺序执行以下建议动作？") + "\n\n" + lines)) {
     return false;
   }
-  const hasDDL = actions.some(a => a.type === "sql_ddl");
+  const hasDDL = vActions.some(a => a.type === "sql_ddl");
   if (hasDDL) {
     const ok = confirm(oaT("ops.confirm_ddl", "其中包含 SQL DDL（索引变更）。生产环境将提交变更单，其他环境将直接执行，是否继续？"));
     if (!ok) return false;
     opts.allowDDL = true;
   }
-  const high = actions.filter(a => String(a.risk || "").toLowerCase() === "high");
-  if (high.length) {
+  const high = vActions.filter(a => riskOf(a) === "high");
+  if (high.length || String(validated.risk || "").toLowerCase() === "high") {
     if (!confirm(oaT("ops.confirm_high", "含高危动作，再次确认继续？") + "\n" + high.map(actionLabel).join("\n"))) {
       return false;
     }
   }
 
-  // Server-side whitelist + apply (prompt-injection hard gate). Client only handles sql_apply UI.
   try {
-    const validated = await apiJSON("/ops/actions/validate", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ plan: { summary: plan.summary || "", actions } }),
-    });
-    const applied = await apiJSON("/ops/actions/apply", {
-      method: "POST", headers: { "Content-Type": "application/json" },
+    // The apply endpoint stops at the first failing action and answers non-2xx
+    // with the results of the actions that DID run; read them instead of
+    // reporting the whole plan as blocked.
+    const ar = await fetch(`${API}/ops/actions/apply`, {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         plan: validated.plan || { summary: plan.summary || "", actions },
         confirm: true,
@@ -292,6 +305,10 @@ async function applyOpsActionPlan(text, opts) {
         grant: validated.grant || "",
       }),
     });
+    const applied = await ar.json().catch(() => ({}));
+    if (!ar.ok && !(applied && Array.isArray(applied.results) && applied.results.length)) {
+      throw new Error(applied.error || applied.output || `HTTP ${ar.status}`);
+    }
     const results = (applied && applied.results) || [];
     let okN = 0;
     for (let i = 0; i < results.length; i++) {
@@ -308,7 +325,12 @@ async function applyOpsActionPlan(text, opts) {
         continue;
       }
       if (!r.ok) {
-        if (typeof toast === "function") toast(actionLabel(a) + ": " + (r.error || applied.error || "failed"), "err");
+        if (typeof toast === "function") {
+          toast(oaT("ops.partial_failed", "已执行 {k}/{n} 条；第 {i} 条失败：")
+            .replace("{k}", String(okN)).replace("{n}", String(vActions.length)).replace("{i}", String(i + 1))
+            + actionLabel(a) + ": " + (r.error || applied.error || "failed"), "err");
+        }
+        if (typeof opts.refresh === "function") { try { await opts.refresh(); } catch (_) {} }
         return false;
       }
       okN++;
@@ -317,6 +339,16 @@ async function applyOpsActionPlan(text, opts) {
         try { opts.onDDLResult(r.output); } catch (_) {}
       }
       try { await verifyAction(a, opts); } catch (ve) { console.warn("verify failed", ve); }
+    }
+    if (!ar.ok) {
+      // The server stopped early without a per-action error for the next step.
+      if (typeof toast === "function") {
+        toast(oaT("ops.partial_failed", "已执行 {k}/{n} 条；第 {i} 条失败：")
+          .replace("{k}", String(okN)).replace("{n}", String(vActions.length)).replace("{i}", String(okN + 1))
+          + (applied.error || ("HTTP " + ar.status)), "err");
+      }
+      if (typeof opts.refresh === "function") { try { await opts.refresh(); } catch (_) {} }
+      return false;
     }
     if (typeof toast === "function") {
       toast(oaT("ops.applied_n", "已执行 {n} 条动作").replace("{n}", String(okN)), "ok");

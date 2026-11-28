@@ -8,12 +8,24 @@ let GOV = { silence_rules: [], inhibit_rules: [], routes: [] };
 const GOV_CHANNELS = [["feishu", "飞书"], ["dingtalk", "钉钉"], ["email", "邮件"], ["webhook", "Webhook"], ["sms", "短信"], ["voicecall", "电话"]];
 const GOV_WEEKDAYS = [["1", "一"], ["2", "二"], ["3", "三"], ["4", "四"], ["5", "五"], ["6", "六"], ["0", "日"]];
 
+// GOV_LOADED guards saving: after a failed load the editor is empty, and saving
+// that would wipe every rule on the server.
+let GOV_LOADED = false;
 async function loadGovernance() {
+  GOV_LOADED = false;
   try {
-    const g = await fetch(`${API}/alerts/governance`).then(r => r.json());
+    const r = await fetch(`${API}/alerts/governance`);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const g = await r.json();
     GOV = { silence_rules: g.silence_rules || [], inhibit_rules: g.inhibit_rules || [], routes: g.routes || [] };
-  } catch (e) { GOV = { silence_rules: [], inhibit_rules: [], routes: [] }; }
+    GOV_LOADED = true;
+  } catch (e) {
+    GOV = { silence_rules: [], inhibit_rules: [], routes: [] };
+    if (typeof toast === "function") toast("告警治理规则加载失败，已禁止保存以免覆盖现有规则：" + (e.message || e), "err");
+  }
   renderGovernance();
+  const btn = $("govSaveBtn");
+  if (btn) btn.disabled = !GOV_LOADED || (typeof isAdmin === "function" && !isAdmin());
 }
 
 // 匹配条件编辑块（主机子串 + 类型逗号 + 级别复选）。prefix 用于类名隔离（一个卡片内可有 src/tgt 两块）。
@@ -114,6 +126,8 @@ function govCollectMatch(card, prefix) {
 }
 
 async function saveGovernance() {
+  if (!GOV_LOADED) { toast("规则尚未成功加载，不能保存（避免清空服务端规则）", "err"); return; }
+  if (typeof isAdmin === "function" && !isAdmin()) { toast(I18N.t("toast.admin_only", "仅管理员可操作"), "err"); return; }
   const g = { silence_rules: [], inhibit_rules: [], routes: [] };
   document.querySelectorAll('#govSilenceList .gov-rule').forEach(card => {
     g.silence_rules.push({
@@ -143,6 +157,28 @@ async function saveGovernance() {
       continue: card.querySelector(".gov-cont").checked,
     });
   });
+  // The server silently drops nameless rules, and a route with no channel
+  // black-holes every alert it matches: refuse both up front.
+  let bad = null;
+  document.querySelectorAll('#govSilenceList .gov-rule, #govInhibitList .gov-rule, #govRouteList .gov-rule').forEach(card => {
+    card.classList.remove("gov-invalid");
+    if (!bad && !card.querySelector(".gov-name").value.trim()) bad = { card, msg: "每条规则都需要名称" };
+  });
+  document.querySelectorAll('#govRouteList .gov-rule').forEach(card => {
+    if (!bad && card.querySelector(".gov-enabled").checked && !card.querySelector(".gov-ch-cb:checked")) {
+      bad = { card, msg: "启用的路由至少要选一个通知通道（否则匹配的告警不会发给任何人）" };
+    }
+  });
+  document.querySelectorAll('#govSilenceList .gov-rule').forEach(card => {
+    const ts = card.querySelector(".gov-tstart").value, te = card.querySelector(".gov-tend").value;
+    if (!bad && (!!ts !== !!te)) bad = { card, msg: "静默时间段需同时填写开始与结束时间" };
+  });
+  if (bad) {
+    bad.card.classList.add("gov-invalid");
+    bad.card.scrollIntoView({ block: "center" });
+    toast(bad.msg, "err");
+    return;
+  }
   await withLoading("govSaveBtn", async () => {
     try {
       const r = await fetch(`${API}/alerts/governance`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(g) });

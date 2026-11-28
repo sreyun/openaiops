@@ -1803,7 +1803,12 @@ func (s *Server) handleGetAIConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetAIConfig(w http.ResponseWriter, r *http.Request) {
-	var c AIConfig
+	// Decode onto the stored config: the settings dialog does not round-trip
+	// every field (cost guardrail, fallback models, pricing, quota exemptions,
+	// prompt overrides, max_tokens …), and replacing the whole struct silently
+	// reset them on every save. Omitted keys now keep their values; masked
+	// secrets are still resolved by SetAIConfig.
+	c := s.cfg.AIConfig()
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return

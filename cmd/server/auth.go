@@ -333,6 +333,13 @@ func (s *Server) routeAllowed(r *http.Request, role string) bool {
 		if r.Method != http.MethodGet {
 			return rank >= roleRank(RoleAdmin)
 		}
+	case "/api/v1/alerts/governance":
+		// Silence / inhibit / route rules decide which alerts reach anyone at
+		// all (an empty match silences everything): admin-only like alert
+		// channels and thresholds.
+		if r.Method != http.MethodGet {
+			return rank >= roleRank(RoleAdmin)
+		}
 	case "/api/v1/config/test",
 		"/api/v1/ai/config",
 		"/api/v1/ai/test",

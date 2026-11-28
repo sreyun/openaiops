@@ -125,7 +125,10 @@ type AIConfig struct {
 // do not drop Agent settings; marshaling always emits ai_* only.
 func (c *AIConfig) UnmarshalJSON(b []byte) error {
 	type alias AIConfig
-	var plain alias
+	// Start from the receiver so decoding onto an existing config merges (keys
+	// absent from b keep their values), like encoding/json does without a custom
+	// unmarshaler. Starting from zero silently reset every omitted field.
+	plain := alias(*c)
 	if err := json.Unmarshal(b, &plain); err != nil {
 		return err
 	}

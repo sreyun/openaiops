@@ -6370,3 +6370,6 @@ html.embed-mode body {
   border-color:var(--crit-border, rgba(239,77,90,.3));
   background:var(--crit-soft); color:var(--crit-txt, var(--crit));
 }
+
+/* 告警治理：保存前校验未通过的规则 */
+.gov-rule.gov-invalid{outline:2px solid var(--danger,#dc2626);outline-offset:2px}

@@ -1,3 +1,19 @@
+/* sreMutate: fetch for SRE mutations. Throws (after a toast with the server's
+ * message) on a non-2xx answer, so callers never report success — or clear the
+ * user's input / attachments — when the server refused the change. Returns the
+ * parsed JSON body ({} when empty). */
+async function sreMutate(url, opts){
+  let r;
+  try{ r=await fetch(url, opts); }
+  catch(e){ toast(I18N.t("toast.operation_failed","操作失败")+": "+(e&&e.message||e),"err"); throw e; }
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok){
+    const msg=(j&&j.error)||("HTTP "+r.status);
+    toast(I18N.t("toast.operation_failed","操作失败")+": "+msg,"err");
+    const err=new Error(msg); err.handled=true; throw err;
+  }
+  return j;
+}
 /* ===================== 自动化运维：剧本编排 + 批量执行 ===================== */
 let PB_HOSTS = []; // cached full host list for target selection
 let PB_CATS = []; // cached unique categories
@@ -470,7 +486,8 @@ function pbNormalizeTargetTokens(rawTokens, hosts) {
       });
     };
     walk(folders);
-    if ((hosts || []).some(h => !(h.folder_id || "").trim())) set.add("folder:__ungrouped__");
+    // /hosts reports ungrouped hosts as folder_id "__ungrouped__", not "".
+    if ((hosts || []).some(h => ((h.folder_id || "").trim() || "__ungrouped__") === "__ungrouped__")) set.add("folder:__ungrouped__");
     if (!set.size) (hosts || []).forEach(h => set.add("host:" + h.id));
     return set;
   }
@@ -521,8 +538,11 @@ function paintPbTargetPicker(step) {
     PB_STEP_PICK.set(step, st);
   }
   if (!st.tokens) {
+    // The expansion is for display only. Writing it back turned dynamic targets
+    // ("all", "system:*") into a static snapshot on every save, so hosts added
+    // later were silently left out. The hidden value changes only when the user
+    // actually edits the selection (syncHidden).
     st.tokens = pbNormalizeTargetTokens(hidden.value || "", PB_HOSTS);
-    hidden.value = HostPicker.serializeTargetTokens(st.tokens);
   }
   const syncHidden = () => {
     hidden.value = HostPicker.serializeTargetTokens(st.tokens);
@@ -970,7 +990,14 @@ async function executePlaybook(id) {
   } catch (e) { toast(I18N.t("toast.execute_failed2") + e, "err"); }
 }
 
+// One live poller at a time: each pollExecution takes a new token and stops as
+// soon as a newer poll started, the result modal was closed, or another
+// execution is being shown. Concurrent loops used to overwrite the modal and
+// rebind Stop / AI buttons to the wrong execution.
+let PB_POLL_TOKEN = 0;
 async function pollExecution(execId, pbId) {
+  const token = ++PB_POLL_TOKEN;
+  window._pbShownExec = String(execId);
   $("execResultTitle").textContent = translateExecStatus("running");
   $("execResultBody").innerHTML = `<div class="empty-line">${I18N.t("ui.executing")}</div>`;
   $("execResultMask").classList.add("show");
@@ -980,10 +1007,13 @@ async function pollExecution(execId, pbId) {
   let delay = 1500;
   const deadline = Date.now() + 30 * 60 * 1000;
   let lastSig = "";
+  const stale = () => token !== PB_POLL_TOKEN || !$("execResultMask").classList.contains("show") || window._pbShownExec !== String(execId);
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, delay));
+    if (stale()) return;
     try {
       const exec = await fetch(`${API}/playbooks/executions/by-id/${encodeURIComponent(execId)}?compact=1`).then(r => r.json());
+      if (stale()) return;
       const sig = pbExecProgressSig(exec);
       if (sig !== lastSig) {
         lastSig = sig;
@@ -1017,6 +1047,7 @@ function pbTruncateOut(s, max) {
 function renderExecResult(exec, opts) {
   opts = opts || {};
   window._lastExecResult = exec; // 供「AI 复盘」按钮取用
+  if (exec && exec.id != null) window._pbShownExec = String(exec.id); // stops pollers of other executions
   $("execResultTitle").textContent = translateExecStatus(exec.status);
   // 有任何主机未成功 → 显示「AI 复盘」按钮（执行中不显示）
   const done = exec.status !== "running" && exec.status !== "pending_approval";
@@ -1765,7 +1796,7 @@ async function loadIncidentLoopStrip(inc){
       loadIncidentLoopStrip(inc); loadRemediation(); loadSREBadge();
     });
     el.querySelectorAll("[data-loop-reject]").forEach(b=>b.onclick=async()=>{
-      await fetch(`${API}/remediation/runs/${b.dataset.loopReject}/reject`,{method:"POST"});
+      await sreMutate(`${API}/remediation/runs/${b.dataset.loopReject}/reject`,{method:"POST"});
       toast(I18N.t("sre.rejected_ok","已拒绝"),"ok");
       loadIncidentLoopStrip(inc); loadRemediation(); loadSREBadge();
     });
@@ -1844,7 +1875,7 @@ async function incidentAction(id, act){
       const t=($("incCommentInput")&&$("incCommentInput").value||"").trim();
       const atts=window._INC_COMMENT_ATTACHMENTS||[];
       if(!t && !atts.length) return;
-      await fetch(`${API}/incidents/${id}/comment`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:t,attachments:attachmentsToAPI(atts)})});
+      await sreMutate(`${API}/incidents/${id}/comment`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:t,attachments:attachmentsToAPI(atts)})});
       window._INC_COMMENT_ATTACHMENTS=[];
     }
     else if (act==="escalate"){
@@ -1911,9 +1942,9 @@ async function incidentAction(id, act){
       else toast(j.error||I18N.t("toast.operation_failed","操作失败"),"err");
       return; // 不走末尾刷新
     }
-    else await fetch(`${API}/incidents/${id}/${act}`,{method:"POST"});
+    else await sreMutate(`${API}/incidents/${id}/${act}`,{method:"POST"});
     openIncidentDetail(id); loadIncidents(); loadSREBadge();
-  } catch(e){ toast(I18N.t("toast.operation_failed","操作失败")+": "+e,"err"); }
+  } catch(e){ if(!e||!e.handled) toast(I18N.t("toast.operation_failed","操作失败")+": "+e,"err"); }
 }
 
 // 一键诊断：SSE 写入 #incDiagnosisChat，与诊断追问共用渲染逻辑。
@@ -2335,14 +2366,17 @@ async function sendDiagnosisChatMsg(){
     if(aiMsg._loading){ aiMsg.content=loadingPhrases[loadingIdx]; renderDiagnosisChat(); }
   },2000);
   try {
-    const cleanHist=window._incDiagHistory.filter(m=>!m._streaming&&m.content!=="思考中…").map(m=>({role:m.role,content:m.content}));
+    // History excludes the message being sent (it travels as `message`) and keeps
+    // only the last AI_HISTORY_MAX turns: the server rejects more than 40 entries
+    // with 413, which used to break a long diagnosis chat for good.
+    const cleanHist=window._incDiagHistory.filter(m=>!m._streaming&&m.content!=="思考中…").map(m=>({role:m.role,content:m.content})).slice(0,-1).slice(-AI_HISTORY_MAX);
     const images=atts.filter(a=>a.kind==="image").map(a=>({mime:a.mime,data:a.data}));
     const files=atts.filter(a=>a.kind==="file").map(a=>({name:a.name,text:a.text}));
     const r=await fetch(`${API}/incidents/${window._incDiagId}/diagnose-chat`,{
       method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({message:msg,history:cleanHist,include_terminal:!!$("incTermCheck")?.checked,stream:true,images,files})
     });
-    if(!r.ok){ throw new Error("HTTP "+r.status); }
+    if(!r.ok){ const ej=await r.json().catch(()=>({})); throw new Error(ej.error||("HTTP "+r.status)); }
     // SSE streaming
     let renderThrottle=null;
     const throttledRender=()=>{
@@ -2440,7 +2474,7 @@ function openNewIncident(){
 }
 async function saveNewIncident(){
   const title=$("niTitle").value.trim(); if(!title){ toast(I18N.t("sre.fill_title","请填写标题"),"err"); return; }
-  await fetch(`${API}/incidents`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,severity:$("niSeverity").value,host_id:$("niHost").value})});
+  await sreMutate(`${API}/incidents`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title,severity:$("niSeverity").value,host_id:$("niHost").value})});
   $("newIncidentMask").classList.remove("show"); loadIncidents(); loadSREBadge(); toast(I18N.t("toast.saved","已保存"),"ok");
 }
 
@@ -2524,7 +2558,7 @@ async function loadTopology(){
           <div class="fwd-actions"><button class="btn danger sm" data-topo-del="${esc(e.id)}">${I18N.t("ui.delete","删除")}</button></div></div></div>`).join("");
       el.querySelectorAll("[data-topo-del]").forEach(b=>b.onclick=async()=>{
         if(!confirm("删除该依赖边？")) return;
-        await fetch(`${API}/topology/edges/${b.dataset.topoDel}`,{method:"DELETE"});
+        await sreMutate(`${API}/topology/edges/${b.dataset.topoDel}`,{method:"DELETE"});
         loadTopology();
       });
     }
@@ -2619,7 +2653,7 @@ async function loadBusinessServices(){
 async function bizSvcAct(act,id,list){
   if(act==="del"){
     if(!confirm("删除业务服务？")) return;
-    await fetch(`${API}/services/${encodeURIComponent(id)}`,{method:"DELETE"});
+    await sreMutate(`${API}/services/${encodeURIComponent(id)}`,{method:"DELETE"});
     loadBusinessServices(); return;
   }
   if(act==="edit"){
@@ -3018,7 +3052,7 @@ async function saveTicket(){
     const chg=($("tkLinkChange")&&$("tkLinkChange").value||"").trim(); if(chg) add.push({type:"change",id:chg,role:"related"});
     const sql=($("tkLinkSQL")&&$("tkLinkSQL").value||"").trim(); if(sql) add.push({type:"sql_change",id:sql,role:"implements"});
     if(tid && add.length){
-      await fetch(`${API}/tickets/${tid}/link`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({add})});
+      await sreMutate(`${API}/tickets/${tid}/link`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({add})});
     }
     $("ticketMask").classList.remove("show"); TK_CREATE_ATTACHMENTS=[]; loadTickets(); loadSREBadge(); loadIncidents();
     const closed = body.status==="resolved" || body.status==="closed";
@@ -3048,7 +3082,7 @@ async function addTicketComment(){
   const id=$("ticketId").value,t=$("tkCommentInput").value.trim();
   const atts=TK_COMMENT_ATTACHMENTS.slice();
   if(!id||(!t && !atts.length))return;
-  await fetch(`${API}/tickets/${id}/comment`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:t,attachments:attachmentsToAPI(atts)})});
+  await sreMutate(`${API}/tickets/${id}/comment`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:t,attachments:attachmentsToAPI(atts)})});
   $("tkCommentInput").value=""; TK_COMMENT_ATTACHMENTS=[]; refreshTkCommentAtt();
   const tk=await fetch(`${API}/tickets/${id}`).then(r=>r.json()); openTicketModal(tk); loadTickets();
 }
@@ -3132,12 +3166,12 @@ async function loadOnCall(){
 async function oncallAct(act,id){
   if(act==="del-sched"){
     if(!confirm("删除排班表？")) return;
-    await fetch(`${API}/oncall/schedules/${encodeURIComponent(id)}`,{method:"DELETE"});
+    await sreMutate(`${API}/oncall/schedules/${encodeURIComponent(id)}`,{method:"DELETE"});
     loadOnCall(); return;
   }
   if(act==="del-pol"){
     if(!confirm("删除升级策略？")) return;
-    await fetch(`${API}/oncall/policies/${encodeURIComponent(id)}`,{method:"DELETE"});
+    await sreMutate(`${API}/oncall/policies/${encodeURIComponent(id)}`,{method:"DELETE"});
     loadOnCall(); return;
   }
   if(act==="edit-sched"){
@@ -3162,8 +3196,14 @@ function openOnCallSchedModal(sch){
   $("oncallEditMask").classList.add("show");
   $("oncallEditSave").onclick=async()=>{
     const members=($("ocMembers").value||"").split(",").map(s=>s.trim()).filter(Boolean);
-    const body={id:$("ocId").value||undefined,name:$("ocName").value.trim(),timezone:$("ocTz").value.trim()||"Asia/Shanghai",
-      layers:[{name:"primary",rotation:$("ocRot").value,handoff_at:$("ocHandoff").value.trim()||"10:00",members}]};
+    // Start from the loaded schedule and overwrite only what the form edits:
+    // rebuilding it from scratch dropped every extra layer, the layer start_at
+    // and all overrides on each save.
+    const base=sch?JSON.parse(JSON.stringify(sch)):{};
+    const layers=Array.isArray(base.layers)&&base.layers.length?base.layers:[{name:"primary"}];
+    layers[0]=Object.assign({},layers[0],{rotation:$("ocRot").value,handoff_at:$("ocHandoff").value.trim()||"10:00",members});
+    if(!layers[0].name) layers[0].name="primary";
+    const body=Object.assign(base,{id:$("ocId").value||undefined,name:$("ocName").value.trim(),timezone:$("ocTz").value.trim()||"Asia/Shanghai",layers});
     const r=await fetch(`${API}/oncall/schedules`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
     if(r.ok){ $("oncallEditMask").classList.remove("show"); loadOnCall(); toast("已保存","ok"); }
@@ -3186,13 +3226,20 @@ function openEscPolicyModal(pol){
   $("oncallEditMask").classList.add("show");
   $("oncallEditSave").onclick=async()=>{
     const sid=($("epSched").value||"").trim();
-    const mk=(users,channels,after,layer)=>({after_sec:after|0,target:{schedule_id:sid||undefined,layer:layer|0,users:users},channels});
+
     const u0=($("epU0").value||"").split(",").map(s=>s.trim()).filter(Boolean);
     const u1=($("epU1").value||"").split(",").map(s=>s.trim()).filter(Boolean);
     const c0=($("epC0").value||"").split(",").map(s=>s.trim()).filter(Boolean);
     const c1=($("epC1").value||"").split(",").map(s=>s.trim()).filter(Boolean);
-    const body={id:$("epId").value||undefined,name:$("epName").value.trim(),enabled:$("epEnabled").checked,
-      steps:[mk(u0,c0,0,0),mk(u1,c1,parseInt($("epAfter1").value,10)||900,0)]};
+    // Keep the loaded policy (extra steps, per-step schedule / layer) and edit
+    // only steps 1 and 2. The schedule field belongs to step 1; step 2 used to get
+    // step 1's schedule copied over it and every further step was dropped.
+    const base=pol?JSON.parse(JSON.stringify(pol)):{};
+    const steps=Array.isArray(base.steps)?base.steps:[];
+    const s0=steps[0]||{}, s1=steps[1]||{};
+    steps[0]=Object.assign({},s0,{after_sec:0,channels:c0,target:Object.assign({},s0.target||{},{schedule_id:sid||undefined,users:u0})});
+    steps[1]=Object.assign({},s1,{after_sec:parseInt($("epAfter1").value,10)||900,channels:c1,target:Object.assign({},s1.target||{},{users:u1})});
+    const body=Object.assign(base,{id:$("epId").value||undefined,name:$("epName").value.trim(),enabled:$("epEnabled").checked,steps});
     const r=await fetch(`${API}/oncall/policies`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
     if(r.ok){ $("oncallEditMask").classList.remove("show"); loadOnCall(); toast("已保存","ok"); }
@@ -3268,7 +3315,7 @@ safeAddEventListener("changeRecList","change",e=>{
 async function changeAct(act,id){
   if(act==="del-win"){
     if(!confirm("删除变更窗？")) return;
-    await fetch(`${API}/changes/windows/${encodeURIComponent(id)}`,{method:"DELETE"});
+    await sreMutate(`${API}/changes/windows/${encodeURIComponent(id)}`,{method:"DELETE"});
     loadChanges(); return;
   }
   if(act==="edit-win"){
@@ -3671,9 +3718,23 @@ function renderLogStats(stats, total){
     item.onclick=()=>{
       const hostSel=$("logHost");
       if(!hostSel) return;
-      const hn=item.dataset.host;
-      for(let i=0;i<hostSel.options.length;i++){
-        if(hostSel.options[i].textContent===hn){ hostSel.value=hostSel.options[i].value; break; }
+      // Options are labelled "hostname (ip)" (HostPicker.optionLabel) while the
+      // stats carry the bare hostname: resolve the host by name / id / ip and
+      // select it by value.
+      const hn=String(item.dataset.host||"").trim();
+      const hosts=(typeof SRE_HOSTS!=="undefined"&&Array.isArray(SRE_HOSTS)&&SRE_HOSTS.length)?SRE_HOSTS:(window._cachedHosts||[]);
+      const h=hosts.find(x=>x&&(x.hostname===hn||x.id===hn||x.ip===hn||(typeof HostPicker!=="undefined"&&HostPicker.optionLabel&&HostPicker.optionLabel(x)===hn)));
+      let picked=false;
+      if(h){
+        for(let i=0;i<hostSel.options.length;i++){
+          if(hostSel.options[i].value===h.id){ hostSel.value=h.id; picked=true; break; }
+        }
+      }
+      if(!picked){
+        for(let i=0;i<hostSel.options.length;i++){
+          const t=hostSel.options[i].textContent||"";
+          if(t===hn||t.startsWith(hn+" (")){ hostSel.value=hostSel.options[i].value; break; }
+        }
       }
       searchLogs(1);
     };
@@ -3828,19 +3889,19 @@ async function loadSkills(){
     }).join("")+`</div>`;
     body.querySelectorAll("[data-skill-del]").forEach(b=>b.onclick=async()=>{
       if(!confirm(I18N.t("sre.confirm_del_skill","删除该技能？"))) return;
-      await fetch(`${API}/ai/skills/${b.dataset.skillDel}`,{method:"DELETE"});
+      await sreMutate(`${API}/ai/skills/${b.dataset.skillDel}`,{method:"DELETE"});
       loadSkills();
     });
     body.querySelectorAll("[data-skill-archive]").forEach(b=>b.onclick=async()=>{
-      await fetch(`${API}/ai/skills/${b.dataset.skillArchive}/archive`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:"archived"})});
+      await sreMutate(`${API}/ai/skills/${b.dataset.skillArchive}/archive`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:"archived"})});
       loadSkills();
     });
     body.querySelectorAll("[data-skill-restore]").forEach(b=>b.onclick=async()=>{
-      await fetch(`${API}/ai/skills/${b.dataset.skillRestore}/archive`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:"active"})});
+      await sreMutate(`${API}/ai/skills/${b.dataset.skillRestore}/archive`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:"active"})});
       loadSkills();
     });
     body.querySelectorAll("[data-skill-activate]").forEach(b=>b.onclick=async()=>{
-      await fetch(`${API}/ai/skills/${b.dataset.skillActivate}/archive`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:"active"})});
+      await sreMutate(`${API}/ai/skills/${b.dataset.skillActivate}/archive`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:"active"})});
       toast("已激活，将参与检索","ok");
       loadSkills();
     });
@@ -3849,7 +3910,7 @@ async function loadSkills(){
       if(svc===null) return;
       const cat=prompt("主机分类（逗号，空=全局）", b.dataset.cat||"");
       if(cat===null) return;
-      await fetch(`${API}/ai/skills/${b.dataset.skillScope}/scope`,{method:"POST",headers:{"Content-Type":"application/json"},
+      await sreMutate(`${API}/ai/skills/${b.dataset.skillScope}/scope`,{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({service_ids:svc.trim(),categories:cat.trim()})});
       toast("作用域已更新","ok");
       loadSkills();
@@ -3936,11 +3997,13 @@ async function loadCopilot(){
         </div>
       </div>
       <details style="margin-top:12px"><summary>态势原文</summary><pre class="skill-steps">${esc(j.duty_context||"")}</pre></details>`;
-    body.querySelectorAll("[data-copilot-diag]").forEach(b=>b.onclick=()=>{
-      const id=b.dataset.copilotDiag;
-      if(typeof openIncidentDiagnose==="function") openIncidentDiagnose(+id);
-      else if(typeof diagnoseIncident==="function") diagnoseIncident(+id);
-      else toast("请到事件页打开 #"+id+" 诊断","warn");
+    body.querySelectorAll("[data-copilot-diag]").forEach(b=>b.onclick=async()=>{
+      // openIncidentDiagnose / diagnoseIncident never existed: open the incident
+      // detail and start the streaming diagnosis directly.
+      const id=+b.dataset.copilotDiag;
+      const cm=$("copilotMask"); if(cm) cm.classList.remove("show");
+      try{ await openIncidentDetail(id); streamIncidentDiagnose(id); }
+      catch(e){ toast(String(e&&e.message||e),"err"); }
     });
     body.querySelectorAll("[data-pack-import]").forEach(b=>b.onclick=async()=>{
       const id=b.dataset.packImport;
@@ -4005,7 +4068,7 @@ async function loadMemories(){
     }).join("")+`</div>`;
     body.querySelectorAll("[data-mem-del]").forEach(b=>b.onclick=async()=>{
       if(!confirm(I18N.t("sre.confirm_del_memory","删除该记忆？"))) return;
-      await fetch(`${API}/ai/memories/${b.dataset.memDel}`,{method:"DELETE"});
+      await sreMutate(`${API}/ai/memories/${b.dataset.memDel}`,{method:"DELETE"});
       loadMemories();
     });
   }catch(e){ body.innerHTML=`<div class="empty-line" style="padding:16px">${I18N.t("sre.load_failed","加载失败")}：${esc(String(e))}</div>`; }
@@ -4420,14 +4483,21 @@ async function saveAIConfig(opts){
     speech_stt_model:($("speechSTTModel")?.value||"").trim(),
     speech_tts_model:($("speechTTSModel")?.value||"").trim(),
     speech_tts_voice:($("speechTTSVoice")?.value||"").trim()};
-  const r=await fetch(`${API}/ai/config`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  let r;
+  try{
+    r=await fetch(`${API}/ai/config`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  }catch(e){ toast(I18N.t("toast.save_failed","保存失败")+": "+(e&&e.message||e),"err"); return; }
   if(r.ok){
     AI_SPEECH_STATUS={prefer:!!body.speech_prefer_cloud,stt:!!body.speech_stt_model,tts:!!body.speech_tts_model};
     markAIConfigClean();
     updateAllAISettingsSummaries();
     toast(I18N.t("toast.saved","已保存"),"ok");
     if(opts && opts.close){ $("aiConfigMask").classList.remove("show"); }
-  } else toast(I18N.t("toast.save_failed","保存失败"),"err");
+  } else {
+    // Show the server's validation message (weak MCP token, bad JSON …).
+    const j=await r.json().catch(()=>({}));
+    toast(j.error||I18N.t("toast.save_failed","保存失败"),"err");
+  }
 }
 async function saveAIConfigAndClose(){ return saveAIConfig({close:true}); }
 // AI 对话模型连接测试：通过 SSE 流式验证 Provider 连通性，展示延迟 + 回复摘要
@@ -5203,8 +5273,9 @@ function filterDisplayContent(text){
   t=t.replace(/\bhermes(?:\s+agent)?\b/gi,"智能运维服务");
   // Defense-in-depth: replace known host ids with HostPicker labels when available.
   try{
-    const hosts=(typeof HOSTS!=="undefined"&&Array.isArray(HOSTS))?HOSTS
-      :(typeof window!=="undefined"&&Array.isArray(window.HOSTS))?window.HOSTS:[];
+    // The host cache is LAST_HOSTS / window._cachedHosts (core.js); "HOSTS" never existed.
+    const hosts=(typeof LAST_HOSTS!=="undefined"&&Array.isArray(LAST_HOSTS)&&LAST_HOSTS.length)?LAST_HOSTS
+      :(typeof window!=="undefined"&&Array.isArray(window._cachedHosts))?window._cachedHosts:[];
     if(hosts.length&&typeof HostPicker!=="undefined"&&HostPicker.hostTitle){
       const pairs=hosts.map(h=>[h&&h.id,HostPicker.hostTitle(h)]).filter(p=>p[0]&&p[1]);
       pairs.sort((a,b)=>String(b[0]).length-String(a[0]).length);
@@ -5280,7 +5351,8 @@ function renderAIMarkdown(raw){
     const u=String(url||"").trim();
     const dash=u.match(/^aiops:\/\/dashboard\/([^/?#\s]+)$/i) || u.match(/^#\/?(?:dashboards?|board)\/([^/?#\s]+)$/i);
     if(dash){
-      return `<a href="#" class="ai-dash-link" data-dash="${esc(decodeURIComponent(dash[1]))}" title="${I18N.t("sre.open_dashboard","打开看板")}">${label}</a>`;
+      let dashID; try{ dashID=decodeURIComponent(dash[1]); }catch(_){ dashID=dash[1]; } // malformed %-escape must not break the render
+      return `<a href="#" class="ai-dash-link" data-dash="${esc(dashID)}" title="${I18N.t("sre.open_dashboard","打开看板")}">${label}</a>`;
     }
     if(/^https?:\/\//i.test(u)){
       return `<a href="${esc(u)}" class="ai-ext-link" target="_blank" rel="noopener noreferrer">${label}</a>`;
@@ -5339,11 +5411,16 @@ function parseAIChatActions(raw){
   }
   return [];
 }
+// AI_HISTORY_MAX bounds the history sent with a chat turn (server limit: 40).
+const AI_HISTORY_MAX=20;
 function historyForAIChatAPI(hist){
-  return (hist||[]).map(m=>{
+  return (hist||[]).slice(-AI_HISTORY_MAX).map(m=>{
     const item={role:m.role,content:m.content||""};
     const acts=parseAIChatActions(m.actions);
-    if(acts.length) item.actions=JSON.stringify(acts);
+    if(acts.length){
+      const js=JSON.stringify(acts);
+      if(js.length<=4000) item.actions=js; // chart samples can be huge: keep history small
+    }
     return item;
   });
 }
@@ -5431,11 +5508,13 @@ function renderAIChatWidgets(actions){
   }
   return html;
 }
-function renderAIChatActions(actions){
-  if(!actions||!actions.length) return "";
+// clickableAIChatActions is the de-duplicated list of clickable actions. Render
+// and bind both use it: binding against the un-deduplicated list made a button
+// run a different action than its label once the server pushed duplicates.
+function clickableAIChatActions(actions){
   const seen=new Set();
   const items=[];
-  for(const a of actions){
+  for(const a of (actions||[])){
     if(!a||!a.type) continue;
     // 图表/指标卡/表格/日志已在 widgets 区渲染，按钮区只留可点击动作
     if(a.type==="show_chart"||a.type==="show_stat"||a.type==="show_table"||a.type==="show_logs") continue;
@@ -5444,6 +5523,11 @@ function renderAIChatActions(actions){
     seen.add(key);
     items.push(a);
   }
+  return items;
+}
+function renderAIChatActions(actions){
+  if(!actions||!actions.length) return "";
+  const items=clickableAIChatActions(actions);
   if(!items.length) return "";
   return `<div class="ai-action-cards">`+items.map((a,i)=>{
     const label=esc(aiChatActionLabel(a));
@@ -5799,7 +5883,7 @@ async function handleAIChatAction(a, el){
 }
 function bindAIChatActions(root,actions){
   if(!root) return;
-  const clickable=(actions||[]).filter(a=>a&&a.type&&a.type!=="show_chart"&&a.type!=="show_stat"&&a.type!=="show_table"&&a.type!=="show_logs");
+  const clickable=clickableAIChatActions(actions);
   root.querySelectorAll("[data-ai-act]").forEach(btn=>{
     btn.onclick=async()=>{
       const a=clickable[Number(btn.dataset.aiAct)];
@@ -6115,7 +6199,7 @@ async function sendAIChat(){
     const r=await fetch(`${API}/hermes/chat`,{method:"POST",headers:{"Content-Type":"application/json"},
       signal:_aiChatAbort?_aiChatAbort.signal:undefined,
       body:JSON.stringify({message:msg,session_id:AI_CHAT_SESSION,incident_id:AI_CHAT_INCIDENT,history:historyForAIChatAPI(AI_CHAT_HISTORY.slice(0,-1)),images,files,stream:true})});
-    if(!r.ok){ throw new Error("HTTP "+r.status); }
+    if(!r.ok){ const ej=await r.json().catch(()=>({})); throw new Error(ej.error||("HTTP "+r.status)); }
     let streamed=false;
     let reasoning=""; // 推理模型思维链（独立于 answer，渲染到「思考过程」折叠区）
     // 工具调用状态 chip（run→ok/err）：与回答正文分离渲染，实时更新且不污染最终回答
