@@ -196,3 +196,64 @@ func TestReadNewLinesCapKeepsRemainder(t *testing.T) {
 		t.Fatalf("final offset %d != size %d", off2, fi.Size())
 	}
 }
+
+// r1-14: UTF-8 SNMP strings stay text; binary values still render as hex.
+func TestSNMPIsPrintableUTF8(t *testing.T) {
+	if !isPrintable([]byte("机房A-核心交换机")) {
+		t.Fatal("UTF-8 Chinese treated as binary")
+	}
+	if isPrintable([]byte{0x00, 0x1b, 0x21, 0x3c, 0xff, 0xfe}) {
+		t.Fatal("MAC address treated as text")
+	}
+}
+
+// r1-17: the first conntrack poll only records the baseline.
+func TestPacketCollectorFirstPollIsBaseline(t *testing.T) {
+	pc := &packetCollector{}
+	e := conntrackEntry{srcIP: "10.0.0.1", dstIP: "10.0.0.2", srcPort: 1, dstPort: 2, proto: 6, bytes: 5 << 30, packets: 1000}
+	if got := pc.diff(map[string]conntrackEntry{"k": e}); len(got) != 0 {
+		t.Fatalf("first poll reported lifetime counters: %+v", got)
+	}
+	e.bytes += 1000
+	e.packets += 2
+	got := pc.diff(map[string]conntrackEntry{"k": e})
+	if len(got) != 1 || got[0].Bytes != 1000 || got[0].Packets != 2 {
+		t.Fatalf("delta after baseline: %+v", got)
+	}
+}
+
+// r1-16: an SNI that sits after a large extension in the second TCP segment is
+// still extracted once the ClientHello record is reassembled.
+func TestSNIMultiSegmentClientHello(t *testing.T) {
+	name := []byte("pq.example.com")
+	snl := append([]byte{0x00, byte(len(name) >> 8), byte(len(name))}, name...)
+	sniData := append([]byte{byte(len(snl) >> 8), byte(len(snl))}, snl...)
+	sniExt := append([]byte{0x00, 0x00, byte(len(sniData) >> 8), byte(len(sniData))}, sniData...)
+	pad := make([]byte, 1600) // stands in for an X25519MLKEM768 key share
+	padExt := append([]byte{0x00, 0x15, byte(len(pad) >> 8), byte(len(pad))}, pad...)
+	exts := append(padExt, sniExt...)
+	body := []byte{0x03, 0x03}
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, exts...)
+	hs := append([]byte{0x01, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
+	rec := append([]byte{0x16, 0x03, 0x01, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+
+	sc := newSNICollector(SNIConfig{}, "h", "fp")
+	base := l4Info{proto: 6, srcIP: "10.0.0.5", dstIP: "93.184.216.34", srcPort: 50000, dstPort: 443, seq: 1000}
+	seg1, seg2 := base, base
+	seg1.payload = rec[:1400]
+	seg2.payload = rec[1400:]
+	seg2.seq = base.seq + 1400
+	if parseTLSClientHelloSNI(seg1.payload) != "" {
+		t.Fatal("test setup: SNI must not be visible in the first segment")
+	}
+	sc.handleL4(seg1)
+	sc.handleL4(seg2)
+	if _, ok := sc.seen["93.184.216.34|pq.example.com"]; !ok {
+		t.Fatalf("SNI not recovered from a two-segment ClientHello: %+v", sc.seen)
+	}
+	if sc.tls.n.Load() != 0 {
+		t.Fatal("reassembly buffer not released")
+	}
+}

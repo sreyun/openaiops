@@ -515,6 +515,7 @@ type gpuSampler struct {
 	procsOK   bool
 	procsAt   time.Time
 	now       func() time.Time
+	everGPU   bool // some sample since start had GPUs: never use the no-GPU back-off again
 }
 
 var defaultGPUSampler = &gpuSampler{interval: 10 * time.Second, window: 30 * time.Second, now: time.Now}
@@ -571,7 +572,13 @@ func (s *gpuSampler) loop() {
 	for {
 		s.mu.Lock()
 		d := s.interval
-		if n := len(s.frames); n == 0 || len(s.frames[n-1].gpus) == 0 {
+		if n := len(s.frames); n > 0 && len(s.frames[n-1].gpus) > 0 {
+			s.everGPU = true
+		}
+		// The 60s back-off is for hosts without GPUs. On a GPU host one failed
+		// nvidia-smi probe (driver busy, timeout) used to switch to it as well and
+		// leave a gap in the reported curves.
+		if n := len(s.frames); !s.everGPU && (n == 0 || len(s.frames[n-1].gpus) == 0) {
 			d = gpuIdleBackoff
 		}
 		s.mu.Unlock()

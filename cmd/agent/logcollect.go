@@ -41,7 +41,7 @@ func (a *Agent) runLogCollectorFor(t *serverTarget) {
 	slog.Info("日志采集已启用", "server", t.server, "配置路径数", len(a.logPaths), "加密", a.logEncrypt && len(t.getLogKey()) == 32)
 	offsets := make(map[string]int64)
 	idents := make(map[string]os.FileInfo) // 文件身份：同一路径换了文件（轮转）时从头读新文件
-	ensure := func() []string { // 展开目标文件；新文件定位到当前末尾（只采后续新行）
+	ensure := func() []string {            // 展开目标文件；新文件定位到当前末尾（只采后续新行）
 		targets := expandLogTargets(a.logPaths)
 		for _, p := range targets {
 			if _, ok := offsets[p]; !ok {

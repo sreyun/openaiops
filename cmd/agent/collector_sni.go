@@ -43,10 +43,11 @@ type sniCollector struct {
 	contentWindowN       int
 	contentRateDropped   int64
 	contentBufferDropped int64
+	tls                  *tlsReassembler
 }
 
 func newSNICollector(cfg SNIConfig, hostID, fp string) *sniCollector {
-	return &sniCollector{cfg: cfg, hostID: hostID, fp: fp, seen: map[string]shared.DNSMapEntry{}}
+	return &sniCollector{cfg: cfg, hostID: hostID, fp: fp, seen: map[string]shared.DNSMapEntry{}, tls: newTLSReassembler()}
 }
 
 // snmpContentCap 是内容审计缓冲的硬上限（防慢 server 时无界增长；一条含 body 可能几 KB）。
@@ -144,9 +145,19 @@ func (sc *sniCollector) handleL4(info l4Info) {
 		return
 	}
 	// TLS ClientHello：TCP，载荷以 0x16(handshake) 开头，取 SNI，映射到目的 IP。
-	if info.proto == 6 && len(info.payload) > 5 && info.payload[0] == 0x16 {
-		if sni := parseTLSClientHelloSNI(info.payload); sni != "" {
-			sc.observeSNI(info, sni)
+	if info.proto == 6 {
+		if len(info.payload) > 5 && info.payload[0] == 0x16 {
+			if sni := parseTLSClientHelloSNI(info.payload); sni != "" {
+				sc.observeSNI(info, sni)
+				return
+			}
+		}
+		// ClientHello spanning several segments (post-quantum key share + permuted
+		// extensions): buffer and parse once the record is complete.
+		if rec := sc.tls.feed(info); rec != nil {
+			if sni := parseTLSClientHelloSNI(rec); sni != "" {
+				sc.observeSNI(info, sni)
+			}
 		}
 	}
 }

@@ -31,6 +31,7 @@ type packetCollector struct {
 	fp     string
 
 	prevSnapshot map[string]conntrackEntry
+	primed       bool // first poll only records the baseline
 }
 
 type conntrackEntry struct {
@@ -249,6 +250,14 @@ func conntrackKey(e conntrackEntry) string {
 
 // diff computes incremental flow records between the current and previous snapshot.
 func (pc *packetCollector) diff(current map[string]conntrackEntry) []shared.FlowRecord {
+	// The first poll has no baseline: every pre-existing connection's counters
+	// are its lifetime totals, which used to be reported as one window's traffic
+	// (a long-lived backup stream showed up as a multi-GB 30-second spike).
+	if !pc.primed {
+		pc.prevSnapshot = current
+		pc.primed = true
+		return nil
+	}
 	var flows []shared.FlowRecord
 	now := time.Now().Unix()
 

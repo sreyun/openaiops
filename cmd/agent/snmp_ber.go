@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // BER 标签常量。
@@ -480,11 +482,16 @@ func isPrintable(b []byte) bool {
 	if len(b) == 0 {
 		return true
 	}
-	for _, c := range b {
-		if c == '\t' || c == '\n' || c == '\r' {
+	// Valid UTF-8 text (Chinese ifAlias / sysLocation / sysName) is printable;
+	// only control characters and invalid sequences (MACs, binary) fall back to hex.
+	if !utf8.Valid(b) {
+		return false
+	}
+	for _, r := range string(b) {
+		if r == '\t' || r == '\n' || r == '\r' {
 			continue
 		}
-		if c < 0x20 || c > 0x7e {
+		if !unicode.IsPrint(r) {
 			return false
 		}
 	}

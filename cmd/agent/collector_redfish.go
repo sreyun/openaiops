@@ -1079,6 +1079,7 @@ func (rc *redfishCollector) collectGPUsViaPCIe(client *http.Client, t RedfishTar
 	}
 
 	devs := sysDevs
+	listingOK := true
 	if len(devs) == 0 && chassisPath != "" {
 		// System 没挂 PCIeDevices 链接时，退到 Chassis 下的集合（iDRAC9 常见形态）。
 		var col struct {
@@ -1086,14 +1087,18 @@ func (rc *redfishCollector) collectGPUsViaPCIe(client *http.Client, t RedfishTar
 		}
 		if rc.rfGetRaw(client, t.URL, t.Username, password, chassisPath+"/PCIeDevices", &col) == nil {
 			devs = col.Members
+		} else {
+			listingOK = false
 		}
 	}
 
 	var out []shared.RedfishGPU
+	devTried, devOK := 0, 0
 	for _, d := range devs {
 		if d.ID == "" {
 			continue
 		}
+		devTried++
 		var dev struct {
 			Name          string        `json:"Name"`
 			Model         string        `json:"Model"`
@@ -1108,6 +1113,7 @@ func (rc *redfishCollector) collectGPUsViaPCIe(client *http.Client, t RedfishTar
 		if rc.rfGetRaw(client, t.URL, t.Username, password, d.ID, &dev) != nil {
 			continue
 		}
+		devOK++
 		fns := dev.Links.PCIeFunctions
 		if len(fns) == 0 && dev.PCIeFunctions.ID != "" {
 			var col struct {
@@ -1155,6 +1161,14 @@ func (rc *redfishCollector) collectGPUsViaPCIe(client *http.Client, t RedfishTar
 		}
 	}
 
+	if !listingOK || (devTried > 0 && devOK == 0) {
+		// The sweep itself failed (BMC busy / session expired / timeout): keep the
+		// last good GPU list instead of caching nil for an hour, and retry in 5 min.
+		rc.mu.Lock()
+		rc.lastPCIe[t.Name] = now - pcieInterval + pcieRetryAfterFailure
+		rc.mu.Unlock()
+		return cached
+	}
 	rc.mu.Lock()
 	rc.lastPCIe[t.Name], rc.pcieCache[t.Name] = now, out
 	rc.mu.Unlock()
@@ -1163,6 +1177,9 @@ func (rc *redfishCollector) collectGPUsViaPCIe(client *http.Client, t RedfishTar
 	}
 	return out
 }
+
+// pcieRetryAfterFailure is how soon a failed PCIe sweep is retried (seconds).
+const pcieRetryAfterFailure = 300
 
 // isGPUClassCode reports whether a PCI ClassCode is a 3D controller (0x0302xx).
 // 形如 "0x030200"；也容忍少数固件写成 "030200" 或大写。
