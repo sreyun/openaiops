@@ -13,11 +13,19 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// stderrIsTerminal reports whether stderr is an interactive console rather than
+// journald, a pipe or a redirected file.
+func stderrIsTerminal() bool {
+	fi, err := os.Stderr.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
 
 // runRelay starts the agent in gateway relay mode: it listens on a local port
 // and reverse-proxies all requests to the upstream cloud server. Internal
@@ -62,7 +70,7 @@ func runRelay(listenAddr, upstream, relaySecret, installToken string) {
 	proxy.ErrorHandler = relayProxyError
 	streamProxy.ErrorHandler = relayProxyError
 
-	dlCache := newRelayDLCache(upstream, relaySecret)
+	dlCache := newRelayDLCacheAt(relayDLCacheDir(), upstream, relaySecret)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/install.sh" || r.URL.Path == "/install.ps1" {
@@ -97,8 +105,20 @@ func runRelay(listenAddr, upstream, relaySecret, installToken string) {
 	} else if !strings.HasPrefix(listenAddr, ":") {
 		relayPort = ":" + listenAddr
 	}
-	for _, line := range relayInstallHints(relayPort, installToken) {
-		slog.Info("内网机器安装命令", "cmd", line)
+	// The install token admits arbitrary new hosts, so it never goes into the
+	// log (agent.log / journald are readable well beyond root). The log keeps a
+	// masked command; the full one is printed only to an interactive console.
+	logTok := ""
+	if t := strings.TrimSpace(installToken); t != "" {
+		logTok = maskToken(t)
+	}
+	for _, line := range relayInstallHints(relayPort, logTok) {
+		slog.Info("内网机器安装命令（token 已脱敏，完整命令见面板『安装 Agent → 网关中继』）", "cmd", line)
+	}
+	if strings.TrimSpace(installToken) != "" && stderrIsTerminal() {
+		for _, line := range relayInstallHints(relayPort, installToken) {
+			fmt.Fprintln(os.Stderr, "[AIOps] 内网机器安装命令: "+line)
+		}
 	}
 	if strings.TrimSpace(installToken) == "" {
 		slog.Warn("中继未持有安装 token：上面的命令也不带 token，服务端若开启校验，内网机器装完会注册被拒(403)",
@@ -115,6 +135,9 @@ func runRelay(listenAddr, upstream, relaySecret, installToken string) {
 	// systemctl status aiops-relay 一眼就能看到"到底是不是我这台出不去网"。
 	go probeRelayUpstream(upstream, relaySecret)
 
+	// No server-wide WriteTimeout: terminal/desktop/forward streams through the
+	// relay are long-lived by design. /dl responses get their own deadline in
+	// relayDLCache.serve instead.
 	srv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           handler,
@@ -464,6 +487,12 @@ const (
 	relayDLCacheTTL = 10 * time.Minute
 )
 
+// relayDLServeTimeout bounds how long one /dl response may take to stream. The
+// relay's http.Server has no WriteTimeout (streams are long-lived), so without
+// this a client that stops reading pins its goroutine and file handle forever.
+// Generous on purpose: a multi-MB agent over a slow internal link is legitimate.
+const relayDLServeTimeout = time.Hour
+
 type relayDLCache struct {
 	dir      string
 	upstream string
@@ -472,10 +501,70 @@ type relayDLCache struct {
 	locks    map[string]*sync.Mutex
 }
 
-func newRelayDLCache(upstream, secret string) *relayDLCache {
-	dir := filepath.Join(os.TempDir(), "aiops-relay-dl-cache")
-	_ = os.MkdirAll(dir, 0o755)
+func newRelayDLCacheAt(dir, upstream, secret string) *relayDLCache {
 	return &relayDLCache{dir: dir, upstream: upstream, secret: secret, locks: map[string]*sync.Mutex{}}
+}
+
+// relayDLCacheDir picks a PRIVATE directory for cached agent binaries.
+//
+// It used to be os.TempDir()/aiops-relay-dl-cache: a predictable name in a
+// world-writable directory, accepted as-is when it already existed. Agents only
+// verify a relayed binary against the .sha256 served by the same relay and then
+// run it as root/SYSTEM, so any local user on the gateway who created that
+// directory first (e.g. right after a reboot cleared /tmp) could hand a binary
+// of their choice to every internal host that installs or self-updates through
+// the relay. The cache now lives beside the config in the install dir (or the
+// user cache dir), is created 0700, and is only used when it is a real
+// directory owned by this process's user.
+func relayDLCacheDir() string {
+	var candidates []string
+	if p := strings.TrimSpace(agentActiveConfigPath); p != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(p), "relay-dl-cache"))
+	}
+	if d := exeDir(); d != "" {
+		candidates = append(candidates, filepath.Join(d, "relay-dl-cache"))
+	}
+	if d, err := os.UserCacheDir(); err == nil && d != "" {
+		candidates = append(candidates, filepath.Join(d, "aiops-relay-dl-cache"))
+	}
+	for _, dir := range candidates {
+		if err := ensurePrivateDir(dir); err == nil {
+			return dir
+		} else {
+			slog.Warn("Relay /dl 缓存目录不可用，换下一个候选", "dir", dir, "err", err)
+		}
+	}
+	// Last resort: a fresh, uniquely named 0700 directory nobody else can have
+	// pre-created. Loses the cache across restarts, never its integrity.
+	if dir, err := os.MkdirTemp("", "aiops-relay-dl-cache-*"); err == nil {
+		return dir
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("aiops-relay-dl-cache-%d", os.Getpid()))
+}
+
+// ensurePrivateDir creates dir (0700) if needed and verifies it is a real
+// directory — not a symlink — owned by the current user with no group/other
+// write access. Overly broad permissions on a directory we own are tightened.
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("%s 不是普通目录", dir)
+	}
+	if !fileOwnedByCurrentUser(fi) {
+		return fmt.Errorf("%s 不属于当前用户", dir)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("收紧 %s 权限失败: %w", dir, err)
+		}
+	}
+	return nil
 }
 
 func (c *relayDLCache) lockFor(name string) *sync.Mutex {
@@ -502,6 +591,28 @@ func (c *relayDLCache) serve(w http.ResponseWriter, r *http.Request) bool {
 	cf := filepath.Join(c.dir, name)
 	pair := relayDLPairKey(name)
 
+	f := c.prepare(cf, name, pair)
+	if f == nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	// The per-artifact lock is already released here: streaming to a slow or
+	// stalled client must not block every other host's download of the same
+	// binary. The handle was opened under the lock, so a refresh that renames a
+	// new generation into place cannot swap the bytes mid-transfer.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(relayDLServeTimeout))
+	http.ServeContent(w, r, name, fi.ModTime(), f)
+	return true
+}
+
+// prepare makes the cache decision (and refreshes from upstream when needed)
+// under the per-artifact lock, and returns the cached file already opened, or
+// nil when the request should fall through to the plain reverse proxy.
+func (c *relayDLCache) prepare(cf, name, pair string) *os.File {
 	lk := c.lockFor(pair)
 	lk.Lock()
 	defer lk.Unlock()
@@ -510,8 +621,7 @@ func (c *relayDLCache) serve(w http.ResponseWriter, r *http.Request) bool {
 	if fi, err := os.Stat(cf); err == nil && !fi.IsDir() && c.pairFresh(pair) {
 		cached = true
 		if time.Since(fi.ModTime()) < relayDLRevalidateAfter {
-			http.ServeFile(w, r, cf) // just validated by another request
-			return true
+			return openRelayCached(cf) // just validated by another request
 		}
 	}
 
@@ -521,14 +631,12 @@ func (c *relayDLCache) serve(w http.ResponseWriter, r *http.Request) bool {
 			// Unchanged upstream: bump mtime so the next few requests skip the HEAD.
 			now := time.Now()
 			_ = os.Chtimes(cf, now, now)
-			http.ServeFile(w, r, cf)
-			return true
+			return openRelayCached(cf)
 		case relayRevalUnreachable:
 			// Cloud unreachable — serving the cached copy is the entire point of
 			// relay mode for an isolated network. Loud, but not fatal.
 			slog.Warn("Relay /dl 无法回源校验，先用本地缓存（内容可能已过期）", "pair", pair)
-			http.ServeFile(w, r, cf)
-			return true
+			return openRelayCached(cf)
 		}
 		slog.Info("Relay /dl 上游已变更，重新拉取", "pair", pair)
 	}
@@ -536,15 +644,21 @@ func (c *relayDLCache) serve(w http.ResponseWriter, r *http.Request) bool {
 	if err := c.fetchPair(pair); err != nil {
 		if cached {
 			slog.Warn("Relay /dl 回源失败，退回本地缓存", "pair", pair, "err", err)
-			http.ServeFile(w, r, cf)
-			return true
+			return openRelayCached(cf)
 		}
 		slog.Warn("Relay /dl 缓存回源失败，回退直连代理", "file", name, "err", err)
-		return false
+		return nil
 	}
 	slog.Info("Relay /dl 缓存已刷新", "pair", pair)
-	http.ServeFile(w, r, cf)
-	return true
+	return openRelayCached(cf)
+}
+
+func openRelayCached(p string) *os.File {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil
+	}
+	return f
 }
 
 type relayRevalResult int
@@ -620,10 +734,25 @@ func (c *relayDLCache) fetchPair(pair string) error {
 	if !strings.HasSuffix(pair, ".sha256") && !strings.HasSuffix(pair, ".zip") {
 		paths = append(paths, "/dl/"+pair+".sha256")
 	}
+	// Download every member of the pair to temp files FIRST and only then move
+	// them into place. Files are now streamed to clients after the lock is
+	// released, and on Windows a rename cannot replace a file that a client is
+	// still reading; committing per file could then leave a new binary next to
+	// the old .sha256. Staging keeps the old, mutually consistent pair intact
+	// whenever the download itself fails.
+	type staged struct{ tmp, dst, etag string }
+	var parts []staged
+	defer func() {
+		for _, s := range parts {
+			if s.tmp != "" {
+				_ = os.Remove(s.tmp)
+			}
+		}
+	}()
 	var firstErr error
 	for _, p := range paths {
-		dst := filepath.Join(c.dir, path.Base(p))
-		if err := c.fetch(p, dst); err != nil {
+		tmp, etag, err := c.download(p)
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -633,14 +762,31 @@ func (c *relayDLCache) fetchPair(pair string) error {
 			}
 			return err
 		}
+		parts = append(parts, staged{tmp: tmp, dst: filepath.Join(c.dir, path.Base(p)), etag: etag})
+	}
+	for i := range parts {
+		if err := renameReplacing(parts[i].tmp, parts[i].dst); err != nil {
+			return err
+		}
+		parts[i].tmp = ""
+		// Record the upstream ETag next to the payload so later hits can be
+		// revalidated with a HEAD instead of blindly trusting a time window.
+		etagPath := parts[i].dst + ".etag"
+		if parts[i].etag != "" {
+			_ = os.WriteFile(etagPath, []byte(parts[i].etag), 0o600)
+		} else {
+			_ = os.Remove(etagPath) // no validator → force a real refetch next time
+		}
 	}
 	return firstErr
 }
 
-func (c *relayDLCache) fetch(urlPath, dst string) error {
+// download fetches urlPath from upstream into a temp file inside the cache dir
+// and returns its name plus the upstream ETag. The caller owns the temp file.
+func (c *relayDLCache) download(urlPath string) (tmpName, etag string, err error) {
 	req, err := http.NewRequest("GET", c.upstream+urlPath, nil)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	if c.secret != "" {
 		req.Header.Set("X-Relay-Secret", c.secret)
@@ -648,35 +794,44 @@ func (c *relayDLCache) fetch(urlPath, dst string) error {
 	// 用带总超时的 Client 而不是裸 RoundTrip：后者既没有超时，也不跟随重定向。
 	resp, err := relayDLClient.Do(req)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return &relayDLError{status: resp.StatusCode}
+		return "", "", &relayDLError{status: resp.StatusCode}
 	}
 	tmp, err := os.CreateTemp(c.dir, "dl-*.part")
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	tmpName := tmp.Name()
+	tmpName = tmp.Name()
 	if _, err := io.Copy(tmp, resp.Body); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
+		return "", "", err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return "", "", err
+	}
+	return tmpName, resp.Header.Get("ETag"), nil
+}
+
+// renameReplacing moves src over dst. Windows refuses while another handle on
+// dst is open (a client mid-download of the small .sha256), so retry briefly
+// there before giving up; elsewhere the rename is atomic and never blocked.
+func renameReplacing(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil || runtime.GOOS != "windows" {
 		return err
 	}
-	tmp.Close()
-	if err := os.Rename(tmpName, dst); err != nil {
-		return err
+	for i := 1; i <= 5; i++ {
+		time.Sleep(time.Duration(i) * 100 * time.Millisecond)
+		if err = os.Rename(src, dst); err == nil {
+			return nil
+		}
 	}
-	// Record the upstream ETag next to the payload so later hits can be
-	// revalidated with a HEAD instead of blindly trusting a time window.
-	etagPath := dst + ".etag"
-	if et := resp.Header.Get("ETag"); et != "" {
-		_ = os.WriteFile(etagPath, []byte(et), 0o644)
-	} else {
-		_ = os.Remove(etagPath) // no validator → force a real refetch next time
-	}
-	return nil
+	return err
 }
 
 type relayDLError struct{ status int }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -321,40 +322,200 @@ func setKysecMode(mode string, autoRestoreAfter time.Duration) error {
 	}
 }
 
+// permissiveAction is the single switch activatePermissive performs.
+type permissiveAction int
+
+const (
+	permissiveNone      permissiveAction = iota
+	permissiveKysecSet                   // kysec_set -m permissive  (restore: -m enforcing)
+	permissiveKysecProc                  // /proc/sys/kernel/kysec/enable 1 → 0 (restore: 1)
+	permissiveSELinux                    // setenforce 0 while enforce == 1 (restore: setenforce 1)
+)
+
+// choosePermissiveAction decides what --security-mode=permissive may touch.
+// Only a module that is actually ENFORCING right now is relaxed — kysec first
+// (same precedence as before), then SELinux. firewalld / AppArmor being
+// "enforcing" is not a reason to run `setenforce 0`, and an SELinux an admin
+// deliberately runs permissive (enforce=0) must never be "restored" to
+// enforcing two hours later.
+func choosePermissiveAction(kysecEnforcing, etcKysec bool, kysecProc, selinuxEnforce string) permissiveAction {
+	if kysecEnforcing {
+		if etcKysec {
+			return permissiveKysecSet
+		}
+		if strings.TrimSpace(kysecProc) == "1" {
+			return permissiveKysecProc
+		}
+	}
+	if strings.TrimSpace(selinuxEnforce) == "1" {
+		return permissiveSELinux
+	}
+	return permissiveNone
+}
+
+// securityRestorePlan records exactly what a permissive switch changed, so the
+// auto-restore puts back that state and nothing else. It is persisted next to
+// the agent state file: the restore timer lives in memory, and an agent restart
+// inside the window used to leave the module relaxed indefinitely.
+type securityRestorePlan struct {
+	Action   permissiveAction `json:"action"`
+	Deadline int64            `json:"deadline"` // unix seconds
+}
+
+var (
+	maintenanceMu            sync.Mutex
+	securityRestoreStatePath string // set by initSecurityMaintenance
+)
+
+// initSecurityMaintenance records where the restore plan lives and resumes a
+// plan left by a previous run: overdue → restore now, otherwise re-arm the
+// timer for the remaining time (never extended).
+func initSecurityMaintenance(statePath string) {
+	maintenanceMu.Lock()
+	securityRestoreStatePath = strings.TrimSpace(statePath)
+	maintenanceMu.Unlock()
+	plan, ok := loadSecurityRestorePlan()
+	if !ok {
+		return
+	}
+	remaining := time.Until(time.Unix(plan.Deadline, 0))
+	if remaining <= 0 {
+		fmt.Fprintln(os.Stderr, "[AIOps] 上次运行留下的安全维护窗口已到期，立即恢复安全模块")
+		runSecurityRestore(plan)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "[AIOps] 恢复上次运行的安全维护窗口，%s 后自动恢复安全模块\n", remaining.Round(time.Second))
+	armSecurityRestore(plan, remaining)
+}
+
+func loadSecurityRestorePlan() (securityRestorePlan, bool) {
+	maintenanceMu.Lock()
+	p := securityRestoreStatePath
+	maintenanceMu.Unlock()
+	if p == "" {
+		return securityRestorePlan{}, false
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return securityRestorePlan{}, false
+	}
+	var plan securityRestorePlan
+	if json.Unmarshal(b, &plan) != nil || plan.Action == permissiveNone || plan.Deadline <= 0 {
+		return securityRestorePlan{}, false
+	}
+	return plan, true
+}
+
+func saveSecurityRestorePlan(plan securityRestorePlan) {
+	maintenanceMu.Lock()
+	p := securityRestoreStatePath
+	maintenanceMu.Unlock()
+	if p == "" {
+		return
+	}
+	if b, err := json.Marshal(plan); err == nil {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "[AIOps] 无法保存安全维护窗口（重启后将不会自动恢复）: %v\n", err)
+		}
+	}
+}
+
+func clearSecurityRestorePlan() {
+	maintenanceMu.Lock()
+	p := securityRestoreStatePath
+	maintenanceMu.Unlock()
+	if p != "" {
+		_ = os.Remove(p)
+	}
+}
+
+func readTrimmed(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
 func activatePermissive(autoRestore time.Duration) error {
-	// Try kysec first (Kylin)
-	if _, err := os.Stat("/etc/kysec"); err == nil {
+	if plan, ok := loadSecurityRestorePlan(); ok && time.Now().Unix() < plan.Deadline {
+		// A window opened by a previous run is still active (and armed by
+		// initSecurityMaintenance). Never extend it on restart.
+		fmt.Fprintf(os.Stderr, "[AIOps] 安全维护窗口仍在进行中，将于 %s 自动恢复（不延长）\n",
+			time.Unix(plan.Deadline, 0).Format(time.RFC3339))
+		return nil
+	}
+	kysecEnforcing := false
+	mods, _ := detectSecurityEnv()
+	for _, m := range mods {
+		if m.Name == "kysec" && m.Status == "enforcing" {
+			kysecEnforcing = true
+		}
+	}
+	etcKysec := false
+	if st, err := os.Stat("/etc/kysec"); err == nil && st.IsDir() {
+		etcKysec = true
+	}
+	action := choosePermissiveAction(kysecEnforcing, etcKysec,
+		readTrimmed("/proc/sys/kernel/kysec/enable"), readTrimmed("/sys/fs/selinux/enforce"))
+	switch action {
+	case permissiveKysecSet:
 		if out, err := exec.Command("kysec_set", "-m", "permissive").CombinedOutput(); err != nil {
 			return fmt.Errorf("kysec_set -m permissive failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
-		scheduleAutoRestore(autoRestore)
-		return nil
-	}
-	// Try /proc/sys/kernel/kysec
-	if _, err := os.Stat("/proc/sys/kernel/kysec/enable"); err == nil {
+	case permissiveKysecProc:
 		if err := os.WriteFile("/proc/sys/kernel/kysec/enable", []byte("0"), 0644); err != nil {
 			return fmt.Errorf("write /proc/sys/kernel/kysec/enable=0 failed: %w", err)
 		}
-		scheduleAutoRestore(autoRestore)
-		return nil
-	}
-	// Fallback: setenforce 0 (SELinux / kysec-patched SELinux)
-	if _, err := os.Stat("/sys/fs/selinux/enforce"); err == nil {
+	case permissiveSELinux:
 		if out, err := exec.Command("setenforce", "0").CombinedOutput(); err != nil {
 			return fmt.Errorf("setenforce 0 failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
-		scheduleAutoRestore(autoRestore)
-		return nil
+	default:
+		return fmt.Errorf("未检测到处于 enforcing 状态的可切换安全模块（kysec/SELinux），未做任何改动")
 	}
-	return fmt.Errorf("未检测到可切换的安全模块（kysec/SELinux）")
+	plan := securityRestorePlan{Action: action, Deadline: time.Now().Add(autoRestore).Unix()}
+	saveSecurityRestorePlan(plan)
+	armSecurityRestore(plan, autoRestore)
+	return nil
+}
+
+// runSecurityRestore undoes exactly the recorded switch and forgets the plan.
+func runSecurityRestore(plan securityRestorePlan) {
+	var err error
+	switch plan.Action {
+	case permissiveKysecSet:
+		if out, e := exec.Command("kysec_set", "-m", "enforcing").CombinedOutput(); e != nil {
+			err = fmt.Errorf("kysec_set -m enforcing failed: %s (%w)", strings.TrimSpace(string(out)), e)
+		}
+	case permissiveKysecProc:
+		if e := os.WriteFile("/proc/sys/kernel/kysec/enable", []byte("1"), 0644); e != nil {
+			err = fmt.Errorf("write /proc/sys/kernel/kysec/enable=1 failed: %w", e)
+		}
+	case permissiveSELinux:
+		if out, e := exec.Command("setenforce", "1").CombinedOutput(); e != nil {
+			err = fmt.Errorf("setenforce 1 failed: %s (%w)", strings.TrimSpace(string(out)), e)
+		}
+	}
+	if err != nil {
+		// Keep the plan so the next start retries the restore.
+		fmt.Fprintf(os.Stderr, "[AIOps] 安全模块自动恢复失败: %v\n", err)
+		return
+	}
+	clearSecurityRestorePlan()
+	fmt.Fprintln(os.Stderr, "[AIOps] 安全维护模式已到期，安全模块已恢复为切换前的 enforcing 状态")
 }
 
 func activateEnforcing() error {
-	// Stop any pending auto-restore timer
+	// Stop any pending auto-restore timer: an explicit enforcing request
+	// supersedes the maintenance window.
+	maintenanceMu.Lock()
 	if maintenanceTimer != nil {
 		maintenanceTimer.Stop()
 		maintenanceTimer = nil
 	}
+	maintenanceMu.Unlock()
+	clearSecurityRestorePlan()
 
 	if _, err := os.Stat("/etc/kysec"); err == nil {
 		if out, err := exec.Command("kysec_set", "-m", "enforcing").CombinedOutput(); err != nil {
@@ -377,17 +538,13 @@ func activateEnforcing() error {
 	return fmt.Errorf("未检测到可切换的安全模块（kysec/SELinux）")
 }
 
-func scheduleAutoRestore(after time.Duration) {
+func armSecurityRestore(plan securityRestorePlan, after time.Duration) {
+	maintenanceMu.Lock()
+	defer maintenanceMu.Unlock()
 	if maintenanceTimer != nil {
 		maintenanceTimer.Stop()
 	}
-	maintenanceTimer = time.AfterFunc(after, func() {
-		if err := activateEnforcing(); err != nil {
-			fmt.Fprintf(os.Stderr, "[AIOps] 安全模块自动恢复失败: %v\n", err)
-		} else {
-			fmt.Fprintln(os.Stderr, "[AIOps] 安全维护模式已到期，安全模块已自动恢复为 enforcing 模式")
-		}
-	})
+	maintenanceTimer = time.AfterFunc(after, func() { runSecurityRestore(plan) })
 }
 
 // securityFixCommands returns platform-specific fix commands based on detected modules.

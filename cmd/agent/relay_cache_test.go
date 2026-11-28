@@ -18,9 +18,7 @@ import (
 // /tmp/aiops-relay-dl-cache with a real relay on the same box.
 func newTestRelayCache(t *testing.T, upstream string) *relayDLCache {
 	t.Helper()
-	c := newRelayDLCache(upstream, "")
-	c.dir = t.TempDir()
-	return c
+	return newRelayDLCacheAt(t.TempDir(), upstream, "")
 }
 
 // The relay caches /dl. During a fleet upgrade the server replaces the binary

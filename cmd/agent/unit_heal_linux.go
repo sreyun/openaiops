@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -52,6 +53,7 @@ func ensureLinuxAgentUnitPrivileges(cfgPath string) {
 
 	healed := false
 	needRestart := false
+	staleEffective := false
 	for _, name := range []string{"aiops-agent", "aiops-monitor-agent"} {
 		path := "/etc/systemd/system/" + name + ".service"
 		body, err := os.ReadFile(path)
@@ -64,14 +66,19 @@ func ensureLinuxAgentUnitPrivileges(cfgPath string) {
 		if !needFile && !needKill && !needEff {
 			continue
 		}
-		next, changed := healLinuxUnitBody(string(body), allowNonRoot)
-		if !changed && needEff {
-			// File already looks unlocked but effective props are still sandboxed
-			// (stale drop-in / masked fragment). Force a clean rewrite keeping ExecStart.
-			next = forceCleanUnitBody(string(body), allowNonRoot)
-			changed = true
+		next, write, stale := planLinuxUnitHeal(string(body), needEff, allowNonRoot)
+		if stale {
+			// The file on disk is already clean, yet systemd still reports a
+			// sandbox: either the unit was never reloaded, or the setting comes
+			// from a drop-in this agent does not own (service.d/, a prefix
+			// drop-in, another unit search path). Rewriting the identical file and
+			// restarting on every start used to loop until systemd's start limit
+			// left the agent failed.
+			staleEffective = true
+			slog.Warn("Agent unit 文件已解除沙箱，但 systemd 生效属性仍带沙箱（来自其它 drop-in 或尚未 daemon-reload）",
+				"unit", name, "drop_ins", systemdDropInPaths(name))
 		}
-		if !changed {
+		if !write {
 			continue
 		}
 		if err := os.WriteFile(path, []byte(next), 0o644); err != nil {
@@ -85,6 +92,11 @@ func ensureLinuxAgentUnitPrivileges(cfgPath string) {
 		if needFile || needEff {
 			needRestart = true
 		}
+	}
+	if !healed && staleEffective {
+		// One daemon-reload + restart fixes a unit that simply was not reloaded;
+		// the restart below is rate limited, so a foreign drop-in cannot loop.
+		healed, needRestart = true, true
 	}
 
 	// Even when the unit file looks fine, a still-running sandboxed process keeps
@@ -108,10 +120,80 @@ func ensureLinuxAgentUnitPrivileges(cfgPath string) {
 		slog.Info("已将 Agent unit 改为 KillMode=process 并 daemon-reload（不重启，以免误杀终端拉起的业务进程）")
 		return
 	}
+	stamp := unitHealStampPath(cfgPath)
+	if unitHealRestartedRecently(stamp, time.Now()) {
+		slog.Warn("本小时内已为解除沙箱自重启过一次，生效属性仍带沙箱；不再重启以免陷入重启循环，请检查上面列出的 drop-in",
+			"unit", detectLinuxAgentUnit(), "diag", termPrivilegeDiag())
+		return
+	}
+	recordUnitHealRestart(stamp, time.Now())
 	go func() {
 		time.Sleep(800 * time.Millisecond)
 		_ = exec.Command("systemctl", "restart", detectLinuxAgentUnit()).Run()
 	}()
+}
+
+// planLinuxUnitHeal decides what to do with one unit file. write reports whether
+// next differs from body and must be written; stale reports that the effective
+// properties are sandboxed although the file itself has nothing left to fix.
+func planLinuxUnitHeal(body string, needEff, allowNonRoot bool) (next string, write, stale bool) {
+	next, changed := healLinuxUnitBody(body, allowNonRoot)
+	if !changed && needEff {
+		// File already looks unlocked but effective props are still sandboxed
+		// (stale drop-in / masked fragment). Force a clean rewrite keeping ExecStart
+		// — but only when that actually changes the file.
+		next = forceCleanUnitBody(body, allowNonRoot)
+		changed = true
+	}
+	if changed && next == body {
+		changed = false
+	}
+	return next, changed, !changed && needEff
+}
+
+// unitHealRestartCooldown bounds self-restarts done to clear a sandbox: at most
+// one per window, however often the effective properties still look wrong.
+const unitHealRestartCooldown = time.Hour
+
+func unitHealStampPath(cfgPath string) string {
+	base := configBaseDir(cfgPath)
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, ".unit_heal_restart")
+}
+
+func unitHealRestartedRecently(stamp string, now time.Time) bool {
+	if stamp == "" {
+		return false
+	}
+	b, err := os.ReadFile(stamp)
+	if err != nil {
+		return false
+	}
+	sec, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return false
+	}
+	last := time.Unix(sec, 0)
+	// A stamp from the future (clock step) must not suppress restarts forever.
+	return !last.After(now.Add(time.Minute)) && now.Sub(last) < unitHealRestartCooldown
+}
+
+func recordUnitHealRestart(stamp string, now time.Time) {
+	if stamp == "" {
+		return
+	}
+	_ = os.WriteFile(stamp, []byte(strconv.FormatInt(now.Unix(), 10)), 0o600)
+}
+
+// systemdDropInPaths lists the drop-ins systemd applies to unit (for the log).
+func systemdDropInPaths(unit string) string {
+	out, err := exec.Command("systemctl", "show", unit+".service", "-p", "DropInPaths", "--value").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func purgeUnitDropIns(name string) {

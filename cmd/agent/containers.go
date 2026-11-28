@@ -93,7 +93,7 @@ func (a *Agent) runContainerCollector(ctx context.Context) {
 		}()
 		list, runtime, errMsg := collectContainers()
 		rep := shared.ContainerReport{
-			HostID:      a.identity.HostID,
+			HostID:      a.currentHostID(),
 			Fingerprint: a.identity.Fingerprint,
 			Timestamp:   time.Now().Unix(),
 			HostName:    a.identity.Hostname,
