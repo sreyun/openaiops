@@ -132,12 +132,25 @@ func (m *deskManager) persistArchive(a deskArchive) {
 	if err != nil {
 		return
 	}
-	tmp := filepath.Join(dir, a.Info.ID+".json.tmp")
+	// A unique temp file per write: the background persist started by
+	// archiveSession and a later persist of the same session used one fixed
+	// "<id>.json.tmp", so concurrent writers clobbered each other and, on
+	// Windows, one rename failed and the frames stayed in memory.
 	path := filepath.Join(dir, a.Info.ID+".json")
-	if os.WriteFile(tmp, b, 0o600) != nil {
+	f, err := os.CreateTemp(dir, a.Info.ID+".*.json.tmp")
+	if err != nil {
 		return
 	}
+	tmp := f.Name()
+	_, werr := f.Write(b)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	_ = os.Chmod(tmp, 0o600)
 	if os.Rename(tmp, path) != nil {
+		_ = os.Remove(tmp)
 		return
 	}
 	// 落盘成功：内存里只留元数据，回放时从文件读回，避免 50 份完整录像常驻内存。

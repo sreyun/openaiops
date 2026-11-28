@@ -17,7 +17,7 @@ type sensRule struct {
 	valid func(match string) bool
 }
 
-// llmKeyPrefixRE 去掉 OpenAI/Anthropic 等密钥的已知前缀，剩下的才是随机密钥体。
+// llmKeyPrefixRE 去掉常见大模型服务商密钥的已知前缀（sk-proj- / sk-svcacct- 等），剩下的才是随机密钥体。
 var llmKeyPrefixRE = regexp.MustCompile(`^sk-(?:proj-|ant-(?:api\d+-|admin\d+-)?|svcacct-|admin-)?`)
 
 // looksLikeLLMKey 校验 "sk-…" 命中确实像随机密钥：密钥体 ≥20 位且同时含字母与数字。

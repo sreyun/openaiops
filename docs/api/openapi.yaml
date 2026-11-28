@@ -1491,6 +1491,18 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+  /api/v1/alerts/summary:
+    get:
+      operationId: s_handleAlertsSummary
+      summary: "GET /api/v1/alerts/summary"
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
   /api/v1/apimon/distributed:
     get:
       operationId: s_handleDistStatus
