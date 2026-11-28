@@ -257,6 +257,8 @@ flowchart LR
 
 [AGPL-3.0](LICENSE) · 无主机数限制、无功能阉割套路。`vendor/` 遵循各自许可证；移动端为独立分发包，源码不在本仓库。
 
+已开源的功能永久免费，本仓库不含任何授权校验。需要闭源集成 / OEM、修改后以 SaaS 提供而不公开源码、商业版功能或原厂支持时，可选择思锐云商业版与商业授权，见 [LICENSING.md](LICENSING.md)。
+
 ---
 
 <p align="center">
