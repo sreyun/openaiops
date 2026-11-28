@@ -2,8 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"sync/atomic"
 )
@@ -141,22 +141,53 @@ func (s *Server) handleForwardGroupToggle(w http.ResponseWriter, r *http.Request
 	if !s.requireForwardGroupAccess(w, r, gid) {
 		return
 	}
+	type ruleFailure struct {
+		ID    string `json:"id"`
+		Error string `json:"error"`
+	}
 	toggled := 0
+	var changed []string
+	var rejected, failed []ruleFailure
 	for _, id := range s.forward.groupRuleIDs(gid) {
-		rule, err := s.forward.toggleRule(id, req.Enabled)
+		rule, didChange, err := s.forward.setRuleEnabled(id, req.Enabled)
 		if err != nil {
 			continue
 		}
-		if req.Enabled && rule.listener == nil && rule.packetConn == nil {
-			_ = s.rebindRuleListener(rule) // 重新启用：按协议重建监听
+		if didChange {
+			changed = append(changed, id)
+		}
+		if req.Enabled && !s.forward.ruleBound(rule) {
+			// 重新启用：按协议重建监听。白名单闸门拒绝的规则回滚为停用——
+			// 与单条启停、restoreRules 一致，非本机地址无白名单绝不绑定。
+			if err := s.rebindRuleListener(rule); err != nil {
+				if errors.Is(err, errForwardWhitelistRequired) {
+					_, _, _ = s.forward.setRuleEnabled(id, false)
+					rejected = append(rejected, ruleFailure{ID: id, Error: err.Error()})
+					continue
+				}
+				failed = append(failed, ruleFailure{ID: id, Error: err.Error()})
+			}
 		}
 		toggled++
 	}
+	// 整组只保存一次配置（逐条保存 = 最多 100 次全量写库）。
+	s.forward.persistRules(changed...)
 	if toggled == 0 {
+		if len(rejected) > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": rejected[0].Error, "rejected": rejected})
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "forward.rule_not_found")})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"toggled": toggled, "enabled": req.Enabled})
+	out := map[string]any{"toggled": toggled, "enabled": req.Enabled}
+	if len(rejected) > 0 {
+		out["rejected"] = rejected
+	}
+	if len(failed) > 0 {
+		out["failed"] = failed
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleForwardGroupCopy 复制同一端口范围组的所有转发规则（整组克隆）。
@@ -222,9 +253,12 @@ func (s *Server) handleForwardGroupEdit(w http.ResponseWriter, r *http.Request) 
 	// 关键修复：此前把 req.TargetPort 直接套到组内每一条 → 整段塌成同一个端口、只剩一条能
 	// 绑定；改为「按最小端口平移」，保留各端口的相对偏移（TCP / UDP 通用）。
 	type oldRule struct {
-		target           int
+		id               string
+		target, local    int
 		hostID, hostname string
 		protocol         string
+		remoteTarget     string // 跳板目标：整组编辑不改它，必须原样带过去
+		enabled          bool
 		wlEnabled        bool
 		whitelist        []string
 	}
@@ -236,9 +270,17 @@ func (s *Server) handleForwardGroupEdit(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		wlOn, wlList, _ := rule.whitelistSnapshot()
-		olds = append(olds, oldRule{rule.targetPort, rule.hostID, rule.hostname, rule.protocol, wlOn, wlList})
-		if oldStart == 0 || rule.targetPort < oldStart {
-			oldStart = rule.targetPort
+		s.forward.mu.Lock()
+		o := oldRule{
+			id: id, target: rule.targetPort, local: rule.localPort,
+			hostID: rule.hostID, hostname: rule.hostname, protocol: rule.protocol,
+			remoteTarget: rule.remoteTarget, enabled: rule.enabled,
+			wlEnabled: wlOn, whitelist: wlList,
+		}
+		s.forward.mu.Unlock()
+		olds = append(olds, o)
+		if oldStart == 0 || o.target < oldStart {
+			oldStart = o.target
 		}
 	}
 	if len(olds) == 0 {
@@ -264,31 +306,65 @@ func (s *Server) handleForwardGroupEdit(w http.ResponseWriter, r *http.Request) 
 	if user.Username != "" {
 		operator = user.Username
 	}
+	listenHost := s.cfg.ForwardListenAddr()
+	// 先整体预检，任何一条通不过就整组不动（400）：以前是先删光再逐条重建，重建失败
+	// 的规则（端口越界、非本机监听却没有白名单……）就此消失，整组可能被删空。
+	for _, o := range olds {
+		nt := o.target + delta
+		if nt < 1 || nt > 65535 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "forward.invalid_port")})
+			return
+		}
+		if forwardListenNeedsWhitelist(listenHost) && (!o.wlEnabled || len(o.whitelist) == 0) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("非本机监听地址 %s 必须启用源 IP 白名单（whitelist_enabled + whitelist）", listenHost),
+			})
+			return
+		}
+	}
 	// 先删旧规则（关掉全部旧监听），再按平移后的端口整段重建——避免就地改端口时新旧端口
 	// 区间重叠导致的绑定冲突。沿用同一 group id，组关系不变；本地端口镜像目标端口。
-	for _, id := range s.forward.groupRuleIDs(gid) {
-		s.forward.removeRule(id)
+	for _, o := range olds {
+		s.forward.removeRule(o.id)
 	}
-	listenHost := s.cfg.ForwardListenAddr()
 	var created []forwardInfo
+	var createdIDs []string
+	var createErr error
 	for _, o := range olds {
 		host, hostname := o.hostID, o.hostname
 		if newHost != "" {
 			host, hostname = newHost, newHostname
 		}
 		nt := o.target + delta
-		if nt < 1 || nt > 65535 {
-			continue
-		}
-		rule, err := s.forward.createRule(host, hostname, nt, nt, listenHost, o.protocol, gid, operator, "", o.wlEnabled, o.whitelist)
+		rule, err := s.forward.createRule(host, hostname, nt, nt, listenHost, o.protocol, gid, operator, o.remoteTarget, o.wlEnabled, o.whitelist)
 		if err != nil {
-			continue
+			createErr = err
+			break
 		}
-		go s.serveRule(rule)
+		createdIDs = append(createdIDs, rule.id)
+		if !o.enabled {
+			// 停用的规则编辑后仍保持停用（createRule 总是建成启用并绑定监听）。
+			rule, _ = s.forward.toggleRule(rule.id, false)
+		} else {
+			go s.serveRule(rule)
+		}
 		created = append(created, infoFromRule(rule, 0, 0))
 	}
-	if len(created) == 0 {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "整组编辑失败"})
+	if createErr != nil {
+		// 中途失败：撤掉已建的新规则，按原参数重建旧规则，整组回到编辑前。
+		for _, id := range createdIDs {
+			s.forward.removeRule(id)
+		}
+		for _, o := range olds {
+			if rule, err := s.forward.createRule(o.hostID, o.hostname, o.target, o.local, listenHost, o.protocol, gid, operator, o.remoteTarget, o.wlEnabled, o.whitelist); err == nil {
+				if !o.enabled {
+					_, _ = s.forward.toggleRule(rule.id, false)
+				} else {
+					go s.serveRule(rule)
+				}
+			}
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "整组编辑失败：" + createErr.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"edited": len(created), "rules": created})
@@ -450,34 +526,17 @@ func (s *Server) handleForwardToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	// v5.4.1: re-create the listener when re-enabling a rule that was stopped.
 	// 按协议重建：UDP 用 ListenPacket + serveForwardUDP，TCP 用 Listen + serveForwardListener。
-	if req.Enabled && rule.listener == nil && rule.packetConn == nil {
-		if err := ruleWhitelistOKForListen(rule); err != nil {
-			// Roll the toggle back so we do not leave "enabled" without a listener
-			// after rejecting an unauthenticated public bind.
-			_, _ = s.forward.toggleRule(id, false)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if req.Enabled && !s.forward.ruleBound(rule) {
+		if err := s.rebindRuleListener(rule); err != nil {
+			if errors.Is(err, errForwardWhitelistRequired) {
+				// Roll the toggle back so we do not leave "enabled" without a listener
+				// after rejecting an unauthenticated public bind.
+				_, _ = s.forward.toggleRule(id, false)
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
-		}
-		if rule.protocol == "udp" {
-			pc, lnErr := net.ListenPacket("udp", rule.listenAddr)
-			if lnErr != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": lnErr.Error()})
-				return
-			}
-			s.forward.mu.Lock()
-			rule.packetConn = pc
-			s.forward.mu.Unlock()
-			go s.serveForwardUDP(rule)
-		} else {
-			ln, lnErr := net.Listen("tcp", rule.listenAddr)
-			if lnErr != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": lnErr.Error()})
-				return
-			}
-			s.forward.mu.Lock()
-			rule.listener = ln
-			s.forward.mu.Unlock()
-			go s.serveForwardListener(rule)
 		}
 	}
 	// Count sessions belonging to this rule (under lock)
@@ -516,7 +575,8 @@ func (s *Server) handleForwardEdit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "forward.invalid_port")})
 		return
 	}
-	if _, ok := s.requireForwardRuleAccess(w, r, id); !ok {
+	cur, ok := s.requireForwardRuleAccess(w, r, id)
+	if !ok {
 		return
 	}
 	// Lookup hostname when host_id is provided
@@ -534,25 +594,42 @@ func (s *Server) handleForwardEdit(w http.ResponseWriter, r *http.Request) {
 	if setRT {
 		rt = *req.RemoteTarget
 	}
-	rule, err := s.forward.updateRule(id, req.HostID, hostname, req.TargetPort, req.LocalPort, rt, setRT)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-		return
-	}
-	if req.WhitelistEnabled != nil || req.Whitelist != nil {
-		wlOn := rule.whitelistEnabled
+	// 先校验、后落地：以前先 updateRule（改端口、关旧监听、写库）再校验白名单，
+	// 白名单不合法时返回 400，规则却已挪到新端口、旧监听已关、显示启用但哪都没在听。
+	// 编辑只改端口不改监听主机，所以闸门按当前监听主机 + 编辑后的白名单判断。
+	curWLOn, curWL, _ := cur.whitelistSnapshot()
+	setWL := req.WhitelistEnabled != nil || req.Whitelist != nil
+	wlOn, wl := curWLOn, curWL
+	if setWL {
 		if req.WhitelistEnabled != nil {
 			wlOn = *req.WhitelistEnabled
 		}
 		wlIn := req.Whitelist
 		if wlIn == nil {
-			_, wlIn, _ = rule.whitelistSnapshot()
+			wlIn = curWL
 		}
-		wl, wlErr := normalizeWhitelist(wlOn, wlIn)
-		if wlErr != nil {
+		var wlErr error
+		if wl, wlErr = normalizeWhitelist(wlOn, wlIn); wlErr != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": wlErr.Error()})
 			return
 		}
+	}
+	s.forward.mu.Lock()
+	curEnabled := cur.enabled
+	s.forward.mu.Unlock()
+	listenHost := ruleListenHost(cur)
+	if (setWL || curEnabled) && forwardListenNeedsWhitelist(listenHost) && (!wlOn || len(wl) == 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": fmt.Sprintf("非本机监听地址 %s 必须启用源 IP 白名单（whitelist_enabled + whitelist）", listenHost),
+		})
+		return
+	}
+	rule, err := s.forward.updateRule(id, req.HostID, hostname, req.TargetPort, req.LocalPort, rt, setRT)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if setWL {
 		updated, wlUpdErr := s.forward.updateRuleWhitelist(id, wlOn, wl)
 		if wlUpdErr != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": wlUpdErr.Error()})
@@ -562,35 +639,17 @@ func (s *Server) handleForwardEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	// v5.4.1: when localPort changed, the old listener was closed — rebind
 	// v5.5.76: handle both TCP and UDP re-listen after edit
-	if rule.enabled {
-		if err := ruleWhitelistOKForListen(rule); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	s.forward.mu.Lock()
+	enabled := rule.enabled
+	s.forward.mu.Unlock()
+	if enabled && !s.forward.ruleBound(rule) {
+		if err := s.rebindRuleListener(rule); err != nil {
+			code := http.StatusInternalServerError
+			if errors.Is(err, errForwardWhitelistRequired) {
+				code = http.StatusBadRequest
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error()})
 			return
-		}
-		if rule.protocol == "udp" {
-			if rule.packetConn == nil {
-				pc, lnErr := net.ListenPacket("udp", rule.listenAddr)
-				if lnErr != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": lnErr.Error()})
-					return
-				}
-				s.forward.mu.Lock()
-				rule.packetConn = pc
-				s.forward.mu.Unlock()
-				go s.serveForwardUDP(rule)
-			}
-		} else {
-			if rule.listener == nil {
-				ln, lnErr := net.Listen("tcp", rule.listenAddr)
-				if lnErr != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": lnErr.Error()})
-					return
-				}
-				s.forward.mu.Lock()
-				rule.listener = ln
-				s.forward.mu.Unlock()
-				go s.serveForwardListener(rule)
-			}
 		}
 	}
 	// Count sessions belonging to this rule (under lock)
@@ -662,6 +721,11 @@ func (s *Server) handleHTTPProxyToggle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_json")})
 		return
 	}
+	// 与删除 / 编辑一致：只能启停自己授权范围内主机的 HTTP 转发（停用即失效，
+	// 范围外的人既不能把别人的停掉，也不能把管理员停用的重新打开）。
+	if !s.requireHTTPProxyAccess(w, r, id) {
+		return
+	}
 	if err := s.cfg.ToggleHTTPProxy(id, req.Enabled); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
@@ -725,6 +789,10 @@ func (s *Server) handleHTTPProxyCopy(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if id == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "common.invalid_id")})
+		return
+	}
+	// 复制会把原条目的 host_id / hostname / target_port 带进响应：范围外主机的条目不能复制。
+	if !s.requireHTTPProxyAccess(w, r, id) {
 		return
 	}
 	newProxy, err := s.cfg.CopyHTTPProxy(id)

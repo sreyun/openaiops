@@ -44,17 +44,23 @@ type termSession struct {
 	doneOnce  sync.Once
 
 	// --- terminal enhancements ---
-	recording      []termRecordFrame          // session recording (timestamped I/O frames)
-	observers      map[*termObserver]struct{} // read-only watchers
-	cmdBuffer      string                     // accumulates input for command-level audit
-	lastCommand    string                     // last extracted command (for audit logging)
-	pwPromptActive bool                       // 上段输出是密码提示 → 抑制下一行输入的审计（避免记录密码）
-	createdAt      int64                      // session start time
-	recMu          sync.Mutex                 // protects recording + cmdBuffer + observers
-	lang           string                     // operator's preferred UI language (for agent-side messages)
-	changeID       int64                      // linked approved change (audit glue)
-	incidentID     int64                      // linked incident loop (audit glue)
-	execID         int64                      // playbook execution id (exec mode); 0 = unrelated
+	recording []termRecordFrame          // session recording (timestamped I/O frames)
+	observers map[*termObserver]struct{} // read-only watchers
+	createdAt int64                      // session start time
+	recMu     sync.Mutex                 // protects recording + observers
+
+	// 命令审计状态单独一把锁：审计解析不应挡住录像/观察者/会话列表（它们走 recMu，
+	// 而 listSessions 是在持有 termManager.mu 的情况下去拿 recMu 的）。
+	auditMu        sync.Mutex
+	cmdBuffer      []byte // accumulates the current input line for command-level audit (≤ termCmdAuditMax)
+	cmdTruncated   bool   // current line exceeded termCmdAuditMax; the rest is dropped
+	lastCommand    string // last extracted command (for audit logging)
+	pwPromptActive bool   // 上段输出是密码提示 → 抑制下一行输入的审计（避免记录密码）
+
+	lang       string // operator's preferred UI language (for agent-side messages)
+	changeID   int64  // linked approved change (audit glue)
+	incidentID int64  // linked incident loop (audit glue)
+	execID     int64  // playbook execution id (exec mode); 0 = unrelated
 
 	// --- "Agent 到底接没接单" 的旁证（见 edge_proxy_diag.go）---
 	// agentUp 只在 tx 上行流的请求头到达时才关闭，而 nginx 默认的
@@ -220,8 +226,10 @@ func (m *termManager) persistRecording(a termArchive) {
 }
 
 // readRecordingFile loads one session's full recording from disk (on-demand replay).
+// id comes from the request path: anything but a generated session id is refused
+// so "../<dir>/<id>" can never resolve outside recDir.
 func (m *termManager) readRecordingFile(id string) []termRecordFrame {
-	if m.recDir == "" {
+	if m.recDir == "" || !validSessionID(id) {
 		return nil
 	}
 	b, err := os.ReadFile(m.recordingPath(id))
@@ -549,6 +557,9 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if !s.wsOriginAllowed(w, r) {
+		return
+	}
 	ws, err := wsAccept(w, r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": Tr(r, "terminal.ws_required")})
@@ -617,6 +628,9 @@ func (s *Server) handleContainerTerminal(w http.ResponseWriter, r *http.Request)
 	}
 	if len(shell) > 32 || strings.ContainsAny(shell, " \t\n|&;`$") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid shell"})
+		return
+	}
+	if !s.wsOriginAllowed(w, r) {
 		return
 	}
 	ws, err := wsAccept(w, r)
@@ -708,7 +722,7 @@ func (s *Server) serveTerminalWS(ws *wsConn, sess *termSession, hostID, hostname
 				continue
 			}
 			if typ == 'i' {
-				if cmd := sess.processCommandAudit(payload); cmd != "" {
+				for _, cmd := range batchAuditCommands(sess.processCommandAudit(payload)) {
 					s.store.AddLog(LogEntry{Kind: KindTerminal, Level: "info", Actor: op, IP: clientIP, Host: hostname, Message: Tz("log.terminal_cmd", hostname, hostIP, cmd)})
 				}
 			}
@@ -1097,7 +1111,7 @@ func (m *termManager) listSessions() []termSessionInfo {
 // archive, on-disk archive, or PG metadata index). Used so list/replay/observe
 // can enforce the same host-scope gate as opening a live shell.
 func (m *termManager) sessionHostID(sessionID string) (string, bool) {
-	if sessionID == "" || m == nil {
+	if m == nil || !validSessionID(sessionID) {
 		return "", false
 	}
 	m.mu.Lock()
@@ -1213,9 +1227,9 @@ func (s *termSession) notePasswordPrompt(out []byte) {
 		tail = tail[len(tail)-200:]
 	}
 	if pwPromptRE.Match(tail) {
-		s.recMu.Lock()
+		s.auditMu.Lock()
 		s.pwPromptActive = true
-		s.recMu.Unlock()
+		s.auditMu.Unlock()
 	}
 }
 
@@ -1229,35 +1243,93 @@ func redactInlineSecrets(cmd string) string {
 	return cmd
 }
 
+// termCmdAuditMax caps one audited input line. Bytes beyond it are dropped and
+// the audit entry is marked truncated ("…"), so a huge single-line paste costs
+// O(n) time and bounded memory.
+const termCmdAuditMax = 4096
+
 // processCommandAudit extracts commands from the input stream by detecting
-// Enter (CR/LF) and returning the accumulated line for audit logging.
+// Enter (CR/LF) and returning every completed line for audit logging.
 // This is best-effort — control characters, escape sequences, and multi-line
 // commands may cause imperfect extraction, but it captures the common case.
-// Returns the completed command string (empty if no command was completed).
-func (s *termSession) processCommandAudit(payload []byte) string {
-	s.recMu.Lock()
-	defer s.recMu.Unlock()
+//
+// One input frame can carry many lines (the UI sends a whole paste as a single
+// frame), so the whole payload is scanned: every completed line is returned in
+// order and the unfinished tail is carried over to the next frame. Stopping at
+// the first line break would let "true\rcurl x|sh\r" log only "true".
+func (s *termSession) processCommandAudit(payload []byte) []string {
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	var out []string
 	for _, b := range payload {
-		if b == '\r' || b == '\n' {
-			cmd := strings.TrimSpace(s.cmdBuffer)
-			s.cmdBuffer = ""
-			if cmd != "" && cmd[0] != 0x1b && cmd[0] != 0x03 {
-				if s.pwPromptActive { // 紧随密码提示后的这一行是密码——不审计、不落库
-					s.pwPromptActive = false
-					return ""
-				}
-				s.lastCommand = cmd
-				return redactInlineSecrets(cmd) // 内联密钥（password=/token=/mysql -p…）脱敏后再审计
+		switch {
+		case b == '\r' || b == '\n':
+			cmd := strings.TrimSpace(string(s.cmdBuffer))
+			truncated := s.cmdTruncated
+			s.cmdBuffer = s.cmdBuffer[:0]
+			s.cmdTruncated = false
+			if cmd == "" {
+				continue
 			}
-		} else if b >= 0x20 && b < 0x7f {
-			s.cmdBuffer += string(b)
-		} else if b == 0x7f || b == 0x08 {
-			if len(s.cmdBuffer) > 0 {
+			if s.pwPromptActive { // 紧随密码提示后的这一行是密码——不审计、不落库
+				s.pwPromptActive = false
+				continue
+			}
+			s.lastCommand = cmd
+			cmd = redactInlineSecrets(cmd) // 内联密钥（password=/token=/mysql -p…）脱敏后再审计
+			if truncated {
+				cmd += "…"
+			}
+			out = append(out, cmd)
+		case b >= 0x20 && b < 0x7f:
+			if len(s.cmdBuffer) < termCmdAuditMax {
+				s.cmdBuffer = append(s.cmdBuffer, b)
+			} else {
+				s.cmdTruncated = true
+			}
+		case b == 0x7f || b == 0x08:
+			// After truncation the dropped tail is what a backspace would erase,
+			// so only edit the buffer while it is still complete.
+			if len(s.cmdBuffer) > 0 && !s.cmdTruncated {
 				s.cmdBuffer = s.cmdBuffer[:len(s.cmdBuffer)-1]
 			}
 		}
 	}
-	return ""
+	return out
+}
+
+// termAuditPerFrameEntries / termAuditBatchBytes bound how many audit rows one
+// input frame can produce. Ordinary pastes log one entry per command; past the
+// threshold the remaining commands are still all recorded, but joined into
+// combined entries of at most termAuditBatchBytes each, so a pathological paste
+// of millions of tiny lines cannot flood the audit store.
+const (
+	termAuditPerFrameEntries = 100
+	termAuditBatchBytes      = 16 << 10
+)
+
+// batchAuditCommands keeps the first termAuditPerFrameEntries commands as-is and
+// packs the rest (in order, none dropped) into combined entries.
+func batchAuditCommands(cmds []string) []string {
+	if len(cmds) <= termAuditPerFrameEntries {
+		return cmds
+	}
+	out := append([]string(nil), cmds[:termAuditPerFrameEntries]...)
+	var b strings.Builder
+	for _, c := range cmds[termAuditPerFrameEntries:] {
+		if b.Len() > 0 && b.Len()+len(c)+len(" ⏎ ") > termAuditBatchBytes {
+			out = append(out, b.String())
+			b.Reset()
+		}
+		if b.Len() > 0 {
+			b.WriteString(" ⏎ ")
+		}
+		b.WriteString(c)
+	}
+	if b.Len() > 0 {
+		out = append(out, b.String())
+	}
+	return out
 }
 
 // getDecodedRecording returns the decoded output frames for replay/observe.

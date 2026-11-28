@@ -46,7 +46,12 @@ type deskSession struct {
 	txLive     atomic.Int32 // 当前挂着的 Agent tx 流数量
 	createdAt  int64
 	recording  []deskRecordFrame
+	recBytes   int // recording 中 base64 数据的总字节数（按字节预算淘汰旧帧）
 	recMu      sync.Mutex
+
+	// enqMu 串行化向 toBrowser 投递的 Agent 帧（见 enqueueBrowser）：
+	// 整理积压时要把队列暂时取空再按原序放回，两个投递方交错就会打乱顺序。
+	enqMu sync.Mutex
 }
 
 func (s *deskSession) markAgentUp() { s.upOnce.Do(func() { close(s.agentUp) }) }
@@ -338,6 +343,9 @@ func (s *Server) handleDesktopWS(w http.ResponseWriter, r *http.Request) {
 	h := s.hostByID(hostID)
 	if h == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": Tr(r, "common.host_not_found")})
+		return
+	}
+	if !s.wsOriginAllowed(w, r) {
 		return
 	}
 	ws, err := wsAccept(w, r)
@@ -799,6 +807,10 @@ const deskBrowserVideoBacklog = 3
 //
 // Returns false only when the session is done (caller should stop relaying).
 func (s *deskSession) enqueueBrowser(out []byte) bool {
+	// 同一会话可能同时挂着新旧两个 Agent tx 流（rearm 期间），整理积压时会把队列暂时
+	// 取空再按原序放回——两个投递方交错就会打乱彼此的帧序，所以这里串行化。
+	s.enqMu.Lock()
+	defer s.enqMu.Unlock()
 	if !deskIsVideoFrame(out) {
 		// Control frames block until delivered (or session ends).
 		select {
@@ -830,35 +842,56 @@ func (s *deskSession) enqueueBrowser(out []byte) bool {
 	}
 }
 
-// trimVideoBacklog 把队列里的旧画面丢到只剩 keep 帧；途中捞出来的控制帧一个都不丢，
-// 原样按序放回队尾。keep=0 表示"至少丢一帧画面"。
+// trimVideoBacklog 丢弃积压的旧画面帧，**绝不改变其余帧的相对顺序**。
+//
+// keep>0：只淘汰排在"最后 keep 帧"之前的画面帧（与原先"从队头弹到只剩 keep 帧"
+// 丢掉的画面帧完全相同）；keep=0：丢掉最旧的一帧画面，给新帧腾位置。
+//
+// 控制帧一个都不丢、也不挪位置。原先的写法把途中捞出的控制帧"放回队尾"：文件下载的
+// 'D' 分片因此被排到更新的分片后面，浏览器按到达顺序拼接，文件大小对得上却内容错乱；
+// 'E' 结束帧也可能越过数据分片，'S' 分辨率元信息可能落到依赖它的画面之后。
+// 队列满时放回还会走 default 直接丢掉控制帧。
+//
+// 做法：一次性取出当前队列（有界：最多取当时的长度，避免和生产者一起无限循环），
+// 按原序过滤后原样放回。调用方持有 enqMu，因此不会和其他 Agent 帧投递交错。
 func (s *deskSession) trimVideoBacklog(keep int) {
-	var held [][]byte
-	dropped := 0
+	n := len(s.toBrowser)
+	if n == 0 || n <= keep {
+		return
+	}
+	items := make([][]byte, 0, n)
 drain:
-	for len(s.toBrowser) > keep {
+	for i := 0; i < n; i++ {
 		select {
-		case old := <-s.toBrowser:
-			if deskIsVideoFrame(old) {
-				dropped++
-				if keep == 0 {
-					break drain // 只需要腾一格
-				}
-				continue
-			}
-			held = append(held, old)
+		case b := <-s.toBrowser:
+			items = append(items, b)
 		default:
-			break drain // 消费者刚好把队列掏空了
+			break drain // 消费者刚好取走了一部分
 		}
 	}
-	for _, b := range held {
+	excess := len(items) - keep // keep>0 时：排在这条线之前的画面帧才淘汰
+	kept := items[:0]
+	dropped := 0
+	for i, b := range items {
+		if deskIsVideoFrame(b) {
+			if keep > 0 && i < excess {
+				dropped++
+				continue
+			}
+			if keep == 0 && dropped == 0 {
+				dropped++ // 只需要腾一格：丢最旧的那一帧画面
+				continue
+			}
+		}
+		kept = append(kept, b)
+	}
+	for _, b := range kept {
+		// 取出几帧就最多放回几帧，正常情况下一定放得下；即便有别的投递方插空占满，
+		// 也要等写端消费而不是丢掉（控制帧不可丢）。会话结束时直接退出。
 		select {
 		case s.toBrowser <- b:
 		case <-s.done:
 			return
-		default:
-			return
 		}
 	}
-	_ = dropped
 }

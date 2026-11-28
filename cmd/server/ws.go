@@ -69,11 +69,28 @@ func wsAccept(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 	return &wsConn{conn: conn, br: brw.Reader}, nil
 }
 
+// wsMaxMessage caps one reassembled message (all fragments together) — the same
+// 8 MiB as a single frame. Without it a client could stream FIN=0 continuation
+// frames forever and grow the buffer until the server runs out of memory.
+const wsMaxMessage = 8 << 20
+
+// WebSocket close status codes (RFC 6455 §7.4.1) used when rejecting input.
+const (
+	wsCloseProtocolError = 1002
+	wsCloseTooBig        = 1009
+)
+
+var (
+	errWSMessageTooBig = errors.New("websocket message too large")
+	errWSProtocol      = errors.New("websocket protocol error")
+)
+
 // ReadMessage returns the next application (text/binary) message payload,
 // transparently answering pings and surfacing a close as io.EOF. Continuation
-// frames are reassembled.
+// frames are reassembled, bounded by wsMaxMessage in total.
 func (c *wsConn) ReadMessage() ([]byte, error) {
 	var msg []byte
+	inMsg := false // a fragmented message is open (first frame had FIN=0)
 	for {
 		fin, opcode, payload, err := c.readFrame()
 		if err != nil {
@@ -81,10 +98,21 @@ func (c *wsConn) ReadMessage() ([]byte, error) {
 		}
 		switch opcode {
 		case wsOpText, wsOpBinary, 0x0: // 0x0 = continuation
+			// A continuation needs an open message; a new data frame must not
+			// start while one is still open (RFC 6455 §5.4).
+			if (opcode == 0x0) != inMsg {
+				c.writeClose(wsCloseProtocolError)
+				return nil, errWSProtocol
+			}
+			if len(msg)+len(payload) > wsMaxMessage {
+				c.writeClose(wsCloseTooBig)
+				return nil, errWSMessageTooBig
+			}
 			msg = append(msg, payload...)
 			if fin {
 				return msg, nil
 			}
+			inMsg = true
 		case wsOpPing:
 			_ = c.writeFrame(wsOpPong, payload)
 		case wsOpPong:
@@ -180,4 +208,28 @@ func (c *wsConn) writeFrame(opcode byte, data []byte) error {
 	return err
 }
 
+// writeClose sends a close frame carrying a status code (best effort).
+func (c *wsConn) writeClose(code uint16) {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], code)
+	_ = c.writeFrame(wsOpClose, b[:])
+}
+
 func (c *wsConn) Close() error { return c.conn.Close() }
+
+// wsOriginAllowed rejects a WebSocket upgrade whose Origin is neither the panel
+// itself nor an allowed CORS origin. Handshakes are GETs, so csrfOriginMiddleware
+// never sees them; without this check any same-site page (sibling subdomain, or an
+// XSS there) could open the terminal / desktop / push sockets with the victim's
+// SameSite=Lax session cookie. Clients that send no Origin (non-browser tools)
+// pass, matching originAllowed's policy for the REST API.
+func (s *Server) wsOriginAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if s.originAllowed(r) {
+		return true
+	}
+	writeJSON(w, http.StatusForbidden, map[string]string{
+		"error": Tr(r, "auth.origin_rejected", browserOrigin(r), strings.Join(s.selfHostCandidates(r), " / ")),
+		"code":  "origin_not_allowed",
+	})
+	return false
+}

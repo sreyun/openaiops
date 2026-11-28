@@ -627,9 +627,11 @@ async function toggleForwardGroup(btn, gid, enable) {
         method: "PUT", headers: { "Content-Type": "application/json" }, credentials: "include",
         body: JSON.stringify({ enabled: enable })
       });
-      if (!res.ok) { toast(I18N.t("toast.toggle_failed"), "err"); return; }
       const j = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(j.error || I18N.t("toast.toggle_failed"), "err"); loadForwards(); return; }
       toast((enable ? "已启用整组 " : "已停用整组 ") + (j.toggled || 0) + " 条", "ok");
+      // 部分规则被白名单闸门拒绝（非本机监听地址没有源 IP 白名单）：把服务端原因提示出来。
+      if (Array.isArray(j.rejected) && j.rejected.length) toast(j.rejected[0].error || I18N.t("toast.toggle_failed"), "err");
       loadForwards();
     } catch (e) { toast(I18N.t("toast.network_error2"), "err"); }
   });
@@ -795,8 +797,8 @@ async function saveForwardEdit() {
         credentials: "include",
         body: JSON.stringify({ host_id: hostID, target_port: targetPort, local_port: localPort })
       });
-      if (!res.ok) { toast(I18N.t("toast.edit_failed"), "err"); return; }
       const j = await res.json().catch(() => ({}));
+      if (!res.ok) { toast(j.error || I18N.t("toast.edit_failed"), "err"); return; }
       toast("已编辑整组 " + (j.edited || 0) + " 条转发", "ok");
       closeForwardEditModal();
       loadForwards();

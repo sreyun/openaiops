@@ -197,6 +197,9 @@ document.addEventListener("focusin", () => {
 let TERM_AUTH_VERIFIED = false;    // 当前会话是否已验证终端密码
 let TERM_AUTH_CHECKING = false;    // 是否正在执行认证流程
 let TERM_AUTH_PENDING = null;      // 待处理的终端打开请求 {id, name}
+// 通过二次验证后要继续的"回放"动作（终端回放 / 桌面录像回放都要求终端二次验证）。
+const TERM_PENDING_TERM_REPLAY = "term_replay";
+const TERM_PENDING_DESK_REPLAY = "desk_replay";
 
 function openTerminal(id, name, opts) {
   opts = opts || {};
@@ -457,6 +460,8 @@ function proceedToTerminal() {
   TERM_AUTH_PENDING = null;
   const { id, name, action } = pending;
   if (action === "desktop") doOpenDesktop(id, name);
+  else if (action === TERM_PENDING_DESK_REPLAY) playDeskReplay(id);
+  else if (action === TERM_PENDING_TERM_REPLAY) openTerminalReplay(id, name);
   else doOpenTerminal(id, name, pending);
 }
 
@@ -1310,8 +1315,16 @@ let REPLAY = null; // {frames, idx, vt, timer, playing, speed}
 
 function openTerminalReplay(sessionId, hostname) {
   fetch(`${API}/terminal/sessions/${encodeURIComponent(sessionId)}/replay`)
-    .then(r => r.json())
-    .then(data => {
+    .then(r => r.json().catch(() => ({})).then(data => ({ status: r.status, data })))
+    .then(({ status, data }) => {
+      // 回放需要终端二次验证：弹出验证窗口，通过后自动重新打开这次回放。
+      if (status === 403 && data.code === "terminal_verify_required") {
+        if (TERM_AUTH_CHECKING) return;
+        TERM_AUTH_PENDING = { id: sessionId, name: hostname, action: TERM_PENDING_TERM_REPLAY };
+        TERM_AUTH_VERIFIED = false;
+        checkTerminalAccess();
+        return;
+      }
       // Replay OUTPUT frames (shell output) + RESIZE frames (terminal dimension changes).
       // INPUT frames are excluded: the shell output already contains the command echo.
       const frames = (data.frames || []).filter(f => f.type === "output" || f.type === "resize");

@@ -2053,6 +2053,34 @@ func (cs *ConfigStore) ToggleForwardRule(id string, enabled bool) error {
 	return cs.save()
 }
 
+// UpdateForwardRules replaces several persisted forward rules (matched by ID,
+// keeping each stored CreatedAt) with a single save. IDs not found are ignored,
+// so a rule deleted concurrently is never resurrected.
+func (cs *ConfigStore) UpdateForwardRules(updated []PersistedForwardRule) error {
+	if len(updated) == 0 {
+		return nil
+	}
+	byID := make(map[string]PersistedForwardRule, len(updated))
+	for _, u := range updated {
+		byID[u.ID] = u
+	}
+	cs.mu.Lock()
+	found := false
+	for i, r := range cs.cfg.ForwardRules {
+		if u, ok := byID[r.ID]; ok {
+			u.ID = r.ID
+			u.CreatedAt = r.CreatedAt
+			cs.cfg.ForwardRules[i] = u
+			found = true
+		}
+	}
+	cs.mu.Unlock()
+	if !found {
+		return fmt.Errorf("forward rule not found")
+	}
+	return cs.save()
+}
+
 func (cs *ConfigStore) UpdateForwardRule(id string, updated PersistedForwardRule) error {
 	cs.mu.Lock()
 	found := false

@@ -36,6 +36,9 @@ func (s *Server) handlePushWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, Tr(r, "auth.unauthorized"), http.StatusUnauthorized)
 		return
 	}
+	if !s.wsOriginAllowed(w, r) {
+		return
+	}
 	ws, err := wsAccept(w, r)
 	if err != nil {
 		return
