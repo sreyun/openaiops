@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"io"
 	"testing"
+	"time"
 )
 
 type failingAdvInput struct{ recInput }
@@ -103,5 +105,27 @@ func TestZmodemBinaryFramesToSpec(t *testing.T) {
 	bad[len(bad)-1] ^= 0x01
 	if _, _, err := parseZmFrame(bad); err == nil {
 		t.Fatal("corrupt subpacket CRC accepted")
+	}
+}
+
+// r1-11: a silent stream is closed after the idle interval; data resets it.
+func TestDeadlineReaderIdleTimeout(t *testing.T) {
+	pr, pw := io.Pipe()
+	d := newDeadlineReader(pr, 150*time.Millisecond)
+	defer d.Close()
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		_, _ = pw.Write([]byte("x")) // keeps it alive past the first window
+	}()
+	buf := make([]byte, 8)
+	if n, err := d.Read(buf); n != 1 || err != nil {
+		t.Fatalf("first read: %d %v", n, err)
+	}
+	start := time.Now()
+	if _, err := d.Read(buf); err == nil {
+		t.Fatal("idle stream never timed out")
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("timeout took %s", el)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -112,34 +113,44 @@ func (b *backoffTimer) reset() {
 // half-open connections (e.g. NAT silent drops). Every heartbeatInterval the
 // deadline is refreshed; if no data arrives within the window, Read returns
 // a timeout error, allowing the caller to close the stale connection.
+//
+// An http.Response body is never a net.Conn, so the old SetReadDeadline path
+// never armed and a silently dead stream blocked Read forever. A watchdog timer,
+// reset whenever data arrives, closes the body after interval of silence; the
+// blocked Read then returns an error.
 type deadlineReader struct {
-	conn     net.Conn // underlying connection for SetReadDeadline (may be nil)
 	body     io.ReadCloser
 	interval time.Duration
+	timer    *time.Timer
+	expired  atomic.Bool
 }
 
 func newDeadlineReader(body io.ReadCloser, interval time.Duration) *deadlineReader {
-	// Try to extract net.Conn from the response body for deadline support
-	type connAccessor interface {
-		SetReadDeadline(time.Time) error
+	d := &deadlineReader{body: body, interval: interval}
+	if interval > 0 {
+		d.timer = time.AfterFunc(interval, func() {
+			d.expired.Store(true)
+			_ = body.Close()
+		})
 	}
-	var conn net.Conn
-	if ca, ok := body.(connAccessor); ok {
-		if c, ok := ca.(net.Conn); ok {
-			conn = c
-		}
-	}
-	return &deadlineReader{conn: conn, body: body, interval: interval}
+	return d
 }
 
 func (d *deadlineReader) Read(p []byte) (int, error) {
-	if d.conn != nil {
-		_ = d.conn.SetReadDeadline(time.Now().Add(d.interval))
+	n, err := d.body.Read(p)
+	if n > 0 && d.timer != nil {
+		d.timer.Reset(d.interval)
 	}
-	return d.body.Read(p)
+	if err != nil && d.expired.Load() {
+		err = fmt.Errorf("stream idle for %s: %w", d.interval, err)
+	}
+	return n, err
 }
 
 func (d *deadlineReader) Close() error {
+	if d.timer != nil {
+		d.timer.Stop()
+	}
 	return d.body.Close()
 }
 

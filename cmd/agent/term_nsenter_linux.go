@@ -3,12 +3,15 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // linuxInteractiveShellInvocation returns how to spawn an interactive shell that
@@ -44,11 +47,34 @@ func linuxInteractiveShellInvocation(sh string, shArgs []string, dir string) (na
 		}
 	}
 	_ = dir // caller may pass sandbox cwd; ignore for nsenter --wd
+	// nsenter starting is not the same as nsenter working: without CAP_SYS_ADMIN
+	// (user-ns containers, seccomp, NoNewPrivileges) setns fails at runtime, the
+	// shell never appears and the terminal closed at once instead of falling back
+	// to a plain shell. Probe once per wd and remember the answer.
+	if !nsenterWorks(nsenter, wd) {
+		slog.Warn("nsenter 无法进入宿主机命名空间，远程终端使用普通 shell", "wd", wd)
+		return sh, shArgs, false
+	}
 	args = append(args, "--wd="+wd)
 	args = append(args, "--", sh)
 	args = append(args, shArgs...)
 	slog.Info("远程终端经 nsenter 进入宿主机挂载命名空间", "shell", sh, "wd", wd)
 	return nsenter, args, true
+}
+
+var nsenterProbe sync.Map // wd -> bool
+
+// nsenterWorks runs "nsenter ... -- true" once per wd (3s budget).
+func nsenterWorks(nsenter, wd string) bool {
+	if v, ok := nsenterProbe.Load(wd); ok {
+		return v.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := exec.CommandContext(ctx, nsenter, "-t", "1", "-m", "-u", "-i", "-n", "--wd="+wd, "--", "true").Run()
+	ok := err == nil
+	nsenterProbe.Store(wd, ok)
+	return ok
 }
 
 // linuxInteractiveShellInvocationPlain is the non-nsenter fallback when nsenter
