@@ -258,8 +258,11 @@
     const targetTokens = mode === "target"
       ? (opts.targetTokens instanceof Set ? opts.targetTokens : parseTargetTokens(opts.targetValue))
       : new Set();
+    // O(selected + hosts): the old filtered.some() per selected id was
+    // O(selected × hosts) on every keystroke and every hosts refresh.
+    const visibleIds = mode === "multi" ? new Set(filtered.map(h => h.id)) : null;
     const selN = mode === "multi"
-      ? [...selected].filter(id => filtered.some(h => h.id === id)).length
+      ? [...selected].filter(id => visibleIds.has(id)).length
       : (mode === "target"
         ? Math.max(0, [...targetTokens].filter(x => x && x !== "all").length)
         : (opts.targetValue && opts.targetValue !== "all" ? 1 : 0));

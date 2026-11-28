@@ -54,12 +54,16 @@ async function dupCleanup(onDone) {
     + "\n\n" + dupLines() + "\n\n" + dupT("hardware.dup_confirm2", "该操作不可撤销，确定继续？");
   if (!confirm(msg)) return;
   try {
-    const r = await fetch(`${API}/hosts/duplicates/cleanup`, {
+    const resp = await fetch(`${API}/hosts/duplicates/cleanup`, {
       method: "POST", credentials: "same-origin",
-    }).then(r => r.json());
+    });
+    const r = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(r.error || ("HTTP " + resp.status)); // a refusal is not a cleanup
     toast(`${dupT("hardware.dup_cleaned", "已清理重复主机记录")} ${r.count || 0}`, "ok");
     window._cachedHosts = null; // 主机列表已变，强制重新拉取
-    if (onDone) onDone();
+    // Re-check, so the banner disappears after a successful cleanup.
+    if (typeof loadDuplicates === "function") loadDuplicates(onDone);
+    else if (onDone) onDone();
   } catch (e) {
     toast(dupT("hardware.dup_clean_failed", "清理失败") + "：" + e.message, "err");
   }

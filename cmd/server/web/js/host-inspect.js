@@ -13,6 +13,9 @@ let INSP_SELECTED = new Set(); // preserve checkbox selection across re-renders
 let INSP_PICK_COLLAPSED = new Set();
 
 function inspT(k, fb) { return (window.I18N && I18N.t) ? I18N.t(k, fb) : fb; }
+// inspNum renders an agent-reported metric: numbers only (the report body comes
+// from the agent and must never reach innerHTML as markup).
+function inspNum(v, dflt) { return (typeof v === "number" && isFinite(v)) ? String(v) : (dflt === undefined ? "—" : String(dflt)); }
 
 function switchAutoTab(tab) {
   document.querySelectorAll("#autoTabs .chip-btn").forEach(b => b.classList.toggle("active", b.dataset.autotab === tab));
@@ -152,10 +155,12 @@ function renderInspHostPicker() {
       renderInspHostPicker();
     },
     onSearch: (q) => {
+      // Debounced: the whole tree used to be rebuilt on every keystroke.
       inspCaptureSelection();
       INSP_HOST_Q = q || "";
       INSP_FOCUS_SEARCH = true;
-      renderInspHostPicker();
+      clearTimeout(window._inspSearchT);
+      window._inspSearchT = setTimeout(renderInspHostPicker, 150);
     },
     onQuick: (act) => {
       inspCaptureSelection();
@@ -202,12 +207,30 @@ function renderInspHostPicker() {
   }
 }
 
-// Global refresh / other pages update host cache → keep inspect picker live.
+// Global refresh / other pages update host cache → keep inspect picker live,
+// but only re-render when the roster / online state actually changed (every
+// /hosts poll fires this event), keeping the tree's scroll position.
+let _inspPickerSig = "";
+function inspHostsSig() {
+  const hs = Array.isArray(window._cachedHosts) ? window._cachedHosts : (typeof LAST_HOSTS !== "undefined" && Array.isArray(LAST_HOSTS) ? LAST_HOSTS : []);
+  return hs.map(h => (h && h.id) + ":" + (h && h.online ? 1 : 0) + ":" + ((h && h.folder_id) || "")).join(",");
+}
+function inspRerenderKeepScroll() {
+  const tree = document.querySelector("#inspHostPicker .hs-pick-tree") || document.querySelector(".hs-pick-tree");
+  const top = tree ? tree.scrollTop : 0;
+  renderInspHostPicker();
+  const t2 = document.querySelector("#inspHostPicker .hs-pick-tree") || document.querySelector(".hs-pick-tree");
+  if (t2) t2.scrollTop = top;
+}
 document.addEventListener("aiops:hosts-updated", () => {
   if (!inspPanelActive()) return;
+  const wasPending = INSP_HOSTS_LOADING || !!INSP_HOSTS_ERR;
   INSP_HOSTS_LOADING = false;
   INSP_HOSTS_ERR = "";
-  renderInspHostPicker();
+  const sig = inspHostsSig();
+  if (!wasPending && sig === _inspPickerSig) return;
+  _inspPickerSig = sig;
+  inspRerenderKeepScroll();
 });
 document.addEventListener("aiops:host-trees-refresh", () => {
   if (!inspPanelActive()) return;
@@ -258,7 +281,20 @@ function startInspPoll(id) {
   INSP_POLL = setInterval(async () => {
     try {
       // compact=1：轮询不含完整 report，避免多机每 2s 拉数十 MB。
-      const b = await fetch(`${API}/host-inspect/${encodeURIComponent(id)}?compact=1`).then(r => r.json());
+      const r = await fetch(`${API}/host-inspect/${encodeURIComponent(id)}?compact=1`);
+      if (r.status === 404) {
+        // The job is gone (server restart / pruned): stop instead of polling
+        // forever and pushing the error body into the batch list.
+        stopInspPoll();
+        const gone = INSP_BATCHES.find(x => x.id === id);
+        if (gone && gone.status !== "done") gone.status = "done";
+        renderInspBatches();
+        if (typeof toast === "function") toast(inspT("insp.job_lost", "巡检任务已不存在（服务端可能已重启）"), "err");
+        return;
+      }
+      if (!r.ok) return; // transient
+      const b = await r.json();
+      if (!b || b.id !== id) return;
       const sig = inspBatchProgressSig(b);
       const idx = INSP_BATCHES.findIndex(x => x.id === id);
       if (idx >= 0) INSP_BATCHES[idx] = inspMergeBatch(INSP_BATCHES[idx], b); else INSP_BATCHES.unshift(b);
@@ -490,7 +526,7 @@ function renderInspBatches() {
       const active = INSP_VIEW_MODE === "host" && INSP_VIEW_ITEM && INSP_VIEW_ITEM.batchId === b.id && INSP_VIEW_ITEM.hostId === it.host_id ? "active" : "";
       return `<button type="button" class="insp-item ${it.status} ${active}" data-batch="${esc(b.id)}" data-host="${esc(it.host_id)}">
         <span class="insp-item-name">${esc(it.hostname)}</span>
-        <span class="insp-badge ${it.status}">${inspStatusLabel(it.status)}</span>
+        <span class="insp-badge ${esc(it.status)}">${esc(inspStatusLabel(it.status))}</span>
         ${it.critical ? `<span class="insp-badge crit">${it.critical}</span>` : ""}
         ${it.warnings ? `<span class="insp-badge warn">${it.warnings}</span>` : ""}
       </button>`;
@@ -542,10 +578,13 @@ function renderInspBatches() {
       const bid = btn.getAttribute("data-insp-export-batch");
       let batch = INSP_BATCHES.find(x => x.id === bid);
       if (!batch) return;
+      // Open the print window inside the click (before any await): opened after
+      // the fetch it is a pop-up the browser blocks.
+      const pw = window.open("", "_blank");
       try {
         batch = await inspFetchFullBatch(bid);
       } catch (_) {}
-      inspExportBatch(batch, "pdf");
+      inspExportBatch(batch, "pdf", pw);
     });
   });
   list.querySelectorAll("[data-insp-ai-fleet]").forEach(btn => {
@@ -664,9 +703,10 @@ function showInspFleetSummary(batch) {
   const expBtn = view.querySelector("#inspExportFleetBtn");
   if (expBtn) expBtn.onclick = async () => {
     const fmt = ($("inspExportFleetFmt") || {}).value || "pdf";
+    const pw = fmt === "pdf" ? window.open("", "_blank") : null; // before the await (pop-up blocker)
     let full = batch;
     try { full = await inspFetchFullBatch(batch.id); } catch (_) {}
-    inspExportBatch(full, fmt);
+    inspExportBatch(full, fmt, pw);
   };
   const fleetFixBtn = view.querySelector("#inspAIFleetFixBtn");
   if (fleetFixBtn) fleetFixBtn.onclick = () => openInspectRemediation(inspectFleetContext(batch));
@@ -684,7 +724,7 @@ function showInspReport(batch, item) {
   if (!item.report) {
     view.style.display = "";
     view.innerHTML = `<div class="insp-report-head"><h3>${esc(item.hostname)}</h3>
-      <span class="insp-badge ${item.status}">${inspStatusLabel(item.status)}</span></div>
+      <span class="insp-badge ${esc(item.status)}">${esc(inspStatusLabel(item.status))}</span></div>
       <div class="hint">${esc(item.error || inspT("inspect.waiting_report", "报告生成中…"))}</div>`;
     return;
   }
@@ -701,7 +741,7 @@ function showInspReport(batch, item) {
   const recommend = (rep.sections || []).find(s => s.id === "recommend");
   const otherSecs = (rep.sections || []).filter(s => s.id !== "recommend");
   const findings = (rep.findings || []).map(f =>
-    `<li class="insp-finding ${f.level}"><b>${esc(f.level)}</b> ${esc(f.message)}</li>`
+    `<li class="insp-finding ${esc(f.level)}"><b>${esc(f.level)}</b> ${esc(f.message)}</li>`
   ).join("") || `<li class="hint">${inspT("inspect.no_findings", "无告警项")}</li>`;
 
   const toc = otherSecs.map(sec =>
@@ -721,9 +761,9 @@ function showInspReport(batch, item) {
         <div class="hint">${esc(h.os || "")} · ${esc(h.os_family || "")} · ${esc(h.ip || item.ip || "")} · ${esc(h.kernel || "")}${h.fqdn ? " · " + esc(h.fqdn) : ""} · v${esc(rep.version || "")}</div>
       </div>
       <div class="insp-report-result">
-        <span class="insp-badge ${item.status}">${inspStatusLabel(item.status)}</span>
-        <span>${inspT("inspect.warnings", "警告")} ${res.warnings || 0}</span>
-        <span>${inspT("inspect.critical", "严重")} ${res.critical || 0}</span>
+        <span class="insp-badge ${esc(item.status)}">${esc(inspStatusLabel(item.status))}</span>
+        <span>${inspT("inspect.warnings", "警告")} ${inspNum(res.warnings, 0)}</span>
+        <span>${inspT("inspect.critical", "严重")} ${inspNum(res.critical, 0)}</span>
         <span class="hint">${esc(rep.timestamp || "")}${rep.elapsed_seconds != null ? " · " + Number(rep.elapsed_seconds).toFixed(1) + "s" : ""}</span>
         <div class="insp-export-wrap">
           <button type="button" class="btn sm" id="inspExportHostBtn">${esc(inspT("inspect.export", "导出报告"))}</button>
@@ -734,19 +774,19 @@ function showInspReport(batch, item) {
       </div>
     </div>
     <div class="insp-metrics">
-      <div><b>${m.cpu_usage_pct ?? "—"}%</b><span>CPU</span></div>
-      <div><b>${m.mem_usage_pct ?? "—"}%</b><span>MEM</span></div>
-      <div><b>${m.swap_usage_pct ?? "—"}%</b><span>SWAP</span></div>
-      <div><b>${m.load_1m ?? "—"}</b><span>Load1</span></div>
-      <div><b>${m.disk_alert_count ?? 0}</b><span>Disk⚠</span></div>
-      <div><b>${m.inode_alert_count ?? 0}</b><span>Inode⚠</span></div>
-      <div><b>${m.fd_usage_pct != null ? m.fd_usage_pct + "%" : "—"}</b><span>FD</span></div>
-      <div><b>${m.process_count ?? "—"}</b><span>Procs</span></div>
-      <div><b>${m.zombie_count ?? 0}</b><span>Zombie</span></div>
-      <div><b>${m.tcp_listen ?? "—"}</b><span>Listen</span></div>
-      <div><b>${m.oom_count ?? 0}</b><span>OOM</span></div>
-      <div><b>${m.container_count ?? 0}</b><span>Ctr</span></div>
-      <div><b>${(m.ssl_expired || 0) + (m.ssl_expiring || 0)}</b><span>SSL⚠</span></div>
+      <div><b>${inspNum(m.cpu_usage_pct)}%</b><span>CPU</span></div>
+      <div><b>${inspNum(m.mem_usage_pct)}%</b><span>MEM</span></div>
+      <div><b>${inspNum(m.swap_usage_pct)}%</b><span>SWAP</span></div>
+      <div><b>${inspNum(m.load_1m)}</b><span>Load1</span></div>
+      <div><b>${inspNum(m.disk_alert_count, 0)}</b><span>Disk⚠</span></div>
+      <div><b>${inspNum(m.inode_alert_count, 0)}</b><span>Inode⚠</span></div>
+      <div><b>${m.fd_usage_pct != null ? inspNum(m.fd_usage_pct) + "%" : "—"}</b><span>FD</span></div>
+      <div><b>${inspNum(m.process_count)}</b><span>Procs</span></div>
+      <div><b>${inspNum(m.zombie_count, 0)}</b><span>Zombie</span></div>
+      <div><b>${inspNum(m.tcp_listen)}</b><span>Listen</span></div>
+      <div><b>${inspNum(m.oom_count, 0)}</b><span>OOM</span></div>
+      <div><b>${inspNum(m.container_count, 0)}</b><span>Ctr</span></div>
+      <div><b>${inspNum((+m.ssl_expired || 0) + (+m.ssl_expiring || 0), 0)}</b><span>SSL⚠</span></div>
     </div>
     ${recHTML}
     <div class="insp-toc">${toc}</div>
@@ -763,11 +803,12 @@ function showInspReport(batch, item) {
   const aiBtn = view.querySelector("#inspAIAnalyzeBtn");
   if (aiBtn) aiBtn.onclick = () => openInspectAIAssist(batch, item, rep);
   const fixBtn = view.querySelector("#inspAIFixBtn");
-  if (fixBtn) fixBtn.onclick = () => openInspectRemediation(inspectHostContext(batch, item, rep));
+  // inspectHostContext returns {ctx, hostName}; the remediation API takes the text.
+  if (fixBtn) fixBtn.onclick = () => openInspectRemediation(inspectHostContext(batch, item, rep).ctx);
   const expBtn = view.querySelector("#inspExportHostBtn");
   if (expBtn) expBtn.onclick = () => {
     const fmt = ($("inspExportHostFmt") || {}).value || "excel";
-    inspExportHost(batch, item, fmt);
+    inspExportHost(batch, item, fmt, fmt === "pdf" ? window.open("", "_blank") : null);
   };
   view.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
@@ -913,20 +954,29 @@ function inspBuildBatchModel(batch) {
   };
 }
 
-async function inspExportHost(batch, item, fmt) {
+// printWindow (optional) is a window opened synchronously in the click handler,
+// used for PDF so the browser does not block it as a pop-up. exportModel returns
+// false when no window could be opened; that is reported instead of "exported".
+async function inspExportHost(batch, item, fmt, printWindow) {
   if (typeof exportModel !== "function") { toast("导出组件未就绪", "err"); return; }
   try {
-    await exportModel(inspBuildHostModel(batch, item), fmt || "excel", "主机巡检_" + (item.hostname || item.host_id));
+    const model = inspBuildHostModel(batch, item);
+    if (printWindow) model._printWindow = printWindow;
+    const ok = await exportModel(model, fmt || "excel", "主机巡检_" + (item.hostname || item.host_id));
+    if (ok === false) { toast(inspT("assist.popup_blocked", "浏览器拦截了导出窗口，请允许弹窗后重试"), "err"); return; }
     toast(inspT("toast.exported", "已导出"), "ok");
-  } catch (e) { toast(String(e.message || e), "err"); }
+  } catch (e) { if (printWindow) try { printWindow.close(); } catch (_) {} toast(String(e.message || e), "err"); }
 }
 
-async function inspExportBatch(batch, fmt) {
+async function inspExportBatch(batch, fmt, printWindow) {
   if (typeof exportModel !== "function") { toast("导出组件未就绪", "err"); return; }
   try {
-    await exportModel(inspBuildBatchModel(batch), fmt || "pdf", "巡检汇总_" + (batch.id || "batch"));
+    const model = inspBuildBatchModel(batch);
+    if (printWindow) model._printWindow = printWindow;
+    const ok = await exportModel(model, fmt || "pdf", "巡检汇总_" + (batch.id || "batch"));
+    if (ok === false) { toast(inspT("assist.popup_blocked", "浏览器拦截了导出窗口，请允许弹窗后重试"), "err"); return; }
     toast(inspT("toast.exported", "已导出"), "ok");
-  } catch (e) { toast(String(e.message || e), "err"); }
+  } catch (e) { if (printWindow) try { printWindow.close(); } catch (_) {} toast(String(e.message || e), "err"); }
 }
 
 /**
@@ -963,7 +1013,7 @@ function inspectHostContext(batch, item, rep) {
     `IP：${h.ip || item.ip || ""}`,
     `批次：${batch && batch.id ? batch.id : ""} · 状态：${item.status || ""}`,
     `结果：警告 ${res.warnings || 0} · 严重 ${res.critical || 0}`,
-    `指标：CPU ${m.cpu_usage_pct ?? "—"}% · MEM ${m.mem_usage_pct ?? "—"}% · Load1 ${m.load_1m ?? "—"} · Disk⚠ ${m.disk_alert_count ?? 0} · OOM ${m.oom_count ?? 0}`,
+    `指标：CPU ${inspNum(m.cpu_usage_pct)}% · MEM ${inspNum(m.mem_usage_pct)}% · Load1 ${inspNum(m.load_1m)} · Disk⚠ ${inspNum(m.disk_alert_count, 0)} · OOM ${inspNum(m.oom_count, 0)}`,
     "",
     "【发现问题（优先严重项）】",
     findingLines

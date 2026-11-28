@@ -236,8 +236,17 @@ function expSheetNames(titles) {
   return out;
 }
 
+// Excel refuses a cell longer than 32,767 characters and reports the whole file
+// as corrupted; truncate with a visible marker instead.
+const EXP_XLSX_CELL_MAX = 32000;
+function expCellText(val) {
+  const s = String(val == null ? "" : val);
+  if (s.length <= EXP_XLSX_CELL_MAX) return s;
+  return s.slice(0, EXP_XLSX_CELL_MAX) + "…(+" + (s.length - EXP_XLSX_CELL_MAX) + ")";
+}
 function expSheetXml(columns, rows) {
   const cell = (ci, ri, val, bold) => {
+    val = expCellText(val);
     const ref = expColRef(ci) + ri;
     // 一律按 inlineStr 写文本：若让 Excel 猜类型，"0012345" 这种序列号会被
     // 当成数字吃掉前导零，资产台账就对不上了。

@@ -140,6 +140,37 @@ async function hostBatchMoveFolder() {
   const folderId = await promptBatchFolderTarget(ids.length);
   if (folderId === null) return;
 
+  // The server takes at most 500 hosts per request (maxBatchFolderHosts):
+  // send whole-subtree selections in chunks and add the results up.
+  const CHUNK = 500;
+  if (ids.length > CHUNK) {
+    let count = 0, skipped = [];
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const part = ids.slice(i, i + CHUNK);
+      try {
+        const r = await fetch(`${API}/hosts/folder/batch`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin",
+          body: JSON.stringify({ host_ids: part, folder_id: folderId })
+        });
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          toast(I18N.t("toast.update_failed2") + "：" + (body.error || `HTTP ${r.status}`) + ` (${count}/${ids.length})`, "err");
+          refresh();
+          return;
+        }
+        count += typeof body.count === "number" ? body.count : part.length;
+        if (Array.isArray(body.skipped)) skipped = skipped.concat(body.skipped);
+      } catch (e) {
+        toast(I18N.t("toast.update_failed") + e + ` (${count}/${ids.length})`, "err");
+        refresh();
+        return;
+      }
+    }
+    toast(I18N.t("toast.updated", "已更新") + ` ${count}` + (skipped.length ? ` · ${skipped.length} skipped` : ""), "ok");
+    HOST_SELECTED.clear();
+    refresh();
+    return;
+  }
   let data = null;
   try {
     const r = await fetch(`${API}/hosts/folder/batch`, {
@@ -1506,7 +1537,23 @@ function renderHosts(hosts) {
     + "|sel:" + (HOST_SELECT_MODE ? "1" : "0") + ":" + HOST_SELECTED.size
     + "|grp:" + folderSig;
   if (LAST_RENDER_KEY === newKey && Object.keys(HOST_DOM_CACHE).length > 0) {
-    pageHosts.forEach(h => updateHostCard(h));
+    // Same page layout: re-render exactly the hosts whose data changed.
+    // updateHostCard only patched online state and the CPU / memory / disk
+    // numbers, and list rows have none of its hooks — so rows never updated and
+    // cards kept stale GPU / per-disk / agent / status details.
+    pageHosts.forEach(h => {
+      const c = HOST_DOM_CACHE[h.id];
+      if (!c || !c.element || !c.element.isConnected) return;
+      let sig;
+      try { sig = JSON.stringify(h); } catch (_) { sig = String(Math.random()); }
+      if (c.sig === sig) return;
+      const tmp = document.createElement("div");
+      tmp.innerHTML = render(h);
+      const el = tmp.firstElementChild;
+      if (el) { c.element.replaceWith(el); c.element = el; }
+      c.sig = sig;
+      c.data = h;
+    });
     renderPager(pages, shown.length);
     renderHostTree();
     return;
@@ -1673,18 +1720,27 @@ let DETAIL_SHARED_FC = null; // shared enrich result for current load
 // 为什么值得多一次请求：一条曲线告诉你"现在是 78%"，只有把 80/90 的线画在同一张图上，
 // 它才同时回答了"离触发还有多远"。否则读表的人得记住阈值页面里的数字，或者干脆等告警
 // 自己响——那就不是趋势图该有的用法。
+// Cached for 5 minutes after a SUCCESSFUL load. It used to be marked "tried"
+// before the request, so one aborted (navigated away) or failed fetch disabled
+// threshold lines for the rest of the session. The shared request does not take
+// a per-chart abort signal for the same reason.
 let DETAIL_THRESHOLDS = null;
-let DETAIL_THRESHOLDS_TRIED = false;
-async function loadDetailThresholds(signal) {
-  if (DETAIL_THRESHOLDS_TRIED) return DETAIL_THRESHOLDS;
-  DETAIL_THRESHOLDS_TRIED = true;
-  try {
-    const r = await fetch(`${API}/config`, signal ? { credentials: "same-origin", signal } : { credentials: "same-origin" });
-    if (!r.ok) return DETAIL_THRESHOLDS;
-    const cfg = await r.json();
-    DETAIL_THRESHOLDS = (cfg && cfg.thresholds) || null;
-  } catch (_) { /* 阈值线是锦上添花，拿不到就不画 */ }
-  return DETAIL_THRESHOLDS;
+let DETAIL_THRESHOLDS_AT = 0;
+let DETAIL_THRESHOLDS_PENDING = null;
+async function loadDetailThresholds(_signal) {
+  if (DETAIL_THRESHOLDS_AT && Date.now() - DETAIL_THRESHOLDS_AT < 5 * 60 * 1000) return DETAIL_THRESHOLDS;
+  if (DETAIL_THRESHOLDS_PENDING) return DETAIL_THRESHOLDS_PENDING;
+  DETAIL_THRESHOLDS_PENDING = (async () => {
+    try {
+      const r = await fetch(`${API}/config`, { credentials: "same-origin" });
+      if (!r.ok) return DETAIL_THRESHOLDS;
+      const cfg = await r.json();
+      DETAIL_THRESHOLDS = (cfg && cfg.thresholds) || null;
+      DETAIL_THRESHOLDS_AT = Date.now();
+    } catch (_) { /* 阈值线是锦上添花，拿不到就不画（下次再试） */ }
+    return DETAIL_THRESHOLDS;
+  })();
+  try { return await DETAIL_THRESHOLDS_PENDING; } finally { DETAIL_THRESHOLDS_PENDING = null; }
 }
 
 // 统一的时间跨度控件渲染函数（主机图表和监控图表共用）

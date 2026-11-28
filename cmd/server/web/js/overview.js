@@ -169,7 +169,10 @@ const ALERT_TYPES = [
  * （如“已持续 3 分钟”）由 refreshAlertRowTimes() 单独更新 textContent
  */
 const DIFF_GRACE_MS = 5000; // 延迟移除宽限期：5 秒（覆盖 2 个 3 秒轮询周期）
-function diffUpdateList(container, items, rowFn, keyFn, emptyHTML) {
+// sigFn (optional) returns a row's mutable content signature: a matched row whose
+// signature changed is re-rendered (ack / silence / level / message updates used
+// to stay invisible because matched rows were only reused).
+function diffUpdateList(container, items, rowFn, keyFn, emptyHTML, sigFn) {
   if (!container) return;
   const now = Date.now();
   // 1. 清理已过期的 leaving 行
@@ -189,13 +192,15 @@ function diffUpdateList(container, items, rowFn, keyFn, emptyHTML) {
     return;
   }
   // 3. 签名检查：数据未变则完全跳过 DOM 操作
-  const sig = items.map(keyFn).join("\n");
+  const rowSig = it => keyFn(it) + (sigFn ? "#" + sigFn(it) : "");
+  const sig = items.map(rowSig).join("\n");
   if (container.dataset.sig === sig) return;
   container.dataset.sig = sig;
   // 4. 首次渲染或容器为空（无 data-key 行且无 leaving 行）
   const existing = container.querySelectorAll("[data-key]");
   if (!existing.length) {
     container.innerHTML = items.map(rowFn).join("");
+    if (sigFn) container.querySelectorAll("[data-key]").forEach((el, i) => { if (items[i]) el.dataset.csig = sigFn(items[i]); });
     return;
   }
   // 5. 差量更新：按 key 匹配复用 DOM 节点
@@ -216,16 +221,25 @@ function diffUpdateList(container, items, rowFn, keyFn, emptyHTML) {
   for (let i = items.length - 1; i >= 0; i--) {
     const key = newKeys[i];
     let el = oldMap[key];
+    if (el && sigFn && el.dataset.csig !== sigFn(items[i])) {
+      // 内容变了（确认/静默/级别/文案）：原地重画这一行
+      const fresh = document.createElement("div");
+      fresh.innerHTML = rowFn(items[i]).trim();
+      const nel = fresh.firstChild;
+      if (nel) { el.replaceWith(nel); el = nel; }
+    }
     if (el) {
-      // 匹配行：取消任何待移除状态，不做 innerHTML 替换
+      // 匹配行：取消任何待移除状态
       el.classList.remove("row-leaving", "row-enter");
       delete el.dataset.leavingAt;
+      if (sigFn) el.dataset.csig = sigFn(items[i]);
     } else {
       // 新行：创建并插入到正确位置
       el = document.createElement("div");
       el.innerHTML = rowFn(items[i]).trim();
       el = el.firstChild;
       el.classList.add("row-enter");
+      if (sigFn) el.dataset.csig = sigFn(items[i]);
     }
     // 确保 DOM 顺序与数据顺序一致
     if (refNode && el.nextSibling !== refNode) {
@@ -259,8 +273,11 @@ function renderAlerts(alerts) {
     const type = a.type || "";
     const scope = a.scope || "";
     const id = a.host_id || "";
+    // Live and resolved-history records of the same alert must not share a key
+    // (the resolved row was matched to the firing row and never shown).
+    const kind = a.status === "resolved" ? "r:" + (a.timestamp || a.since || "") : "live";
     if (type || scope || id) {
-      return `${type}|${scope}|${a.hostname}|${id}`;
+      return `${kind}|${type}|${scope}|${id || a.hostname}`;
     }
     // Fallback: 仅当 type/scope/host_id 均缺失时使用 message（不应发生）
     return `${a.hostname}|${a.message}|${a.level}`;
@@ -312,12 +329,13 @@ function renderAlerts(alerts) {
   ALERT_PAGE = clampPageNo(ALERT_PAGE, filtered.length, ALERT_PAGE_SIZE);
   const alertPages = Math.max(1, Math.ceil(filtered.length / ALERT_PAGE_SIZE));
   const pageAlerts = filtered.slice((ALERT_PAGE - 1) * ALERT_PAGE_SIZE, ALERT_PAGE * ALERT_PAGE_SIZE);
-  diffUpdateList($("alerts"), pageAlerts, row, alertKey, n ? filterEmpty : empty);
+  const alertSig = a => `${a.status || ""}|${a.level || ""}|${a.message || ""}|${a.group || ""}|${a.ip || ""}`;
+  diffUpdateList($("alerts"), pageAlerts, row, alertKey, n ? filterEmpty : empty, alertSig);
   refreshAlertRowTimes($("alerts"), now);
   const alertsPager = $("alertsPager");
   if (alertsPager) alertsPager.innerHTML = filtered.length ? pagerHTML(ALERT_PAGE, alertPages, filtered.length, I18N.t("section.pager_items", "条")) : "";
   // 概览页告警列表：差量更新，避免全量 innerHTML 重建导致闪烁
-  diffUpdateList($("ovAlerts"), alerts.slice(0, 6), row, alertKey, empty);
+  diffUpdateList($("ovAlerts"), alerts.slice(0, 6), row, alertKey, empty, alertSig);
   // 轻量级更新“已持续”相对时间文本（仅 textContent，不重建 DOM）
   refreshAlertRowTimes($("ovAlerts"), now);
 }
@@ -330,12 +348,17 @@ function renderTop(hosts) {
   const live = hosts.filter(h => h.latest && h.online);
 
   if (!live.length) {
-    if (_topPanelsSig !== "empty") {
-      _topPanelsSig = "empty";
+    // Probe panels do not depend on online hosts: keep rendering them under
+    // the empty-hosts message (they used to disappear with the hosts).
+    let probes = "";
+    try { probes = typeof checkTopPanels === "function" ? (checkTopPanels() || "") : ""; } catch (_) { probes = ""; }
+    const emptySig = "empty|" + probes.length + "|" + probes.slice(0, 2000);
+    if (_topPanelsSig !== emptySig) {
+      _topPanelsSig = emptySig;
       el.innerHTML = `<div class="top-empty">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/></svg>
       <span>${I18N.t("empty.no_online_hosts")}</span>
-    </div>`;
+    </div>` + probes;
     }
     return;
   }
@@ -372,7 +395,9 @@ function renderTop(hosts) {
 
   // Signature: panel keys + top-N hostId:roundedValue — skip DOM when unchanged.
   const checksSig = (typeof LAST_CHECKS !== "undefined" && Array.isArray(LAST_CHECKS))
-    ? LAST_CHECKS.filter(c => !c.builtin).map(c => `${c.id}:${c.last_ok}:${c.last_latency_ms||0}`).join("|")
+    // check_api emits ok / checked_at / latency_ms (there are no last_* fields):
+    // the old signature never changed, so the probe panels froze.
+    ? LAST_CHECKS.filter(c => !c.builtin).map(c => `${c.id}:${c.ok}:${c.checked_at || 0}:${Math.round(c.latency_ms || 0)}`).join("|")
     : "";
   const dataSig = panels.map(panel => {
     const source = panel.dataSource || live;
@@ -537,11 +562,9 @@ function exportLogsCSV() {
     e.username || "", e.actor || "", e.ip || "", formatLogHost(e), redactLogMessage(e.message || "")
   ]));
   const blob = new Blob([EXP_CSV_BOM + csv], { type: "text/csv;charset=utf-8" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `AIOps-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.csv`;
-  a.click();
-  URL.revokeObjectURL(a.href);
+  // expDownload attaches the anchor and revokes the URL later: revoking right
+  // after click() on a detached anchor makes the download fail in some browsers.
+  expDownload(blob, `AIOps-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.csv`);
   toast(`${I18N.t("toast.exported")} ${rows.length} ${I18N.t("time.records")}${I18N.t("ui.log")}`, "ok");
 }
 
@@ -595,22 +618,45 @@ function formatLogHost(e) {
   return I18N.t("ui.unknown_host", "未知主机");
 }
 
+// Host-id → label map for log redaction, rebuilt only when the roster changes
+// (it used to re-sort every host for every log row).
+let _logRedactCache = { key: "", map: null };
+function logRedactMap() {
+  const hosts = (typeof LAST_HOSTS !== "undefined" && Array.isArray(LAST_HOSTS) && LAST_HOSTS.length) ? LAST_HOSTS
+    : ((typeof window !== "undefined" && Array.isArray(window._cachedHosts)) ? window._cachedHosts : []);
+  const key = (window._hostRosterSig || "") + "|" + hosts.length;
+  if (_logRedactCache.map && _logRedactCache.key === key) return _logRedactCache.map;
+  const map = new Map();
+  hosts.forEach(h => {
+    if (!h || !h.id) return;
+    const lab = (typeof hostDisplayTitle === "function") ? hostDisplayTitle(h)
+      : ((typeof HostPicker !== "undefined" && HostPicker.hostTitle) ? HostPicker.hostTitle(h) : (h.hostname || ""));
+    if (!lab) return;
+    const id = String(h.id).toLowerCase();
+    map.set(id, lab);
+    if (!/^[0-9a-f]{8,64}$/.test(id)) (map.other = map.other || []).push([String(h.id), lab]); // UUID / legacy ids
+    if (id.length > 8 && !map.has(id.slice(0, 8))) map.set(id.slice(0, 8), lab); // shortID
+  });
+  _logRedactCache = { key, map };
+  return map;
+}
+// redactLogMessage replaces known host ids (and their 8-char short form) with the
+// host label. Unknown hex tokens are left alone unless they have the full shape
+// of a host id (32 hex with a letter: a deleted host). It used to turn every
+// 8–32 digit number — PIDs, byte counts, timestamps, hashes — into "未知主机",
+// in the table and in the CSV export.
 function redactLogMessage(msg) {
   let t = String(msg || "");
-  const hosts = (typeof HOSTS !== "undefined" && Array.isArray(HOSTS)) ? HOSTS
-    : ((typeof HOST_META !== "undefined" && Array.isArray(HOST_META)) ? HOST_META : []);
-  // Longer ids first
-  const list = hosts.filter(h => h && h.id).slice().sort((a, b) => String(b.id).length - String(a.id).length);
-  list.forEach(h => {
-    const lab = (typeof hostDisplayTitle === "function") ? hostDisplayTitle(h)
-      : ((typeof HostPicker !== "undefined" && HostPicker.hostTitle) ? HostPicker.hostTitle(h) : (h.hostname || "未知主机"));
-    if (!lab) return;
-    t = t.split(h.id).join(lab);
-    if (h.id.length >= 8) t = t.split(h.id.slice(0, 8)).join(lab);
+  const map = logRedactMap();
+  (map.other || []).forEach(([id, lab]) => { t = t.split(id).join(lab); });
+  t = t.replace(/\b[0-9a-fA-F]{8,64}\b/g, tok => {
+    const lab = map.get(tok.toLowerCase());
+    if (lab) return lab;
+    if (tok.length === 32 && /[a-fA-F]/.test(tok)) return "未知主机";
+    return tok;
   });
   t = t.replace(/\bhermes(?:\s+agent)?\b/gi, "智能运维服务");
   t = t.replace(/\bbreak-glass\b/gi, "紧急放行");
-  t = t.replace(/\b[0-9a-fA-F]{8,32}\b/g, "未知主机");
   return t;
 }
 
