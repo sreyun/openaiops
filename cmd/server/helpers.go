@@ -129,30 +129,33 @@ func sanitizeClientIP(raw string) string {
 // origins) by spoofing a header, so we use the raw connection address instead.
 //
 // Extraction priority (when TrustProxy is on):
-//  1. CF-Connecting-IP   — Cloudflare always sets this to the visitor's IP
-//  2. X-Real-IP          — commonly set by nginx (proxy_set_header X-Real-IP $remote_addr)
-//  3. X-Forwarded-For[0] — the LEFTMOST entry is the original client; each proxy
-//     appends the sender's address to the right, so in CDN→Nginx→Server the
-//     header reads "clientIP, cdnEdgeIP" and [0] = clientIP (the real public IP)
-//  4. RemoteAddr          — direct TCP connection (fallback)
+//  1. CF-Connecting-IP — ONLY with trust_cf_connecting_ip. A generic reverse
+//     proxy (the shipped nginx configs included) forwards a client-supplied
+//     CF-Connecting-IP untouched, so trusting it by default let any client
+//     choose its own address: unthrottled password spraying past the per-IP
+//     limiter, locking a victim IP out of login, forged audit origins.
+//  2. X-Real-IP — set (overwritten) by the proxy: proxy_set_header X-Real-IP $remote_addr
+//  3. X-Forwarded-For — the RIGHTMOST non-private entry. Each proxy appends the
+//     address it received the request from, so entries to the right were
+//     written by our own proxies while everything to the left is whatever the
+//     client sent. Private/loopback hops (internal proxies, the Docker bridge)
+//     are skipped; when every entry is private the leftmost one is used.
+//  4. RemoteAddr — direct TCP connection (fallback)
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxy() {
-		// 1. CF-Connecting-IP (Cloudflare — always the end-user's IP)
-		if ip := sanitizeClientIP(r.Header.Get("CF-Connecting-IP")); ip != "" {
-			return ip
+		// 1. CF-Connecting-IP (explicit opt-in: Cloudflare really fronts the panel)
+		if s.cfg.TrustCFConnectingIP() {
+			if ip := sanitizeClientIP(r.Header.Get("CF-Connecting-IP")); ip != "" {
+				return ip
+			}
 		}
 		// 2. X-Real-IP (nginx / hostproxy single-value header)
 		if ip := sanitizeClientIP(r.Header.Get("X-Real-IP")); ip != "" {
 			return ip
 		}
-		// 3. X-Forwarded-For — first (leftmost) entry is the original client.
-		if f := r.Header.Get("X-Forwarded-For"); f != "" {
-			if idx := strings.Index(f, ","); idx >= 0 {
-				f = f[:idx]
-			}
-			if ip := sanitizeClientIP(f); ip != "" {
-				return ip
-			}
+		// 3. X-Forwarded-For — rightmost entry not written by an internal hop.
+		if ip := forwardedForClientIP(r.Header.Values("X-Forwarded-For")); ip != "" {
+			return ip
 		}
 	}
 	// 4. Fallback: raw TCP connection address
@@ -166,6 +169,32 @@ func (s *Server) clientIP(r *http.Request) string {
 		return ip
 	}
 	return r.RemoteAddr
+}
+
+// forwardedForClientIP picks the client address from X-Forwarded-For header
+// values: walking right to left, the first valid address that is not
+// private/loopback/link-local (i.e. not one of our own proxy hops) wins; if
+// every entry is internal, the leftmost valid one is returned.
+func forwardedForClientIP(values []string) string {
+	var hops []string
+	for _, v := range values {
+		for _, part := range strings.Split(v, ",") {
+			if ip := sanitizeClientIP(part); ip != "" {
+				hops = append(hops, ip)
+			}
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip := net.ParseIP(hops[i])
+		if ip == nil || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			continue
+		}
+		return hops[i]
+	}
+	if len(hops) > 0 {
+		return hops[0]
+	}
+	return ""
 }
 
 // actorIP returns both the operator identity and the real client IP for audit

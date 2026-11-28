@@ -5,21 +5,6 @@ import (
 	"time"
 )
 
-// sanitizeActivityEntry replaces raw host IDs in LogEntry with display labels.
-// This prevents operators from seeing internal host IDs in the activity log.
-func (s *Server) sanitizeActivityEntry(e LogEntry, labels map[string]string) LogEntry {
-	if e.Host != "" {
-		if label, ok := labels[e.Host]; ok {
-			e.Host = label
-		}
-	}
-	// Also redact host IDs that appear in the message text
-	if e.Message != "" && len(labels) > 0 {
-		e.Message = redactUserFacingText(e.Message, labels)
-	}
-	return e
-}
-
 // collectAlerts gathers all alerts (active + resolved history) with RBAC filtering.
 // This is extracted from handleAlerts for reuse by handleAlertsSummary.
 func (s *Server) collectAlerts(r *http.Request) []Alert {
@@ -28,6 +13,7 @@ func (s *Server) collectAlerts(r *http.Request) []Alert {
 	alerts = append(alerts, EvaluateHyperV(s.hv)...)
 	alerts = append(alerts, EvaluateSNMP(s.snmp, s.cfg.Thresholds())...)
 	alerts = append(alerts, EvaluateNetFlow(s.nf, s.cfg.Thresholds())...)
+	alerts = s.cfg.decorateAlertGroups(alerts) // same group chip as the list / notifications
 	since := s.notifier.ActiveSince()
 	states := s.store.AlertStates()
 	for i := range alerts {
@@ -92,6 +78,27 @@ func (s *Server) licenseStatus() licenseStatusResult {
 		Vendor:    "open-source",
 		InstallID: "",
 	}
+}
+
+// handleLicense serves GET /api/v1/license for the settings page's license
+// card. The open-source build has no license gate; report that state (with the
+// real host count) instead of leaving the route unregistered, which made the
+// card show a load failure and the /api 404 "panel binary too old" hint.
+func (s *Server) handleLicense(w http.ResponseWriter, r *http.Request) {
+	st := s.licenseStatus()
+	if s.store != nil {
+		st.UsedHosts = len(s.store.ListHosts())
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// handleLicenseUnsupported answers POST / DELETE /api/v1/admin/license with an
+// explicit "not applicable in this edition" instead of a misleading 404.
+func (s *Server) handleLicenseUnsupported(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusNotImplemented, map[string]string{
+		"error": Tr(r, "license.not_supported"),
+		"code":  "license_not_supported",
+	})
 }
 
 // licenseStatusResult represents the license status for API responses.

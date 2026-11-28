@@ -51,6 +51,9 @@ func main() {
 			fmt.Fprintf(os.Stderr, "genapi: --check: %v (run `go run ./cmd/server/genapi` first)\n", err)
 			os.Exit(1)
 		}
+		// Normalize CRLF: a Windows checkout (core.autocrlf) has CRLF on disk
+		// while the generator emits LF; the content is what the gate compares.
+		existing = bytes.ReplaceAll(existing, []byte("\r\n"), []byte("\n"))
 		if !bytes.Equal(bytes.TrimSpace(existing), bytes.TrimSpace(spec)) {
 			fmt.Fprintf(os.Stderr, "genapi: --check: docs/api/openapi.yaml is out of date. Run `go run ./cmd/server/genapi` and commit the diff.\n")
 			os.Exit(1)
@@ -180,6 +183,8 @@ func buildSpec(routes []route) ([]byte, error) {
 	b.WriteString("  description: Generated from cmd/server/handlers.go — do not edit by hand. Run `go run ./cmd/server/genapi`.\n")
 	b.WriteString("paths:\n")
 
+	opIDs := operationIDs(routes)
+
 	// Group by path.
 	byPath := map[string][]route{}
 	var pathOrder []string
@@ -196,7 +201,7 @@ func buildSpec(routes []route) ([]byte, error) {
 		b.WriteString("  " + yamlQuotePath(p) + ":\n")
 		for _, r := range rs {
 			b.WriteString("    " + strings.ToLower(r.Method) + ":\n")
-			b.WriteString("      operationId: " + sanitizeOpID(r.Handler) + "\n")
+			b.WriteString("      operationId: " + opIDs[r] + "\n")
 			b.WriteString("      summary: " + yamlQuoteString(r.Method+" "+p) + "\n")
 			b.WriteString("      responses:\n")
 			b.WriteString("        '200':\n")
@@ -234,6 +239,37 @@ func yamlQuotePath(p string) string {
 
 func yamlQuoteString(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+}
+
+// operationIDs assigns every route an operationId that is unique across the
+// document, as OpenAPI requires (code generators reject duplicates). A handler
+// registered once keeps its plain name; a handler mounted on several routes
+// (aliases such as handleAIChat or the per-provider SSO login) gets the method
+// and path appended on every one of its routes, so the result does not depend
+// on registration order.
+func operationIDs(routes []route) map[route]string {
+	uses := map[string]int{}
+	for _, r := range routes {
+		uses[sanitizeOpID(r.Handler)]++
+	}
+	out := make(map[route]string, len(routes))
+	seen := map[string]int{}
+	for _, r := range routes {
+		id := sanitizeOpID(r.Handler)
+		if uses[id] > 1 {
+			id += "_" + strings.ToLower(r.Method) + sanitizeOpID(r.Path)
+		}
+		// Belt and braces: two routes can only still collide if method+path
+		// repeat, which ServeMux itself rejects — but never emit a duplicate.
+		if n := seen[id]; n > 0 {
+			seen[id] = n + 1
+			id = fmt.Sprintf("%s_%d", id, n+1)
+		} else {
+			seen[id] = 1
+		}
+		out[r] = id
+	}
+	return out
 }
 
 func sanitizeOpID(h string) string {

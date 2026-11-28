@@ -15,6 +15,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -132,11 +133,19 @@ func (s *Server) supportMeta(ts time.Time) map[string]any {
 	}
 }
 
+// supportPGTimeout bounds every PostgreSQL call the support bundle makes. The
+// bundle is most needed exactly when PG is wedged (lock pile-up, full disk); an
+// unbounded Ping/Query there used to hang the download after the first zip
+// entries instead of reporting the timeout as the diagnosis.
+var supportPGTimeout = 5 * time.Second
+
 func (s *Server) supportConnectivity() map[string]any {
 	out := map[string]any{}
 	if s.pg != nil && s.pg.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), supportPGTimeout)
+		defer cancel()
 		start := time.Now()
-		err := s.pg.db.Ping()
+		err := s.pg.db.PingContext(ctx)
 		pg := map[string]any{
 			"reachable":  err == nil,
 			"ping_ms":    time.Since(start).Milliseconds(),
@@ -144,10 +153,13 @@ func (s *Server) supportConnectivity() map[string]any {
 		}
 		if err != nil {
 			pg["error"] = err.Error()
-		}
-		var ver string
-		if e := s.pg.db.QueryRow(`SELECT version()`).Scan(&ver); e == nil {
-			pg["server_version"] = ver
+		} else {
+			var ver string
+			if e := s.pg.db.QueryRowContext(ctx, `SELECT version()`).Scan(&ver); e == nil {
+				pg["server_version"] = ver
+			} else {
+				pg["version_error"] = e.Error()
+			}
 		}
 		out["postgres"] = pg
 	} else {
@@ -157,7 +169,7 @@ func (s *Server) supportConnectivity() map[string]any {
 		c := s.cfg.VMConfig()
 		vm := map[string]any{
 			"enabled":         c.Enabled,
-			"url":             c.URL,
+			"url":             redactURLUserinfo(c.URL), // the bundle is mailed around: no credentials
 			"write_breaker":   s.vm.writeBreaker().state(),
 			"read_breaker":    s.vm.queryBreaker().state(),
 			"dropped_samples": s.vm.dropped.Load(),
@@ -195,7 +207,9 @@ func (s *Server) supportSchemaVersions() any {
 	if s.pg == nil || s.pg.db == nil {
 		return map[string]any{"error": "no PG store bound"}
 	}
-	rows, err := s.pg.db.Query(`SELECT version, name, applied_at FROM schema_migrations ORDER BY version`)
+	ctx, cancel := context.WithTimeout(context.Background(), supportPGTimeout)
+	defer cancel()
+	rows, err := s.pg.db.QueryContext(ctx, `SELECT version, name, applied_at FROM schema_migrations ORDER BY version`)
 	if err != nil {
 		return map[string]any{"error": err.Error()}
 	}

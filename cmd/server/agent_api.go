@@ -178,18 +178,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// 新主机在登记**之前**原子地占用一次令牌名额。原来是「先 ValidInstallToken 读计数，
-	// 登记完再 ConsumeInstallTokenUse 加一」，两步之间没有锁：max_uses=1 的令牌被 20 个
-	// 并发注册同时打进来，20 个都能通过校验，策略形同虚设。
-	if isNew {
-		if s.cfg.AgentTokenRequired() {
-			if !s.cfg.TryConsumeInstallToken(req.Token) {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": Tr(r, "agent.invalid_token")})
-				return
-			}
-		} else if req.Token != "" {
-			s.cfg.ConsumeInstallTokenUse(req.Token)
-		}
+	// A brand-new host consumes one install-token use. Validate-and-count is a
+	// single atomic step taken BEFORE the host is admitted: checking above and
+	// counting afterwards let N concurrent registrations all pass a max_uses=1
+	// token. Losers of that race are refused exactly like an invalid token.
+	if isNew && req.Token != "" && !s.cfg.TryConsumeInstallToken(req.Token) && s.cfg.AgentTokenRequired() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": Tr(r, "agent.invalid_token")})
+		return
 	}
 	if allowFPRebind {
 		s.store.RegisterHostRebindFP(hostID, req.Hostname, req.Fingerprint)

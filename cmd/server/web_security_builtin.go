@@ -43,6 +43,9 @@ func newBuiltinScanContext(t WebScanTarget, allowPrivate bool, authHeaders []str
 		authHeaders:  authHeaders,
 		client: &http.Client{
 			Timeout: builtinCheckTimeout,
+			// Re-validates the address actually dialled: the URL pre-check and the
+			// client resolve the name separately (DNS rebinding).
+			Transport: newWebScanTransport(allowPrivate),
 			// Never auto-follow: a redirect target may resolve to a private
 			// address, and header/cookie checks must observe the FIRST response.
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -95,6 +98,7 @@ func builtinFinding(id, name, severity, target, desc, remedy string, tags ...str
 // runBuiltinWebChecks executes every built-in check against the target.
 func runBuiltinWebChecks(ctx context.Context, t WebScanTarget, allowPrivate bool, authHeaders []string) []WebFinding {
 	b := newBuiltinScanContext(t, allowPrivate, authHeaders)
+	defer b.client.CloseIdleConnections() // per-scan transport: do not leave keep-alives behind
 	base := strings.TrimRight(strings.TrimSpace(t.BaseURL), "/")
 	if base == "" {
 		return nil
@@ -109,7 +113,7 @@ func runBuiltinWebChecks(ctx context.Context, t WebScanTarget, allowPrivate bool
 	out = append(out, checkSecurityHeaders(base, resp)...)
 	out = append(out, checkCookieFlags(base, resp)...)
 	out = append(out, checkInfoDisclosure(base, resp, body)...)
-	out = append(out, checkTLSPosture(ctx, base)...)
+	out = append(out, checkTLSPosture(ctx, base, allowPrivate)...)
 	out = append(out, checkHTTPSRedirect(ctx, b, base)...)
 	out = append(out, checkCORS(ctx, b, base)...)
 	out = append(out, checkHTTPMethods(ctx, b, base)...)
@@ -252,7 +256,7 @@ func checkInfoDisclosure(base string, resp *http.Response, body []byte) []WebFin
 
 // --- TLS ---
 
-func checkTLSPosture(ctx context.Context, base string) []WebFinding {
+func checkTLSPosture(ctx context.Context, base string, allowPrivate bool) []WebFinding {
 	u, err := url.Parse(base)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") {
 		if err == nil && strings.EqualFold(u.Scheme, "http") {
@@ -267,7 +271,8 @@ func checkTLSPosture(ctx context.Context, base string) []WebFinding {
 	if u.Port() == "" {
 		host = net.JoinHostPort(u.Hostname(), "443")
 	}
-	dialer := &net.Dialer{Timeout: builtinCheckTimeout}
+	// Same connect-time SSRF guard as the HTTP client (the TLS probe dials directly).
+	dialer := &net.Dialer{Timeout: builtinCheckTimeout, Control: webScanDialControl(allowPrivate)}
 	// InsecureSkipVerify is required to *inspect* a broken chain; validity is
 	// then evaluated explicitly below instead of being silently accepted.
 	conn, err := tls.DialWithDialer(dialer, "tcp", host, &tls.Config{

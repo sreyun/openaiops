@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -17,7 +18,11 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 // 诊断包（support_bundle.go）也走这个函数——脱敏清单一旦分叉成两份，早晚有一份漏掉
 // 新加的密钥字段，而诊断包是要发给售后甚至发到工单系统里的。
 func (s *Server) sanitizedConfig() ServerConfig {
-	c := s.cfg.Get()
+	// Deep copy, not Get(): the result is JSON-encoded after the config lock is
+	// released, and Get() still shares the folder / category / note maps with
+	// the live config — a concurrent folder move during that encode is a fatal
+	// "concurrent map iteration and map write" crash of the whole server.
+	c := s.cfg.cloneForRead()
 	c.Categories = nil
 	c.Feishu.Webhook = maskSecret(c.Feishu.Webhook)
 	c.Dingtalk.Webhook = maskSecret(c.Dingtalk.Webhook)
@@ -36,9 +41,14 @@ func (s *Server) sanitizedConfig() ServerConfig {
 		c.AI.MCPClientsJSON = maskMCPClientsJSONForAPI(c.AI.MCPClientsJSON)
 	}
 	c.AI.WeKnoraAPIKey = maskSecret(c.AI.WeKnoraAPIKey)
-	c.PostgresDSN = maskSecret(c.PostgresDSN)           // DSN carries the PostgreSQL password
-	c.InstallToken = maskSecret(c.InstallToken)         // agent enrollment token — not for viewers
-	c.PrevInstallToken = maskSecret(c.PrevInstallToken) // grace-period token must not leak via config GET
+	c.PostgresDSN = maskSecret(c.PostgresDSN)   // DSN carries the PostgreSQL password
+	c.InstallToken = maskSecret(c.InstallToken) // agent enrollment token — not for viewers
+	// The grace-period token is omitted entirely (only prev_token_expires_at is
+	// kept). A masked form is not harmless here: maskSecret is idempotent on a
+	// 32-char token, so a settings save that echoed it back used to store the
+	// mask itself as the previous token — a value every viewer could read and
+	// then present to /api/v1/agent/register. Set() now preserves the real one.
+	c.PrevInstallToken = ""
 	c.PromWriteToken = maskSecret(c.PromWriteToken)
 	c.RelaySecret = maskSecret(c.RelaySecret)                     // gateway relay shared secret
 	c.CustomWebhook.Headers = maskSecret(c.CustomWebhook.Headers) // may carry auth tokens (e.g. X-Token)
@@ -70,10 +80,58 @@ func (s *Server) sanitizedConfig() ServerConfig {
 		}
 		c.K8sClusters = clusters
 	}
+	// Sections that have their own (admin-only, masking) endpoints still travel
+	// in this viewer+ document; mask them here with the same helpers so the two
+	// views can never disagree. Set() preserves all of these from the stored
+	// config, so the masks never round-trip back into storage.
+	c.Backup.Remote.AccessKey = maskSecret(c.Backup.Remote.AccessKey)
+	c.Backup.Remote.SecretKey = maskSecret(c.Backup.Remote.SecretKey)
+	if c.AI.SpeechAPIKey != "" {
+		c.AI.SpeechAPIKey = "****"
+	}
+	if strings.TrimSpace(c.AI.MCPScopedTokensJSON) != "" {
+		c.AI.MCPScopedTokensJSON = "****" // scoped MCP bearer tokens
+	}
+	c.StatusPage.PublicToken = maskSecret(c.StatusPage.PublicToken)
+	c.AuditExport.WebhookURL = maskSecret(c.AuditExport.WebhookURL) // webhook URLs embed tokens
+	c.VM.URL = redactURLUserinfo(c.VM.URL)
+	c.SecurityFeeds.ProxyURL = redactURLUserinfo(c.SecurityFeeds.ProxyURL)
+	if len(c.WebSecurity.Targets) > 0 { // basic-auth passwords, bearer/cookie headers, login bodies
+		targets := make([]WebScanTarget, len(c.WebSecurity.Targets))
+		for i, t := range c.WebSecurity.Targets {
+			targets[i] = maskWebTarget(t)
+		}
+		c.WebSecurity.Targets = targets
+	}
+	if len(c.CICDConnections) > 0 { // SCM access tokens (plaintext without AIOPS_SECRET_KEY)
+		conns := make([]CICDConnection, len(c.CICDConnections))
+		for i, cc := range c.CICDConnections {
+			conns[i] = maskCICDConnection(cc)
+		}
+		c.CICDConnections = conns
+	}
 	// Never expose the password hash/salt or the MFA secret to the browser.
 	c.Account.Salt, c.Account.Hash, c.Account.MFASecret = "", "", ""
 	c.Users = nil // the user list (with hashes) is served via /api/v1/users, not here
 	return c
+}
+
+// redactURLUserinfo replaces any user[:password]@ part of a URL with "****"
+// (a bare token is often carried as the username). URLs without credentials
+// are returned unchanged; unparsable ones are masked wholesale.
+func redactURLUserinfo(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return maskSecret(raw)
+	}
+	if u.User == nil {
+		return raw
+	}
+	u.User = url.User("****")
+	return u.String()
 }
 
 func (s *Server) handleSetConfig(w http.ResponseWriter, r *http.Request) {

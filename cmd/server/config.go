@@ -618,6 +618,13 @@ type ServerConfig struct {
 	// the server is directly exposed these headers are attacker-forgeable, so
 	// they are ignored and the raw connection address is used instead.
 	TrustProxy bool `json:"trust_proxy"`
+	// TrustCFConnectingIP additionally believes the CF-Connecting-IP header
+	// (only meaningful with trust_proxy). Default false: a generic reverse proxy
+	// such as nginx forwards a client-supplied CF-Connecting-IP untouched, so
+	// trusting it by default lets any client pick its own source IP and dodge
+	// the per-IP login limiter. Enable only when Cloudflare really fronts the
+	// panel. Override via AIOPS_TRUST_CF_CONNECTING_IP.
+	TrustCFConnectingIP bool `json:"trust_cf_connecting_ip,omitempty"`
 	// PublicURL is the externally-reachable base URL that agents should connect to.
 	// When set, install scripts (install.sh / install.ps1) and the dashboard's
 	// "install info" endpoint use this URL instead of deriving it from the HTTP
@@ -830,6 +837,7 @@ func NewConfigStore(path string, pg *pgStore) (*ConfigStore, error) {
 //	AIOPS_RELAY_SECRET            → relay_secret
 //	AIOPS_ALLOW_ANONYMOUS_AGENTS  → allow_anonymous_agents (true/false)
 //	AIOPS_TRUST_PROXY             → trust_proxy (true/false)
+//	AIOPS_TRUST_CF_CONNECTING_IP  → trust_cf_connecting_ip (true/false)
 //	AIOPS_REQUIRE_TOKEN           → require_token (true/false)
 //	AIOPS_INSTALL_TOKEN           → install_token (compose agent auto-enroll)
 //
@@ -866,6 +874,9 @@ func (cs *ConfigStore) applyEnvOverrides() bool {
 	}
 	if v, ok := os.LookupEnv("AIOPS_TRUST_PROXY"); ok && v != "" {
 		cs.cfg.TrustProxy = v == "true" || v == "1"
+	}
+	if v, ok := os.LookupEnv("AIOPS_TRUST_CF_CONNECTING_IP"); ok && v != "" {
+		cs.cfg.TrustCFConnectingIP = v == "true" || v == "1"
 	}
 	if v, ok := os.LookupEnv("AIOPS_PUBLIC_URL"); ok && v != "" {
 		cs.cfg.PublicURL = strings.TrimRight(v, "/")
@@ -941,6 +952,33 @@ func (cs *ConfigStore) Get() ServerConfig {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
 	return cs.cfg
+}
+
+// cloneForRead returns a fully independent deep copy of the live config.
+//
+// Get() is a shallow value copy: its maps (Categories / HostFolderAssign /
+// ResourceNotes / SNMPTrapSeverity) and the backing arrays of slices that
+// mutators rewrite in place are still shared with the live config, so a caller
+// that serializes the result after the lock is released (handleGetConfig, the
+// support bundle) races with every folder / category / note write — and a
+// concurrent map write during JSON iteration kills the process. The copy is
+// made by marshalling under the read lock, which visits every JSON-visible
+// field and therefore never goes stale as new fields are added.
+func (cs *ConfigStore) cloneForRead() ServerConfig {
+	cs.mu.RLock()
+	b, err := json.Marshal(cs.cfg)
+	cs.mu.RUnlock()
+	var out ServerConfig
+	if err == nil {
+		err = json.Unmarshal(b, &out)
+	}
+	if err != nil {
+		// Unreachable in practice (ServerConfig always round-trips); fall back
+		// to an empty config rather than handing out shared references.
+		slog.Error("config deep copy failed", "err", err)
+		return ServerConfig{}
+	}
+	return out
 }
 
 // SetAgentAutoUpdatePolicy updates only the fleet auto-update knobs and persists.
@@ -1070,6 +1108,14 @@ func (cs *ConfigStore) TrustProxy() bool {
 	return cs.cfg.TrustProxy
 }
 
+// TrustCFConnectingIP reports whether clientIP may believe CF-Connecting-IP
+// (see ServerConfig.TrustCFConnectingIP).
+func (cs *ConfigStore) TrustCFConnectingIP() bool {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.cfg.TrustCFConnectingIP
+}
+
 // PublicURL returns the configured externally-reachable server URL for agent
 // install scripts. Empty string means "auto-detect from request" (legacy).
 func (cs *ConfigStore) PublicURL() string {
@@ -1168,6 +1214,9 @@ func (cs *ConfigStore) PrevTokenValidUntil() int64 {
 // ValidInstallToken reports whether got matches the current token, or the
 // previous token during its grace period. Constant-time. Honors revoke / expiry / max-uses.
 func (cs *ConfigStore) ValidInstallToken(got string) bool {
+	if installTokenLooksMasked(got) {
+		return false
+	}
 	cs.mu.RLock()
 	cur := cs.cfg.InstallToken
 	prev := cs.cfg.PrevInstallToken
@@ -1197,12 +1246,25 @@ func (cs *ConfigStore) ValidInstallToken(got string) bool {
 	return false
 }
 
-// TryConsumeInstallToken is the admission check for a NEW agent: it validates got
-// exactly like ValidInstallToken and, for the current token, takes one use in the
-// SAME critical section. Checking and counting under one lock is what makes
-// max_uses hold under concurrent registrations. The grace-period (previous) token
-// is admitted without counting, as before.
+// installTokenLooksMasked reports whether got is a display mask produced by
+// maskSecret ("abcd****wxyz" / "****") rather than a real token. Real tokens
+// are hex (genToken) or operator-chosen secrets; neither contains the mask
+// marker. Defense in depth: a masked value must never authenticate, even if a
+// masked string ends up stored somewhere it should not.
+func installTokenLooksMasked(got string) bool {
+	return strings.Contains(got, "****")
+}
+
+// TryConsumeInstallToken validates got for a NEW agent registration and, when
+// it is the current token, consumes one use — atomically, under a single
+// write lock. ValidInstallToken + ConsumeInstallTokenUse used to be two steps,
+// so N concurrent registrations could all observe useCount == maxUses-1 and
+// all succeed, defeating max_uses (e.g. a one-time token). The previous token
+// is accepted during its grace window without being counted, as before.
 func (cs *ConfigStore) TryConsumeInstallToken(got string) bool {
+	if got == "" || installTokenLooksMasked(got) {
+		return false
+	}
 	now := time.Now().Unix()
 	cs.mu.Lock()
 	cur := cs.cfg.InstallToken
@@ -1218,23 +1280,9 @@ func (cs *ConfigStore) TryConsumeInstallToken(got string) bool {
 		_ = cs.save()
 		return true
 	}
-	prev := cs.cfg.PrevInstallToken
-	prevExp := cs.cfg.PrevTokenExpiresAt
+	prev, prevExp := cs.cfg.PrevInstallToken, cs.cfg.PrevTokenExpiresAt
 	cs.mu.Unlock()
 	return prev != "" && now < prevExp && subtle.ConstantTimeCompare([]byte(got), []byte(prev)) == 1
-}
-
-// ConsumeInstallTokenUse increments the use counter after a successful NEW agent
-// registration that presented the current (not grace) token.
-func (cs *ConfigStore) ConsumeInstallTokenUse(got string) {
-	cs.mu.Lock()
-	if cs.cfg.InstallToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(cs.cfg.InstallToken)) != 1 {
-		cs.mu.Unlock()
-		return
-	}
-	cs.cfg.InstallTokenUseCount++
-	cs.mu.Unlock()
-	_ = cs.save()
 }
 
 // ---- account ----
@@ -1422,6 +1470,20 @@ func (cs *ConfigStore) Set(c ServerConfig) error {
 	c.InstallTokenUseCount = cs.cfg.InstallTokenUseCount
 	c.InstallTokenExpiresAt = cs.cfg.InstallTokenExpiresAt
 	c.InstallTokenRevoked = cs.cfg.InstallTokenRevoked
+	// The settings / thresholds / content-audit pages save by GETting the whole
+	// (masked) config, editing one section and POSTing it all back. Every section
+	// that has its own endpoint — or that GET /api/v1/config masks or omits —
+	// must be carried over here; otherwise one form save writes the mask
+	// placeholders ("****") over the real credentials and silently reverts any
+	// change made through the dedicated endpoint between that GET and POST.
+	c.PrevInstallToken = cs.cfg.PrevInstallToken     // grace token (omitted from GET) — rotation endpoints only
+	c.PrevTokenExpiresAt = cs.cfg.PrevTokenExpiresAt // grace window bound to the token above
+	c.K8sClusters = cs.cfg.K8sClusters               // tokens / kubeconfigs are masked in GET
+	c.MySQLConnections = cs.cfg.MySQLConnections     // passwords are masked in GET
+	c.CICDConnections = cs.cfg.CICDConnections       // SCM tokens are masked in GET
+	c.DataSources = cs.cfg.DataSources               // managed via /api/v1/datasources
+	c.SecurityFeeds = cs.cfg.SecurityFeeds           // managed via /api/v1/security/feeds/config
+	c.TrustCFConnectingIP = cs.cfg.TrustCFConnectingIP
 	cs.cfg = c
 	cs.mu.Unlock()
 	return cs.save()
@@ -1495,10 +1557,17 @@ func (cs *ConfigStore) save() error {
 	}
 	pg := cs.pg
 	path := cs.path
-	cs.mu.RUnlock()
-	// Encrypt reversible secrets at rest (no-op unless AIOPS_SECRET_KEY is set).
-	encryptConfigSecrets(&c)
+	// Encrypt + marshal while STILL holding the read lock. The value copy above
+	// only deep-copies the slices that encryption mutates; the maps
+	// (Categories / HostFolderAssign / ResourceNotes / SNMPTrapSeverity) and
+	// slices that mutators rewrite in place (Checks[i] = c, kept := X[:0]) are
+	// still shared with the live config. Marshalling them after RUnlock races
+	// with those mutators, and a concurrent map write during json iteration is
+	// a fatal, unrecoverable runtime error that takes the whole server down.
+	// Both steps are CPU-only; the PG / disk I/O below runs unlocked.
+	encryptConfigSecrets(&c) // no-op unless AIOPS_SECRET_KEY is set
 	b, err := json.MarshalIndent(c, "", "  ")
+	cs.mu.RUnlock()
 	if err != nil {
 		return err
 	}
