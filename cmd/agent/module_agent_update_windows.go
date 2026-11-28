@@ -74,7 +74,18 @@ func agentReplaceAndRestart(exe, staging, cfgPath string) error {
 	_ = os.Remove(resultPath)
 
 	script := buildWindowsUpdateHelperScript(exe, staging, cfgPath, logPath, resultPath, altResult)
-	if err := os.WriteFile(helper, []byte(script), 0o644); err != nil {
+	// Never write through whatever already sits at that name (a planted file or
+	// link): remove it and create the script fresh.
+	_ = os.Remove(helper)
+	hf, err := os.OpenFile(helper, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return fmt.Errorf("write helper: %w", err)
+	}
+	if _, err := hf.WriteString(script); err != nil {
+		_ = hf.Close()
+		return fmt.Errorf("write helper: %w", err)
+	}
+	if err := hf.Close(); err != nil {
 		return fmt.Errorf("write helper: %w", err)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "aiops-agent-update-helper.ps1"), []byte(script), 0o644)
@@ -150,6 +161,13 @@ func windowsUpdateWorkDir() string {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			continue
 		}
+		// The SYSTEM scheduled task executes the helper script from here. Under
+		// ProgramData / Windows\Temp a new folder inherits ACLs that let any user
+		// create files in it, and a user who pre-created the folder owns it — so a
+		// local user could plant or swap the helper before the task runs it.
+		if err := secureWindowsAdminDir(d); err != nil {
+			continue
+		}
 		probe := filepath.Join(d, ".w")
 		if err := os.WriteFile(probe, []byte("1"), 0o644); err != nil {
 			continue
@@ -158,6 +176,29 @@ func windowsUpdateWorkDir() string {
 		return d
 	}
 	return filepath.Join(os.TempDir(), "aiops-agent-update")
+}
+
+// secureWindowsAdminDir makes dir (and everything in it) owned by
+// Administrators and accessible only to SYSTEM and Administrators, dropping
+// inherited and explicit ACEs. Well-known SIDs keep it locale independent.
+func secureWindowsAdminDir(dir string) error {
+	icacls := filepath.Join(windowsSystemRoot(), "System32", "icacls.exe")
+	if _, err := os.Stat(icacls); err != nil {
+		icacls = "icacls"
+	}
+	steps := [][]string{
+		{dir, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"},
+		{dir, "/reset", "/T", "/C", "/Q"},
+		{dir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/T", "/C", "/Q"},
+	}
+	for _, args := range steps {
+		cmd := exec.Command(icacls, args...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("icacls %s: %v: %s", strings.Join(args[1:], " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
 }
 
 // waitWindowsUpdateHelperAlive polls the helper's own log/result files, which is
