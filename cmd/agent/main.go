@@ -479,6 +479,11 @@ func main() {
 		hostID = loadOrCreateHostID(cfg.StateFile)
 	}
 	setFIMStateDir(cfg.StateFile)
+	if abs, err := filepath.Abs(cfg.StateFile); err == nil {
+		agentActiveStatePath = abs
+	} else {
+		agentActiveStatePath = cfg.StateFile
+	}
 	collector := newCollector(cfg.DiskPath)
 	runner := NewPluginRunner(cfg.PluginsDir, cfg.Python, 15*time.Second)
 

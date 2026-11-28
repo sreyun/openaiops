@@ -5,6 +5,8 @@ import (
 	"path"
 	"regexp"
 	"strings"
+
+	"aiops-monitor/shared"
 )
 
 // playbookModuleMeta describes a built-in playbook module.
@@ -136,26 +138,11 @@ func deniedSensitivePath(p string) bool {
 		return false
 	}
 	norm := strings.ToLower(path.Clean(strings.ReplaceAll(raw, "\\", "/")))
-	deny := []string{
-		"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/master.passwd",
-		".ssh/", ".gnupg/", ".aws/", ".kube/config",
-		"/root/.bash_history",
-		"/system32/config/sam", "/system32/config/security",
-	}
-	for _, d := range deny {
-		if strings.Contains(norm, d) {
-			return true
-		}
-	}
-	base := path.Base(norm)
-	for _, suf := range []string{".pem", ".key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".kdbx"} {
-		if strings.HasSuffix(base, suf) || base == suf {
-			return true
-		}
-	}
-	if strings.HasPrefix(norm, "/proc/") && strings.HasSuffix(norm, "/environ") {
+	// Same table as the agent's read-only modules (shared.SensitivePathDenied).
+	if shared.SensitivePathDenied(norm) {
 		return true
 	}
+	base := path.Base(norm)
 	// Agent install credentials live next to the binary (or under /etc/aiops when
 	// the binary is in /usr/local/bin — see agent unit_heal). Match any path that
 	// looks like an AIOps install/config dir — including Windows

@@ -285,6 +285,10 @@ func moduleAgentRollback() ([]byte, int) {
 // 所以这里必须用进程真正在用的那一份，而不是靠猜。
 var agentActiveConfigPath string
 
+// agentActiveStatePath is the resolved state_file of this process (host
+// identity); read-only modules refuse to return it.
+var agentActiveStatePath string
+
 // agentUpdateConfigPath returns the config the restart helpers should pass to
 // the new binary: the one this process is actually running with, falling back to
 // a file sitting beside the executable.

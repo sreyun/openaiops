@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"aiops-monitor/shared"
 )
 
 // —— 只读运维模块：禁止改配置/启停服务/写文件。异常时返回可读错误与非零退出码。——
@@ -210,26 +212,9 @@ func agentDeniedPathLiteral(p string) bool {
 		return false
 	}
 	norm := strings.ToLower(filepath.ToSlash(filepath.Clean(strings.ReplaceAll(raw, "\\", "/"))))
-	deny := []string{
-		"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/master.passwd",
-		".ssh/", ".gnupg/", ".aws/", ".kube/config",
-		"/root/.bash_history",
-		"/system32/config/sam", "/system32/config/security",
-	}
-	for _, d := range deny {
-		if strings.Contains(norm, d) {
-			return true
-		}
-	}
-	// 私钥与凭据文件（按文件名收口，避免整目录误伤）。
-	base := path.Base(norm)
-	for _, suf := range []string{".pem", ".key", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".kdbx"} {
-		if strings.HasSuffix(base, suf) || base == suf {
-			return true
-		}
-	}
-	// /proc/<pid>/environ、/proc/self/environ：进程环境变量即凭据。
-	if strings.HasPrefix(norm, "/proc/") && strings.HasSuffix(norm, "/environ") {
+	// 凭据 / 私钥路径表与服务端剧本校验共用（shared.SensitivePathDenied），两边不再各维护
+	// 一份：原来两份都漏了 /etc/ssh/ssh_host_*_key、/etc/kubernetes/admin.conf、keytab 等。
+	if shared.SensitivePathDenied(norm) {
 		return true
 	}
 	// Agent 自己的安装目录（token / relay_secret / 主机身份）。
@@ -256,6 +241,12 @@ func agentOwnSecretPath(norm string) bool {
 			return true
 		}
 		return false
+	}
+	// A state_file configured outside the config dir holds the host identity too.
+	if st := strings.TrimSpace(agentActiveStatePath); st != "" {
+		if strings.ToLower(filepath.ToSlash(filepath.Clean(strings.ReplaceAll(st, "\\", "/")))) == norm {
+			return true
+		}
 	}
 	if active := strings.TrimSpace(agentActiveConfigPath); active != "" {
 		activeNorm := strings.ToLower(filepath.ToSlash(filepath.Clean(strings.ReplaceAll(active, "\\", "/"))))
