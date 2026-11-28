@@ -61,20 +61,52 @@ ulog() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG" 2>/dev/null || true;
 // 第二关：网关机可以同时装着 aiops-agent 与 aiops-relay（两个 unit、同一个
 // 进程名 `aiops-agent`）。升级其中一个时，另一个仍在跑——若把兄弟进程当成
 // "换版成功"，看门狗会跳过回滚，被换的那个 unit 就永久停在失败状态（中继挂了
-// 则整网内网 Agent 全 502）。UNIT 有值时要求进程落在该 unit 的 cgroup 里。
+// 则整网内网 Agent 全 502）。该 unit 确实由 systemd 管理时，要求进程落在它的
+// cgroup 里；没有 systemd（OpenRC / 容器 / nohup 兜底）时 cgroup 里根本没有
+// <unit>.service，原来照样过滤会把健康的新进程判死、每次升级都被回滚——这时改为
+// 按可执行文件路径匹配（/proc/<pid>/exe 解析到 $EXE）。
 const agentProcAliveSh = `
+agent_unit_managed() {
+  [ -n "${UNIT:-}" ] && [ -d /run/systemd/system ] && systemctl cat "$UNIT" >/dev/null 2>&1
+}
+agent_exe_is() {
+  # $1 = pid; true when the process runs $EXE (also while the old inode is deleted).
+  [ -n "${EXE:-}" ] || return 0
+  [ -e "/proc/$1/exe" ] || return 0
+  _pe=$(readlink "/proc/$1/exe" 2>/dev/null)
+  _pe=${_pe% (deleted)}
+  _want=$(readlink -f "$EXE" 2>/dev/null || echo "$EXE")
+  [ "$_pe" = "$_want" ] || [ "$_pe" = "$EXE" ]
+}
 agent_proc_alive() {
+  _cg=0
+  agent_unit_managed && _cg=1
   for p in $(pgrep -x aiops-agent 2>/dev/null) $(pgrep -f '[/]aiops-agent( |$)' 2>/dev/null); do
     case "$(ps -o args= -p "$p" 2>/dev/null)" in
       *--desktop-worker*) continue ;;
       "") continue ;;
     esac
-    if [ -n "${UNIT:-}" ] && [ -r "/proc/$p/cgroup" ]; then
+    if [ "$_cg" -eq 1 ] && [ -r "/proc/$p/cgroup" ]; then
       grep -q "[/-]${UNIT}\.service" "/proc/$p/cgroup" 2>/dev/null || continue
+    else
+      agent_exe_is "$p" || continue
     fi
     return 0
   done
   return 1
+}
+# Stop only the daemon(s) running $EXE: a gateway may also run aiops-relay from
+# another install dir under the same process name.
+kill_agent_exe() {
+  for p in $(pgrep -x aiops-agent 2>/dev/null) $(pgrep -f '[/]aiops-agent( |$)' 2>/dev/null); do
+    case "$(ps -o args= -p "$p" 2>/dev/null)" in
+      *--desktop-worker*) continue ;;
+    esac
+    if [ -e "/proc/$p/exe" ]; then
+      agent_exe_is "$p" || continue
+    fi
+    kill "$p" 2>/dev/null || true
+  done
 }
 `
 
@@ -220,7 +252,7 @@ if [ "$RESTARTED" -eq 0 ]; then
       [ -f "$c" ] && CFG="$c" && break
     done
   fi
-  pkill -x aiops-agent 2>/dev/null || pkill -f '[/]aiops-agent( |$)' 2>/dev/null || true
+  kill_agent_exe
   sleep 1
   if [ -n "$CFG" ]; then
     nohup "$EXE" --config "$CFG" >/dev/null 2>&1 &
@@ -243,7 +275,7 @@ if [ -f "$BAK" ]; then
   cp -f "$BAK" "$EXE" 2>/dev/null || true
   chmod +x "$EXE" 2>/dev/null || true
   start_units || {
-    pkill -x aiops-agent 2>/dev/null || true
+    kill_agent_exe
     sleep 1
     if [ -n "$CFG" ]; then
       nohup "$EXE" --config "$CFG" >/dev/null 2>&1 &

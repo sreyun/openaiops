@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -52,5 +53,26 @@ func TestParseReqCompleteCappedBody(t *testing.T) {
 	sh, ok := parseRespCompleteT(resp, true, false)
 	if !ok || sh.status != 200 || sh.body != "hello" {
 		t.Fatalf("capped response: ok=%v %+v", ok, sh)
+	}
+}
+
+// r1-2: the Linux update helper stays valid shell and only applies the cgroup
+// filter when systemd really manages the unit.
+func TestLinuxUpdateHelperShellSyntax(t *testing.T) {
+	sh, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	script := buildLinuxAgentRestartScript("/opt/aiops-agent/aiops-agent", "/opt/aiops-agent", "/opt/aiops-agent/config.yaml", "aiops-agent")
+	if !strings.Contains(script, "agent_unit_managed && _cg=1") || !strings.Contains(script, "kill_agent_exe") {
+		t.Fatal("helper lacks the systemd-aware liveness check")
+	}
+	if strings.Contains(script, "pkill -x aiops-agent 2>/dev/null || pkill -f") {
+		t.Fatal("fallback still kills every aiops-agent process")
+	}
+	cmd := exec.Command(sh, "-n")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash -n: %v\n%s", err, out)
 	}
 }

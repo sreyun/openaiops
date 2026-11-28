@@ -51,8 +51,13 @@ func javaTool(ctx context.Context, name string) string {
 			return p
 		}
 	}
+	// Running JVMs may belong to any user. The agent runs these tools as
+	// root / SYSTEM, so a JDK directory is only used when nobody but an
+	// administrator could have written it; otherwise any local user could start
+	// a "java" process from a directory holding a planted jstack and have it
+	// executed with the agent's privileges.
 	for _, dir := range javaBinDirsFromRunningJVMs(ctx) {
-		if p := filepath.Join(dir, name); javaToolAt(p) {
+		if p := filepath.Join(dir, name); javaToolAt(p) && pathTrustedForExec(p) {
 			return p
 		}
 	}

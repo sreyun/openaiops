@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -36,4 +37,34 @@ func fileOwnedByCurrentUser(fi os.FileInfo) bool {
 		return false
 	}
 	return int(st.Uid) == os.Geteuid()
+}
+
+// pathTrustedForExec reports whether p (and every directory above it) is owned
+// by root and not writable by group or others, i.e. only root could have put
+// the file there. Used before running a binary found through another,
+// possibly unprivileged, process.
+func pathTrustedForExec(p string) bool {
+	p = filepath.Clean(p)
+	if !filepath.IsAbs(p) {
+		return false
+	}
+	for {
+		fi, err := os.Stat(p)
+		if err != nil {
+			return false
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != 0 {
+			return false
+		}
+		// Sticky world-writable dirs (/tmp) still let anyone plant files.
+		if fi.Mode().Perm()&0o022 != 0 {
+			return false
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return true
+		}
+		p = parent
+	}
 }
