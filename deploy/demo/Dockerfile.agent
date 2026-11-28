@@ -1,0 +1,17 @@
+# Runtime-only agent image (prebuilt binary). The long-running process is the
+# unprivileged uid 10001; the entrypoint only fixes volume ownership as root.
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata python3 py3-pip su-exec \
+ && addgroup -S -g 10001 aiops \
+ && adduser -S -u 10001 -G aiops -h /home/aiops -s /bin/sh aiops \
+ && mkdir -p /home/aiops && chown -R aiops:aiops /home/aiops
+WORKDIR /app
+COPY aiops-agent /app/aiops-agent
+COPY plugins.tar /tmp/plugins.tar
+COPY agent-entrypoint.sh /entrypoint.sh
+RUN tar -xf /tmp/plugins.tar -C /app && rm -f /tmp/plugins.tar \
+ && (pip3 install --no-cache-dir --break-system-packages psutil 2>/dev/null || true) \
+ && mkdir -p /app/data && chown -R aiops:aiops /app \
+ && chmod 0755 /entrypoint.sh /app/aiops-agent
+ENTRYPOINT ["/entrypoint.sh"]
+CMD []
