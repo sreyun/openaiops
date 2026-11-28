@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -96,7 +97,11 @@ func (s *Server) handleDataSourceUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.cfg.UpdateDataSource(id, ds); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		code := http.StatusNotFound
+		if errors.Is(err, errDataSourceSecretRebind) {
+			code = http.StatusBadRequest
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
 	// 数据源更新信息存入 AI 记忆库，供跨会话 RAG 检索复用
@@ -126,6 +131,12 @@ func (s *Server) handleDataSourceTest(w http.ResponseWriter, r *http.Request) {
 	}
 	if ds.ID != "" && (ds.AuthPass == "" || strings.Contains(ds.AuthPass, "****")) {
 		if saved, ok := s.cfg.GetDataSource(ds.ID); ok {
+			// Same rule as UpdateDataSource: the stored secret is only tested
+			// against the endpoint it was saved for.
+			if saved.AuthPass != "" && !dataSourceSameEndpoint(saved, ds) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": errDataSourceSecretRebind.Error()})
+				return
+			}
 			ds.AuthPass = saved.AuthPass
 			if ds.SQLConnectionID == "" {
 				ds.SQLConnectionID = saved.SQLConnectionID

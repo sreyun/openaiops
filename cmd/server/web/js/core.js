@@ -1261,6 +1261,16 @@ function buildHostCache() {
   });
 }
 
+/* apiDo: fetch that throws Error(server message) on a non-2xx answer and returns
+ * the parsed JSON body ({} when empty). For mutations whose success toast must
+ * not appear when the server refused (403 host scope, 404, 409 ...). */
+async function apiDo(url, opts) {
+  const r = await fetch(url, opts);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((j && (j.error || j.message)) || ("HTTP " + r.status));
+  return j;
+}
+
 function toast(msg, kind) {
   _lastToastAt = Date.now();
   if (kind === "err") msg = withApiFailureReason(msg);

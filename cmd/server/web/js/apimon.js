@@ -121,12 +121,17 @@ function paintApiSysHostPicker(selected) {
   });
 }
 
+// Only hosts currently rendered can be read back: hosts hidden by a collapsed
+// folder or the search filter keep their selection. Clearing the set and
+// re-adding just the visible checked boxes silently dropped them.
 function apiCaptureHostPick() {
   const hc = $("apiSysHosts");
   if (!hc || !window.HostPicker) return;
-  const set = HostPicker.readMulti(hc);
-  APIMON_PICK_SELECTED.clear();
-  set.forEach(id => APIMON_PICK_SELECTED.add(id));
+  hc.querySelectorAll(".hs-pick-host").forEach(cb => {
+    const id = cb.value;
+    if (!id) return;
+    if (cb.checked) APIMON_PICK_SELECTED.add(id); else APIMON_PICK_SELECTED.delete(id);
+  });
 }
 
 function renderAPIMon(data) {
@@ -326,12 +331,12 @@ async function saveAPISystem() {
 async function delAPISystem(id) {
   const sys = (LAST_APIMON.systems || []).find(s => s.id === id);
   if (!confirm(`确认删除业务系统「${sys ? sys.name : id}」及其全部接口监控？历史数据保留在 VM 中。`)) return;
-  try { await fetch(`${API}/apimon/systems/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadAPIMon(); }
+  try { await apiDo(`${API}/apimon/systems/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadAPIMon(); }
   catch (e) { toast("删除失败：" + e, "err"); }
 }
 
 function runAPISystem(id) {
-  fetch(`${API}/apimon/systems/${encodeURIComponent(id)}/run`, { method: "POST" })
+  apiDo(`${API}/apimon/systems/${encodeURIComponent(id)}/run`, { method: "POST" })
     .then(() => { toast("已触发探测", "ok"); setTimeout(loadAPIMon, 1800); })
     .catch(e => toast("触发失败：" + e, "err"));
 }
@@ -940,12 +945,12 @@ async function saveAPITxn() {
 async function delAPITxn(id) {
   const t = (LAST_TXNS.transactions || []).find(x => x.id === id);
   if (!confirm(`确认删除合成事务「${t ? t.name : id}」？`)) return;
-  try { await fetch(`${API}/apimon/transactions/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadAPITxns(); }
+  try { await apiDo(`${API}/apimon/transactions/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadAPITxns(); }
   catch (e) { toast("删除失败：" + e, "err"); }
 }
 
 function runAPITxn(id) {
-  fetch(`${API}/apimon/transactions/${encodeURIComponent(id)}/run`, { method: "POST" })
+  apiDo(`${API}/apimon/transactions/${encodeURIComponent(id)}/run`, { method: "POST" })
     .then(() => { toast("已触发执行", "ok"); setTimeout(loadAPITxns, 2000); })
     .catch(e => toast("触发失败：" + e, "err"));
 }

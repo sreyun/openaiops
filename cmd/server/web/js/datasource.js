@@ -102,7 +102,18 @@ function openDataSourceModal(ds) {
   $("dsAuthPass").value = ds ? (ds.auth_pass || "") : "";
   $("dsEnabled").checked = ds ? ds.enabled !== false : true;
   syncDSTypeUI();
-  if ($("dsSQLConnId") && ds && ds.sql_connection_id) $("dsSQLConnId").value = ds.sql_connection_id;
+  const connSel = $("dsSQLConnId");
+  if (connSel && ds && ds.sql_connection_id) {
+    // A linked connection that is disabled (or of another driver) has no option:
+    // assigning the value left the select at "" and saving silently unlinked it.
+    if (![...connSel.options].some(o => o.value === ds.sql_connection_id)) {
+      const o = document.createElement("option");
+      o.value = ds.sql_connection_id;
+      o.textContent = "(已停用/不可用) " + ds.sql_connection_id;
+      connSel.appendChild(o);
+    }
+    connSel.value = ds.sql_connection_id;
+  }
   const tr = $("dsTestResult"); if (tr) { tr.textContent = ""; tr.className = "ai-test-result"; }
   $("dataSourceMask").classList.add("show");
 }

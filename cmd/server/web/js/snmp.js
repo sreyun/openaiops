@@ -403,8 +403,8 @@ async function snLoadInterfaceHistory() {
     const snOpts = (title, extra) => Object.assign({ title, cssH: 220, legendMode: "dash" }, extra || {});
     const specs = [
       { id: "snhThroughput", samples, series: [
-        { key: "in_bps", label: I18N.t("snmp.if_in", "入向"), color: "#2fd07a", fmt: fmtRate },
-        { key: "out_bps", label: I18N.t("snmp.if_out", "出向"), color: "#43b6f0", fmt: fmtRate },
+        { key: "in_bps", label: I18N.t("snmp.if_in", "入向"), color: "#2fd07a", fmt: snFmtBps },
+        { key: "out_bps", label: I18N.t("snmp.if_out", "出向"), color: "#43b6f0", fmt: snFmtBps },
       ], yMin: 0, yMax: null, opts: snOpts(I18N.t("snmp.throughput_history", "接口吞吐速率")) },
       { id: "snhUtil", samples, series: [
         { key: "in_util", label: I18N.t("snmp.in_util", "入向利用率"), color: "#8b5cf6", fmt: v => v.toFixed(1) + "%" },
@@ -420,7 +420,7 @@ async function snLoadInterfaceHistory() {
         { key: "oper_up", label: I18N.t("snmp.if_status", "链路状态"), color: "#2fd07a", fmt: v => v >= .5 ? "UP" : "DOWN" },
       ], yMin: 0, yMax: 1, opts: snOpts(I18N.t("snmp.state_history", "链路状态（UP / DOWN）")) },
       { id: "snhSpeed", samples, series: [
-        { key: "speed_bps", label: I18N.t("snmp.if_speed", "接口速率"), color: "#4c8dff", fmt: fmtRate },
+        { key: "speed_bps", label: I18N.t("snmp.if_speed", "接口速率"), color: "#4c8dff", fmt: snFmtBps },
       ], yMin: 0, yMax: null, opts: snOpts(I18N.t("snmp.speed_history", "接口协商速率")) },
     ];
     if (!load.isCurrent()) return;

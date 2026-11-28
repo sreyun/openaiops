@@ -1011,6 +1011,9 @@ function dashApplyMapping(p, v) {
   }
   return null;
 }
+// dashFmtHTML is dashFmt for HTML / attribute contexts: value-mapping text and
+// no_value strings are user-defined (or Grafana-imported) and must be escaped.
+function dashFmtHTML(p, v) { return esc(dashFmt(p, v)); }
 function dashFmt(p, v) {
   const mapped = dashApplyMapping(p, v);
   if (mapped && mapped.text) return mapped.text;
@@ -1216,7 +1219,7 @@ async function loadRadarPanel(p, body, from, to) {
     return;
   }
   body.innerHTML = `<div class="dash-bars-h">` + items.map(it =>
-    `<div class="dash-bar-item"><div class="dash-bar-lbl">${esc(it.name)}</div><div class="dash-bar-val">${dashFmt(p, it.val)}</div></div>`
+    `<div class="dash-bar-item"><div class="dash-bar-lbl">${esc(it.name)}</div><div class="dash-bar-val">${dashFmtHTML(p, it.val)}</div></div>`
   ).join("") + `</div>`;
 }
 
@@ -1517,7 +1520,7 @@ async function loadInstantPanel(p, body, from, to) {
     body.innerHTML = `<div class="dash-bars-h">` + items.map(it => {
       const pct = max > min ? Math.max(0, Math.min(100, (it.val - min) / (max - min) * 100)) : 0;
       const col = dashThresholdColor(p, it.val, min, max);
-      return `<div class="dash-bar-item"><div class="dash-bar-lbl" title="${esc(it.lbl)}">${esc(it.lbl)}</div><div class="dash-bar-track"><div class="dash-bar-fill" style="width:${pct}%; background:${col}"></div></div><div class="dash-bar-val">${dashFmt(p, it.val)}</div></div>`;
+      return `<div class="dash-bar-item"><div class="dash-bar-lbl" title="${esc(it.lbl)}">${esc(it.lbl)}</div><div class="dash-bar-track"><div class="dash-bar-fill" style="width:${pct}%; background:${col}"></div></div><div class="dash-bar-val">${dashFmtHTML(p, it.val)}</div></div>`;
     }).join("") + `</div>`;
   } else { // table (PromQL instant)
     const items = dashSortLimit(series.map(s => ({
@@ -1578,7 +1581,7 @@ async function loadStatPanel(p, body, from, to, panelLoad) {
   }
   const metaMsg = res && res.meta && !res.meta.ok && res.meta.message ? `<div class="dash-fc-meta">${esc(res.meta.message)}</div>` : "";
   body.innerHTML = `${metaMsg}<div class="dash-stat2">
-      <div class="dash-stat-num" style="color:${col}">${dashFmt(p, +val)}</div>
+      <div class="dash-stat-num" style="color:${col}">${dashFmtHTML(p, +val)}</div>
       ${deltaHTML}
       ${lbl ? `<div class="dash-stat-cap">${esc(lbl)}</div>` : ""}
       <div class="dash-stat-spark" id="dashStatSpark_${p.id}"></div>
@@ -1655,7 +1658,7 @@ async function loadPiePanel(p, body, from, to) {
     const pctStr = pct >= 10 ? pct.toFixed(0) : pct.toFixed(1);
     return `<div class="dash-pie-li"><span class="dash-pie-dot" style="background:${it.col}"></span>` +
       `<span class="dash-pie-name" title="${esc(it.lbl)}">${esc(it.lbl)}</span>` +
-      `<span class="dash-pie-val">${dashFmt(p, it.val)}</span>` +
+      `<span class="dash-pie-val">${dashFmtHTML(p, it.val)}</span>` +
       `<span class="dash-pie-pct">${pctStr}%</span></div>`;
   }).join("");
   body.innerHTML = `<div class="dash-pie"><div class="dash-pie-chart">${svgDonut(items, total, centerVal)}</div>` +
@@ -1687,8 +1690,8 @@ async function loadBarPanel(p, body, from, to, panelLoad) {
   const mx = Math.max(...items.map(it => it.val), 0) || 1;
   body.innerHTML = `<div class="dash-bars">` + items.map(it => {
     const h = Math.max(2, it.val / mx * 100);
-    return `<div class="dash-barcol" title="${esc(it.lbl)}：${dashFmt(p, it.val)}">
-        <div class="dash-barcol-v">${dashFmt(p, it.val)}</div>
+    return `<div class="dash-barcol" title="${esc(it.lbl)}：${dashFmtHTML(p, it.val)}">
+        <div class="dash-barcol-v">${dashFmtHTML(p, it.val)}</div>
         <div class="dash-barcol-track"><div class="dash-barcol-bar" style="height:${h}%; background:${it.col}"></div></div>
         <div class="dash-barcol-lbl">${esc(it.lbl)}</div></div>`;
   }).join("") + `</div>`;
@@ -1755,7 +1758,7 @@ async function loadHistogramPanel(p, body, from, to) {
   const mxc = Math.max(...counts, 1);
   body.innerHTML = `<div class="dash-bars">` + counts.map((c, i) => {
     const lo = mn + i * w;
-    return `<div class="dash-barcol" title="${dashFmt(p, lo)} ~ ${dashFmt(p, lo + w)}：${c}">
+    return `<div class="dash-barcol" title="${dashFmtHTML(p, lo)} ~ ${dashFmtHTML(p, lo + w)}：${c}">
         <div class="dash-barcol-v">${c}</div>
         <div class="dash-barcol-track"><div class="dash-barcol-bar" style="height:${Math.max(1, c / mxc * 100)}%; background:${dashColorAt(p, i)}"></div></div>
         <div class="dash-barcol-lbl">${fmtShort(lo)}</div></div>`;
@@ -1768,7 +1771,7 @@ async function loadStateTimelinePanel(p, body, from, to) {
   const lim = dashPanelOpt(p).limit > 0 ? dashPanelOpt(p).limit : 16;
   body.innerHTML = `<div class="dash-states">` + series.slice(0, lim).map((s, idx) => {
     const pts = s.points || [];
-    const segs = pts.map(pt => `<span class="dash-state-seg" style="background:${stateColor(pt[1], p)}" title="${fmtLogTs(pt[0] * 1000)} · ${dashFmt(p, pt[1])}"></span>`).join("");
+    const segs = pts.map(pt => `<span class="dash-state-seg" style="background:${stateColor(pt[1], p)}" title="${fmtLogTs(pt[0] * 1000)} · ${dashFmtHTML(p, pt[1])}"></span>`).join("");
     return `<div class="dash-state-row"><div class="dash-state-lbl" title="${esc(labels[idx])}">${esc(labels[idx])}</div><div class="dash-state-track">${segs}</div></div>`;
   }).join("") + `</div>`;
 }
@@ -1813,7 +1816,7 @@ async function loadHeatmapPanel(p, body, from, to) {
   const rng = (mx - mn) || 1;
   body.innerHTML = `<div class="dash-heatmap">` + rows.map((s, idx) => {
     const pts = downsample(s.points || [], 80);
-    const cells = pts.map(pt => `<span class="dash-heat-cell" style="background:${heatColor((pt[1] - mn) / rng)}" title="${fmtLogTs(pt[0] * 1000)} · ${dashFmt(p, pt[1])}"></span>`).join("");
+    const cells = pts.map(pt => `<span class="dash-heat-cell" style="background:${heatColor((pt[1] - mn) / rng)}" title="${fmtLogTs(pt[0] * 1000)} · ${dashFmtHTML(p, pt[1])}"></span>`).join("");
     return `<div class="dash-heat-row"><div class="dash-heat-lbl" title="${esc(labels[idx])}">${esc(labels[idx])}</div><div class="dash-heat-cells">${cells}</div></div>`;
   }).join("") + `</div>`;
 }
@@ -3896,7 +3899,17 @@ safeAddEventListener("dashList", "click", e => {
   if (btn) {
     const id = btn.dataset.id, act = btn.dataset.dact;
     if (act === "open") openDashboard(id);
-    else if (act === "meta") { const d = DASH_LIST.find(x => x.id === id); openDashMeta(d); }
+    else if (act === "meta") {
+      // The list rows carry no appearance (logo / background / colour /
+      // opacity): editing from them and saving wiped those. Load the full
+      // dashboard first and refuse to open the editor without it.
+      (async () => {
+        try {
+          const full = await apiDo(`${API}/dashboards/${encodeURIComponent(id)}`, { credentials: "same-origin" });
+          openDashMeta(full && full.id ? full : DASH_LIST.find(x => x.id === id));
+        } catch (err) { toast("加载仪表盘失败：" + (err.message || err), "err"); }
+      })();
+    }
     else if (act === "tpl") exportDashTemplateById(id);
     else if (act === "del") delDashboard(id);
     return;
@@ -3906,6 +3919,6 @@ safeAddEventListener("dashList", "click", e => {
 async function delDashboard(id) {
   const d = DASH_LIST.find(x => x.id === id);
   if (!confirm(`确认删除仪表盘「${d ? d.name : id}」？`)) return;
-  try { await fetch(`${API}/dashboards/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadDashboards(); }
+  try { await apiDo(`${API}/dashboards/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadDashboards(); }
   catch (e) { toast("删除失败：" + e, "err"); }
 }

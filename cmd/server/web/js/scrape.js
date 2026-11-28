@@ -84,12 +84,12 @@ async function saveScrape() {
 async function delScrape(id) {
   const t = (LAST_SCRAPES.targets || []).find(x => x.id === id);
   if (!confirm(`确认删除抓取目标「${t ? t.name : id}」？`)) return;
-  try { await fetch(`${API}/scrape-targets/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadScrapes(); }
+  try { await apiDo(`${API}/scrape-targets/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadScrapes(); }
   catch (e) { toast("删除失败：" + e, "err"); }
 }
 
 function runScrape(id) {
-  fetch(`${API}/scrape-targets/${encodeURIComponent(id)}/run`, { method: "POST" })
+  apiDo(`${API}/scrape-targets/${encodeURIComponent(id)}/run`, { method: "POST" })
     .then(() => { toast("已触发抓取", "ok"); setTimeout(loadScrapes, 1500); })
     .catch(e => toast("触发失败：" + e, "err"));
 }
@@ -219,7 +219,7 @@ async function testRule() {
 async function delRule(id) {
   const r = LAST_RULES.find(x => x.id === id);
   if (!confirm(`确认删除规则「${r ? r.name : id}」？`)) return;
-  try { await fetch(`${API}/prom-rules/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadRules(); }
+  try { await apiDo(`${API}/prom-rules/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("已删除", "ok"); loadRules(); }
   catch (e) { toast("删除失败：" + e, "err"); }
 }
 

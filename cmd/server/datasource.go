@@ -113,8 +113,15 @@ func (cs *ConfigStore) UpdateDataSource(id string, updated DataSource) error {
 		if d.ID == id {
 			updated.ID = d.ID
 			updated.CreatedAt = d.CreatedAt
-			// Keep the stored password when the browser sent a blank/masked one.
+			// Keep the stored password when the browser sent a blank/masked one —
+			// but only for the SAME endpoint. Reusing it for a changed type / URL /
+			// port / database / user let anyone allowed to edit a data source send
+			// the saved credential to a server of their choosing.
 			if updated.AuthPass == "" || strings.Contains(updated.AuthPass, "****") {
+				if d.AuthPass != "" && !dataSourceSameEndpoint(d, updated) {
+					cs.mu.Unlock()
+					return errDataSourceSecretRebind
+				}
 				updated.AuthPass = d.AuthPass
 			}
 			cs.cfg.DataSources[i] = updated
@@ -127,6 +134,21 @@ func (cs *ConfigStore) UpdateDataSource(id string, updated DataSource) error {
 		return fmt.Errorf("data source not found")
 	}
 	return cs.save()
+}
+
+// errDataSourceSecretRebind refuses to reuse a stored password for a different
+// endpoint.
+var errDataSourceSecretRebind = fmt.Errorf("连接地址/类型/端口/库/用户已变更，请重新输入密码（已保存的密码只能用于原连接）")
+
+// dataSourceSameEndpoint reports whether b targets the same endpoint with the
+// same identity as the stored a, so a's saved password may be reused.
+func dataSourceSameEndpoint(a, b DataSource) bool {
+	norm := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+	return norm(a.Type) == norm(b.Type) &&
+		strings.TrimRight(strings.TrimSpace(a.URL), "/") == strings.TrimRight(strings.TrimSpace(b.URL), "/") &&
+		a.Port == b.Port &&
+		strings.TrimSpace(a.Database) == strings.TrimSpace(b.Database) &&
+		strings.TrimSpace(a.AuthUser) == strings.TrimSpace(b.AuthUser)
 }
 
 func (cs *ConfigStore) DeleteDataSource(id string) error {

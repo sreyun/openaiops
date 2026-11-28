@@ -216,7 +216,8 @@ function renderNfFlows(container, flows) {
     const avgPkt = pkts > 0 ? Math.round(bytes / pkts) : 0; // 平均包长，辅助识别小包攻击/大流传输
     const dur = nfDurationSec(f);
     html += `<tr>`;
-    html += `<td><span class="nf-badge nf-badge-${f.source}">${f.source}</span></td>`;
+    const src = /^[a-z]+$/.test(String(f.source || "")) ? f.source : "other"; // agent-supplied
+    html += `<td><span class="nf-badge nf-badge-${src}">${esc(f.source || "")}</span></td>`;
     html += `<td class="nf-ipcell">${nfIPCell(f.src_ip, f.src_enrich, "src_ip")}</td>`;
     html += `<td class="nf-mono">${f.src_port || ""}</td>`;
     html += `<td class="nf-ipcell">${nfIPCell(f.dst_ip, f.dst_enrich, "dst_ip")}</td>`;

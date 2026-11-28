@@ -14,6 +14,11 @@
   };
 
   const _inst = new WeakMap(); // HTMLElement → echarts.Instance
+  // Custom tooltip formatters return HTML: series names and axis / node labels
+  // come from metric labels and imported dashboards, so escape them.
+  function encHTML(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
 
   function cssVar(name, fallback) {
     try {
@@ -477,7 +482,7 @@
             if (!pr || (pr.seriesName && String(pr.seriesName).indexOf("_fcband_") >= 0)) return;
             const v = Array.isArray(pr.value) ? pr.value[1] : pr.value;
             if (v == null || v === "-") return;
-            html += `${pr.marker}${pr.seriesName}: <b>${fmt(v)}</b><br/>`;
+            html += `${pr.marker}${encHTML(pr.seriesName)}: <b>${encHTML(fmt(v))}</b><br/>`;
           });
           return html;
         }
@@ -726,7 +731,7 @@
         position: "top",
         formatter: (p2) => {
           const d = p2.data || [];
-          return `${m.yLabels[d[1]] || ""}<br>${m.xLabels[d[0]] || ""}: <b>${fmt(d[2])}</b>`;
+          return `${encHTML(m.yLabels[d[1]] || "")}<br>${encHTML(m.xLabels[d[0]] || "")}: <b>${encHTML(fmt(d[2]))}</b>`;
         }
       }),
       grid: gridSafe({ left: 12, right: 12, top: 12, bottom: 48 }),
@@ -845,8 +850,8 @@
       tooltip: tipBase(t, {
         trigger: "item",
         formatter: (params) => {
-          if (params.dataType === "edge") return `${params.data.source} → ${params.data.target}<br/>${fmt(params.data.value)}`;
-          return params.name;
+          if (params.dataType === "edge") return `${encHTML(params.data.source)} → ${encHTML(params.data.target)}<br/>${encHTML(fmt(params.data.value))}`;
+          return encHTML(params.name);
         }
       }),
       series: [{

@@ -142,9 +142,9 @@ async function hvCleanupDuplicates() {
   const msg = hvT("hyperv.dup_confirm", "将删除已离线的重复宿主机 Hyper-V 清单（保留当前在上报的那条）。该操作不可撤销，确定继续？");
   if (!confirm(msg)) return;
   try {
-    const r = await fetch(`${API}/hyperv/cleanup-duplicates`, {
+    const r = await apiDo(`${API}/hyperv/cleanup-duplicates`, {
       method: "POST", credentials: "same-origin",
-    }).then(r => r.json());
+    });
     toast(`${hvT("hyperv.dup_cleaned", "已清理重复宿主机清单")} ${r.count || 0}`, "ok");
     loadHyperVPanel();
   } catch (e) {
@@ -577,6 +577,11 @@ async function hvCopyGuestInstall(guestName) {
     // 反代抹掉端口时 server_url 会少 :8443，用地址栏补回；?port= 再兜住 curl 那一跳。
     const server = effectiveServerBase(info.server_url || location.origin, info.server_url_fixed);
     const token = info.token || "";
+    // Non-admins receive a masked token: a command built from it cannot work.
+    if (!token || token.includes("****")) {
+      toast(hvT("hyperv.install_admin_only", "只有管理员能获取带安装令牌的安装命令"), "err");
+      return;
+    }
     const cat = encodeURIComponent(guestName || "hyperv-guest");
     const cmd = `curl -fsSL "${server}/install.sh?token=${encodeURIComponent(token)}&category=${cat}${installPortQueryPart(server)}" | sh`;
     if (navigator.clipboard && navigator.clipboard.writeText) {

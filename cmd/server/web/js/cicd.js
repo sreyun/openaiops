@@ -120,7 +120,9 @@ function renderCICDRuns() {
     return;
   }
   if (empty) empty.style.display = "none";
-  const admin = isAdmin();
+  // Run control (retry / cancel / diagnose / trigger) is operator+ on the server;
+  // only connection management is admin-only.
+  const admin = canWrite();
   list.innerHTML = CICD_RUNS.map((r, i) => {
     const num = r.number ? `#${r.number}` : `#${String(r.id).slice(0, 8)}`;
     const running = r.status === "running" || r.status === "pending";
@@ -155,7 +157,7 @@ function renderCICDRuns() {
 
 /* ---------------- 运行操作：重跑 / 取消 / 详情 / 诊断 ---------------- */
 async function cicdRunAction(kind, run) {
-  if (!isAdmin()) { toast("仅管理员可操作", "err"); return; }
+  if (!canWrite()) { toast("仅运维及以上角色可操作", "err"); return; }
   const tipTxt = { retry: "重跑", cancel: "取消" };
   if (kind !== "detail" && kind !== "diagnose") {
     if (!confirm(`确认${tipTxt[kind] || kind}流水线 ${run.project} #${run.number || run.id}？`)) return;
@@ -222,7 +224,7 @@ async function loadCICDJobLog(job) {
 }
 
 async function diagnoseCICDRun(run, openIncident) {
-  if (!isAdmin()) { toast("仅管理员可操作", "err"); return; }
+  if (!canWrite()) { toast("仅运维及以上角色可操作", "err"); return; }
   const pre = $("cicdDetailLog");
   if (pre) { pre.style.display = ""; pre.textContent = "收集失败证据中（阶段明细 + 失败任务日志尾部）…"; }
   try {
@@ -242,7 +244,7 @@ async function diagnoseCICDRun(run, openIncident) {
 
 /* ---------------- 触发流水线 ---------------- */
 function openCICDTrigger() {
-  if (!isAdmin()) { toast("仅管理员可操作", "err"); return; }
+  if (!canWrite()) { toast("仅运维及以上角色可操作", "err"); return; }
   if (!CICD_CONNS.some(c => c.enabled)) { toast("请先在「连接管理」添加并启用连接", "err"); return; }
   $("cicdTriggerRef").value = "";
   $("cicdTriggerWorkflow").value = "";

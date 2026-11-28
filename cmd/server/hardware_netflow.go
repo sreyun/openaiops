@@ -122,6 +122,13 @@ func (s *Server) handleAgentNetFlow(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Write aggregated metrics to VM
+	// Source is agent-supplied and ends up in stored flow rows and the UI: keep it
+	// to the documented set.
+	switch rep.Source {
+	case "netflow", "packet":
+	default:
+		rep.Source = "netflow"
+	}
 	s.vmNetFlowMetrics(rep.HostID, rep)
 
 	// 喂给流量异常告警的每主机基线（突增/丢包检测），不查 PG。
