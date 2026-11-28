@@ -95,18 +95,20 @@ jobs:
           echo "构建完成:"
           ls -lh dist/
 
-      - name: Generate SHA256 checksums
-        run: |
-          cd dist
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
+      # Build every artifact BEFORE the checksum list: the win2012 agent used to
+      # be built after SHA256SUMS.txt was written, so it was published unlisted.
       - name: Build Windows Server 2012 Agent (Go 1.20)
         run: |
           VERSION=${{ steps.meta.outputs.version }}
           chmod +x scripts/build-agent-win2012.sh
           VERSION="$VERSION" OUT="$PWD/dist/aiops-agent-windows-amd64-win2012.exe" ./scripts/build-agent-win2012.sh
           ls -lh dist/aiops-agent-windows-amd64-win2012.exe*
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum $(ls | grep -v -e '\.sha256$' -e '^SHA256SUMS\.txt$') > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -166,6 +168,10 @@ jobs:
         run: |
           SWR_USERNAME="cn-east-3@${{ secrets.HW_ACCESS_KEY }}"
           SWR_PASSWORD=$(printf '%s' "${{ secrets.HW_ACCESS_KEY }}" | openssl dgst -binary -sha256 -hmac "${{ secrets.HW_SECRET_KEY }}" | od -An -vtx1 | tr -d ' \n')
+          # Derived values are not secrets to the runner: mask them before they
+          # reach step outputs, or they print in clear text in the public log.
+          echo "::add-mask::$SWR_PASSWORD"
+          echo "::add-mask::$SWR_USERNAME"
           echo "username=$SWR_USERNAME" >> "$GITHUB_OUTPUT"
           echo "password=$SWR_PASSWORD" >> "$GITHUB_OUTPUT"
 

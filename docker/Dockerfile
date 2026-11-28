@@ -87,12 +87,20 @@ ARG NUCLEI_VERSION=3.3.9
 # postgresql18-client：备份/还原依赖 pg_dump / pg_restore；客户端版本必须 ≥ 数据库版本
 # （默认 pgvector:pg18），高版本客户端可向下兼容 dump 旧版服务端。
 ARG PG_CLIENT_PKG=postgresql18-client
-RUN apk add --no-cache ca-certificates tzdata zip curl unzip ${PG_CLIENT_PKG} \
- && curl -fsSL "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_${TARGETARCH}.zip" -o /tmp/nuclei.zip \
- && unzip -j /tmp/nuclei.zip nuclei -d /usr/local/bin \
- && chmod +x /usr/local/bin/nuclei \
- && rm -f /tmp/nuclei.zip \
- && nuclei -version || true
+# Mandatory packages: a failure here must fail the build (the trailing
+# "|| true" used to ship an image without curl / pg_dump silently).
+RUN apk add --no-cache ca-certificates tzdata zip curl unzip ${PG_CLIENT_PKG}
+# nuclei is optional (web scanning): when GitHub is unreachable the image still
+# builds without it, but a downloaded binary must match the release checksums.
+RUN f="nuclei_${NUCLEI_VERSION}_linux_${TARGETARCH}.zip"; \
+    base="https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}"; \
+    if curl -fsSL "$base/$f" -o "/tmp/$f" && curl -fsSL "$base/nuclei_${NUCLEI_VERSION}_checksums.txt" -o /tmp/nuclei.sums; then \
+      cd /tmp && grep " ${f}\$" nuclei.sums > nuclei.sum && sha256sum -c nuclei.sum || { echo "nuclei checksum mismatch" >&2; exit 1; }; \
+      unzip -j "/tmp/$f" nuclei -d /usr/local/bin && chmod +x /usr/local/bin/nuclei && nuclei -version || exit 1; \
+    else \
+      echo "WARN: nuclei not downloaded; web scanning is unavailable in this image" >&2; \
+    fi; \
+    rm -f "/tmp/$f" /tmp/nuclei.sums /tmp/nuclei.sum
 WORKDIR /app
 
 COPY --from=builder /out/aiops-server /app/aiops-server
@@ -105,7 +113,9 @@ RUN cd /tmp && zip -r /app/dist/plugins.zip plugins/ && rm -rf /tmp/plugins \
       > /app/dist/aiops-agent-windows-amd64-win2012.exe.sha256
 
 EXPOSE 8529
-HEALTHCHECK --interval=15s --timeout=5s --retries=3 CMD wget -qO- http://127.0.0.1:8529/healthz || exit 1
+# Probe both schemes: with AIOPS_TLS_CERT set the server listens HTTPS only and
+# the plain-HTTP probe marked a healthy container unhealthy.
+HEALTHCHECK --interval=15s --timeout=5s --retries=3 CMD curl -fsS -o /dev/null http://127.0.0.1:8529/healthz || curl -fsSk -o /dev/null https://127.0.0.1:8529/healthz || exit 1
 VOLUME ["/app/data"]
 
 # 备份目录落盘到持久化卷，避免容器重建后丢失

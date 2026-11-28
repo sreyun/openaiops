@@ -3534,5 +3534,6 @@ window.DICT_EN = {
   "ws.ai_finding_title": "AI · advice for this finding",
   "ws.ai_finding_hint": "Analysing whether this finding is real, its impact and the fix…",
   "ws.ai_apply_status": "Apply the suggested status",
-  "ws.ai_status_unclear": "No clear status recommendation in the reply; choose one manually"
+  "ws.ai_status_unclear": "No clear status recommendation in the reply; choose one manually",
+  "sql.run_busy": "A query is still running; stop it first"
 };

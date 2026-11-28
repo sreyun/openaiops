@@ -15,7 +15,10 @@ $ErrorActionPreference = "Stop"
 
 function New-RandomString([int]$length, [string]$alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") {
     $bytes = New-Object byte[] $length
-    [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+    # RandomNumberGenerator::Fill only exists on .NET Core / PowerShell 7; Create().GetBytes
+    # works on Windows PowerShell 5.1 too (Fill made the script always fail there).
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
     $sb = New-Object System.Text.StringBuilder
     foreach ($b in $bytes) {
         [void]$sb.Append($alphabet[$b % $alphabet.Length])

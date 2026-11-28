@@ -10,8 +10,13 @@ set -euo pipefail
 BASE="${BASE:-http://127.0.0.1:8529}"
 INCIDENT_ID="${INCIDENT_ID:?set INCIDENT_ID}"
 API="$BASE/api/v1"
-ONE_CLICK="${ONE_CLICK:-1}"
-FORCE="${FORCE:-1}"
+# The one-click demo writes synthetic evidence into the incident: opt-in only.
+ONE_CLICK="${ONE_CLICK:-0}"
+FORCE="${FORCE:-0}"
+if [[ "$ONE_CLICK" == "1" && "${DEMO_CONFIRM:-}" != "yes" ]]; then
+  echo "ONE_CLICK=1 会向事件 #$INCIDENT_ID 写入演示用的合成证据；确认请同时设置 DEMO_CONFIRM=yes" >&2
+  exit 2
+fi
 
 cookie_jar="$(mktemp)"
 cleanup() { rm -f "$cookie_jar"; }

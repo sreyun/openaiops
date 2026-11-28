@@ -91,7 +91,31 @@ PG_PASSWORD=$(gen_pg_password)
 INSTALL_TOKEN=$(gen_install_token)
 
 echo "==> 写入随机密钥到 $ENV_FILE"
-if [ -f .env.example.tmp ]; then
+# 已有 .env 时绝不整体重写：AIOPS_SECRET_KEY 一换，库里加密存储的所有凭据都解不开；
+# POSTGRES_PASSWORD 一换，已初始化的数据库就连不上。只补写缺失/为空的项，
+# FORCE=1 才整体重写（先留时间戳备份）。与 secure-compose.ps1 的幂等语义一致。
+fill_env_key() {
+  k="$1"; v="$2"
+  if grep -q "^$k=." "$ENV_FILE"; then return 0; fi
+  if grep -q "^$k=" "$ENV_FILE"; then
+    tmp=$(mktemp)
+    awk -v k="$k" -v v="$v" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$ENV_FILE" > "$tmp" && cat "$tmp" > "$ENV_FILE"
+    rm -f "$tmp"
+  else
+    printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"
+  fi
+}
+if [ -f "$ENV_FILE" ] && [ "${FORCE:-0}" = "1" ]; then
+  cp "$ENV_FILE" "$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
+  echo "==> FORCE=1：已备份原 $ENV_FILE，将整体重写"
+fi
+if [ -f "$ENV_FILE" ] && [ "${FORCE:-0}" != "1" ]; then
+  echo "==> $ENV_FILE 已存在：保留已有密钥，仅补写缺失或为空的项（FORCE=1 才整体重写）"
+  fill_env_key POSTGRES_PASSWORD "$PG_PASSWORD"
+  fill_env_key AIOPS_SECRET_KEY "$SECRET_KEY"
+  fill_env_key AIOPS_INSTALL_TOKEN "$INSTALL_TOKEN"
+  rm -f .env.example.tmp
+elif [ -f .env.example.tmp ]; then
   awk -v secret="$SECRET_KEY" -v pg="$PG_PASSWORD" -v tok="$INSTALL_TOKEN" '
     /^POSTGRES_PASSWORD=/ { print "POSTGRES_PASSWORD=" pg; next }
     /^AIOPS_SECRET_KEY=/ { print "AIOPS_SECRET_KEY=" secret; next }

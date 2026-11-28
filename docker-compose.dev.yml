@@ -61,7 +61,10 @@ services:
         GO_VERSION: ${GO_VERSION:-1.26}
 
   # 营销官网（SQLite 永久保存访问/登记信息；基础镜像走国内源）
+  # Opt-in (docker compose --profile website up): ./website is not part of the
+  # open-source repository, so building it by default broke the documented dev start.
   aiops-website:
+    profiles: ["website"]
     image: aiops-website:dev
     build:
       context: ./website
@@ -73,7 +76,7 @@ services:
       - "127.0.0.1:${WEBSITE_PORT:-8090}:8090"
     environment:
       - TZ=${TZ:-Asia/Shanghai}
-      - WEBSITE_ADMIN_PASSWORD=${WEBSITE_ADMIN_PASSWORD:-aiops2026}
+      - WEBSITE_ADMIN_PASSWORD=${WEBSITE_ADMIN_PASSWORD:-} # no well-known default password
       - WEBSITE_DB=/app/data/website.db
     volumes:
       - ./website/data:/app/data

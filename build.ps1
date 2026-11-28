@@ -10,10 +10,21 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # 1. 获取最新 Git tag
-$tag = & git -C $root describe --tags 2>$null
-if (-not $tag) {
-  $commit = & git -C $root rev-parse --short HEAD 2>$null
-  $tag = if ($commit) { "dev-$commit" } else { "dev" }
+# Windows PowerShell 5.1 turns a native command's stderr into a terminating error
+# under $ErrorActionPreference=Stop, even with 2>$null: a checkout without tags
+# aborted the build here instead of falling back to dev-<commit>.
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+  $tag = & git -C $root describe --tags 2>$null
+  if ($LASTEXITCODE -ne 0) { $tag = $null }
+  if (-not $tag) {
+    $commit = & git -C $root rev-parse --short HEAD 2>$null
+    if ($LASTEXITCODE -ne 0) { $commit = $null }
+    $tag = if ($commit) { "dev-$commit" } else { "dev" }
+  }
+} finally {
+  $ErrorActionPreference = $prevEAP
 }
 Write-Host "构建版本: $tag" -ForegroundColor Cyan
 

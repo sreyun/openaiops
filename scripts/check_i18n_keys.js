@@ -47,3 +47,5 @@ console.log("missing in en      :", missingEn.length);
 if (missingZh.length) console.log("\n--- used but MISSING in zh-CN ---\n  " + missingZh.join("\n  "));
 if (missingEn.length) console.log("\n--- used but MISSING in en ---\n  " + missingEn.join("\n  "));
 console.log("\nKEYS_OK=" + (missingZh.length === 0 && missingEn.length === 0));
+// Non-zero exit so CI / scripts can gate on it (it used to always exit 0).
+process.exitCode = (missingZh.length === 0 && missingEn.length === 0) ? 0 : 1;

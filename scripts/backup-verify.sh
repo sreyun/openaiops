@@ -18,8 +18,11 @@ BACKUP_DIR="${BACKUP_DIR:-${AIOPS_BACKUP_DIR:-./backups}}"
 PG_DUMP_FILE=""
 VM_FILE=""
 REC_FILE=""
-PG_IMAGE="${PG_IMAGE:-postgres:16-alpine}"
-VM_IMAGE="${VM_IMAGE:-victoriametrics/victoria-metrics:v1.102.0}"
+# The drill must restore with the SAME major versions the stack runs: a pg18
+# dump does not restore into postgres:16 (and pgvector objects need pgvector).
+# Defaults follow POSTGRES_IMAGE / VM_IMAGE (as in .env) when set.
+PG_IMAGE="${PG_IMAGE:-${POSTGRES_IMAGE:-pgvector/pgvector:pg18}}"
+VM_IMAGE="${VM_IMAGE:-victoriametrics/victoria-metrics:latest}"
 KEEP=0
 SKIP_VM_IMPORT=0
 
@@ -72,12 +75,14 @@ else
       -p "127.0.0.1:${PGPORT_T}:5432" "$PG_IMAGE")
   DSN="postgres://postgres:drill@127.0.0.1:${PGPORT_T}/aiops_drill?sslmode=disable"
   echo -n "  等待 PostgreSQL 就绪"
+  # Probe over TCP with the target database, the way pg_restore connects: the
+  # unix-socket check passes during the image's init phase, before TCP is up.
   for _ in $(seq 1 60); do
-    if docker exec "$CID_PG" pg_isready -U postgres >/dev/null 2>&1; then break; fi
+    if docker exec "$CID_PG" pg_isready -h 127.0.0.1 -U postgres -d aiops_drill >/dev/null 2>&1; then break; fi
     echo -n "."; sleep 1
   done
   echo
-  if docker exec "$CID_PG" pg_isready -U postgres >/dev/null 2>&1; then
+  if docker exec "$CID_PG" pg_isready -h 127.0.0.1 -U postgres -d aiops_drill >/dev/null 2>&1; then
     ok "一次性 PostgreSQL 已就绪"
     if docker exec -i "$CID_PG" pg_restore --no-owner --dbname "postgres://postgres:drill@127.0.0.1:5432/aiops_drill" \
          < "$PG_DUMP_FILE" >/tmp/aiops-drill-restore.log 2>&1; then
@@ -97,7 +102,9 @@ else
     MIG=$(q "SELECT coalesce(max(version),0) FROM schema_migrations")
     [[ "${MIG:-0}" -gt 0 ]] && ok "迁移版本最高 $MIG" || bad "schema_migrations 为空（升级后备份？）"
     # 审计链是合规承诺，抽查它在还原后仍然连得上
-    CHAIN=$(q "SELECT count(*) FROM audit_log WHERE hash IS NOT NULL AND hash<>''" || true)
+    # The chain lives in content_hash (audit_log and the partitioned audit_log_p);
+    # there is no "hash" column, so the old query always skipped.
+    CHAIN=$(q "SELECT (SELECT count(*) FROM audit_log WHERE content_hash<>'') + coalesce((SELECT count(*) FROM audit_log_p WHERE content_hash<>''),0)" 2>/dev/null || q "SELECT count(*) FROM audit_log WHERE content_hash<>''" || true)
     [[ -n "$CHAIN" ]] && ok "审计链哈希列可读（$CHAIN 行带哈希）" || skip "审计链列不可读（旧版本备份）"
   else
     bad "一次性 PostgreSQL 未就绪"
@@ -132,8 +139,15 @@ else
       if gzip -dc "$VM_FILE" | curl -fsS --data-binary @- \
             "http://127.0.0.1:${VMPORT_T}/api/v1/import/native" >/dev/null 2>&1; then
         ok "时序回灌成功（/api/v1/import/native）"
-        sleep 3
-        SERIES=$(curl -fsS "http://127.0.0.1:${VMPORT_T}/api/v1/series/count" 2>/dev/null | grep -o '"[0-9]*"' | head -1 | tr -d '"' || echo 0)
+        # series/count answers {"status":"success","data":[N]} (N unquoted); the
+        # old quoted-number grep always read 0. Freshly imported data needs a
+        # moment before it is searchable, so retry briefly.
+        SERIES=0
+        for _ in $(seq 1 10); do
+          sleep 2
+          SERIES=$(curl -fsS "http://127.0.0.1:${VMPORT_T}/api/v1/series/count" 2>/dev/null | grep -o '"data":\[[0-9]*' | grep -o '[0-9]*$' || echo 0)
+          [[ "${SERIES:-0}" -gt 0 ]] && break
+        done
         [[ "${SERIES:-0}" -gt 0 ]] && ok "回灌后可查到 $SERIES 条时间序列" || bad "回灌后查不到任何序列"
       else
         bad "时序回灌失败"

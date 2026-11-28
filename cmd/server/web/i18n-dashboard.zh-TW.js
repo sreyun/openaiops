@@ -3534,5 +3534,6 @@ window.DICT_TW = {
   "ws.ai_finding_title": "AI · 單條漏洞建議",
   "ws.ai_finding_hint": "正在分析本條 finding 的真偽、影響與修復步驟…",
   "ws.ai_apply_status": "依建議更新狀態",
-  "ws.ai_status_unclear": "未從回覆中識別到明確狀態建議，請手動選擇"
+  "ws.ai_status_unclear": "未從回覆中識別到明確狀態建議，請手動選擇",
+  "sql.run_busy": "查詢仍在進行，請先停止目前查詢"
 };

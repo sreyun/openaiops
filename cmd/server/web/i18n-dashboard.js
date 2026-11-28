@@ -3596,7 +3596,8 @@
   "ws.ai_finding_title": "AI · 单条漏洞建议",
   "ws.ai_finding_hint": "正在分析本条 finding 的真伪、影响与修复步骤…",
   "ws.ai_apply_status": "按建议更新状态",
-  "ws.ai_status_unclear": "未从回复中识别到明确状态建议，请手动选择"
+  "ws.ai_status_unclear": "未从回复中识别到明确状态建议，请手动选择",
+  "sql.run_busy": "查询仍在进行，请先停止当前查询"
 };
 
   // English mirror (scripts/build_i18n_en.js) & Traditional Chinese mirror

@@ -52,6 +52,11 @@ func main() {
 			pr.Out.Host = h
 			pr.Out.Header.Set("X-Forwarded-Host", h)
 		}
+		// Client-supplied identity headers must never pass through: the server can
+		// be configured to trust CF-Connecting-IP, and anyone could spoof it here.
+		for _, h := range []string{"CF-Connecting-IP", "True-Client-IP", "X-Client-IP"} {
+			pr.Out.Header.Del(h)
+		}
 		client := peerIP(pr.In)
 		if client == "" {
 			return
@@ -70,6 +75,10 @@ func main() {
 		Addr:              *listen,
 		Handler:           proxy,
 		ReadHeaderTimeout: 15 * time.Second,
+		// Idle keep-alive connections are released; hijacked WebSocket and
+		// streaming connections are not idle and are unaffected.
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 1 << 20,
 	}
 
 	go func() {

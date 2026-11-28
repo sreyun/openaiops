@@ -1,14 +1,16 @@
 #!/bin/bash
 set -e
 
-SERVER="192.168.30.15"
-USER="root"
-REMOTE_PATH="/opt/aiops-monitor"
-SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+# Target is configurable; host keys are verified (accept-new trusts a host on
+# first contact and refuses a changed key afterwards — never disable checking).
+SERVER="${SERVER:-192.168.30.15}"
+USER="${DEPLOY_USER:-root}"
+REMOTE_PATH="${REMOTE_PATH:-/opt/aiops-monitor}"
+SSH_OPTS="${SSH_OPTS:--o StrictHostKeyChecking=accept-new}"
 
 echo "========================================"
 echo "部署 AIOps 服务端到 $SERVER"
-echo "（若 SSH 需要密码，请先配置密钥或手动输入；脚本已关闭 host key 校验）"
+echo "（若 SSH 需要密码，请先配置密钥或手动输入；首次连接会记录主机指纹，之后指纹变化将拒绝连接）"
 echo "========================================"
 echo
 

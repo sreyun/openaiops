@@ -56,13 +56,18 @@ function Invoke-VersionProbe {
   $p.StartInfo = $psi
   try {
     [void]$p.Start()
-    # Drain both pipes before waiting. The other order deadlocks the moment a
-    # pipe buffer fills: the child blocks on write, we block on WaitForExit.
-    $txt = ('' + $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()).Trim()
+    # Drain both pipes ASYNCHRONOUSLY, then wait with the timeout. Synchronous
+    # ReadToEnd blocks until EOF before the timed wait even starts, so a hung
+    # binary was never killed; reading after WaitForExit instead deadlocks once
+    # a pipe buffer fills (the child blocks on write).
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
       try { $p.Kill() } catch {}
       return [pscustomobject]@{ ExitCode = -1; Output = ("version probe timed out after " + $TimeoutSec + "s") }
     }
+    [void]$outTask.Wait(2000); [void]$errTask.Wait(2000)
+    $txt = ('' + $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }) + $(if ($errTask.IsCompleted) { $errTask.Result } else { '' })).Trim()
     $code = $null
     try { $code = [int]$p.ExitCode } catch { $code = $null }
     return [pscustomobject]@{ ExitCode = $code; Output = $txt }
