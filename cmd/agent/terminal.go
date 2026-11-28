@@ -1777,6 +1777,9 @@ func streamPTYFramed(ptyReader io.Reader, w io.Writer, zmChan <-chan []byte, fil
 	// When parseZmFrame returns nil (incomplete frame), the remaining bytes
 	// are saved here and prepended to the next chunk.
 	var zmAccum []byte
+	// zmDataMore: a binary ZDATA frame is still streaming subpackets (ZCRCG /
+	// ZCRCQ), which arrive without a header; zmData32 is its CRC width.
+	var zmDataMore, zmData32 bool
 
 	// processZmFrames parses and handles ZMODEM frames from a byte slice.
 	// It also detects sz (ZFILE arriving while zmNeedDetect is true).
@@ -1784,13 +1787,71 @@ func streamPTYFramed(ptyReader io.Reader, w io.Writer, zmChan <-chan []byte, fil
 		zmBuf := append(zmAccum, chunk...)
 		zmAccum = nil
 		for len(zmBuf) > 0 {
-			frame, consumed, _ := parseZmFrame(zmBuf)
+			var frame *ZmFrame
+			if zmDataMore {
+				payload, consumed, end, err := parseZmSubpackets(zmBuf, zmData32, false)
+				if err != nil {
+					// Corrupt subpacket: drop it and resynchronise on the next header
+					// (the sender retransmits after our ZRPOS / timeout).
+					slog.Warn("ZMODEM 数据子包校验失败", "err", err)
+					zmDataMore = false
+					if idx := IndexZmodemHeader(zmBuf[1:]); idx >= 0 {
+						zmBuf = zmBuf[1+idx:]
+						continue
+					}
+					break
+				}
+				if consumed == 0 {
+					zmAccum = append(zmAccum, zmBuf...)
+					break
+				}
+				zmBuf = zmBuf[consumed:]
+				zmDataMore = end != ZCRCE && end != ZCRCW
+				frame = &ZmFrame{Type: ZDATA, Data: payload, Bin: true, Is32: zmData32, End: end, More: zmDataMore}
+			} else {
+				f, consumed, err := parseZmFrame(zmBuf)
+				if err != nil && f == nil {
+					// Malformed header / CRC error: skip to the next header prefix.
+					if idx := IndexZmodemHeader(zmBuf[1:]); idx >= 0 {
+						zmBuf = zmBuf[1+idx:]
+						continue
+					}
+					zmBuf = nil
+					break
+				}
+				frame = f
+				if frame != nil {
+					zmBuf = zmBuf[consumed:]
+					if frame.Type == ZDATA && frame.Bin && frame.More {
+						zmDataMore, zmData32 = true, frame.Is32
+					}
+				}
+			}
 			if frame == nil {
-				// Partial frame — save remaining bytes for next chunk
+				// Partial frame — save remaining bytes for next chunk. A ZMODEM
+				// session that produces no parsable frame for zmMaxAccum bytes is
+				// not one (aborted sz/rz, line noise, a binary that happened to
+				// print the ZRQINIT prefix): leave ZMODEM mode, cancel the peer and
+				// hand the bytes back to the terminal. Before, terminal output was
+				// swallowed for good and zmAccum grew without bound.
+				if len(zmBuf) > zmMaxAccum {
+					slog.Warn("ZMODEM 长时间无有效帧，退出文件传输模式", "buffered", len(zmBuf))
+					if w2, ok := ptyReader.(io.Writer); ok {
+						_, _ = w2.Write(zmCancelSeq)
+					}
+					writeFrame(w, 'O', zmBuf)
+					inZmodem = false
+					zmSession = nil
+					zmAccum = nil
+					zmNeedDetect = false
+					zmDataMore = false
+					uploadBuf = nil
+					uploadReady = false
+					break
+				}
 				zmAccum = append(zmAccum, zmBuf...)
 				break
 			}
-			zmBuf = zmBuf[consumed:]
 
 			// sz detection: ZFILE arrived while we're waiting to distinguish sz vs rz
 			if zmNeedDetect && frame.Type == ZFILE {
@@ -1812,8 +1873,10 @@ func streamPTYFramed(ptyReader io.Reader, w io.Writer, zmChan <-chan []byte, fil
 						fsize = info.Size
 					}
 				}
-				zmJSON := fmt.Sprintf(`{"type":"sz","filename":"%s","size":%d}`, fname, fsize)
-				writeFrame(w, 'Z', []byte(zmJSON))
+				// json.Marshal: the file name comes from the remote side and may hold
+				// quotes / backslashes that broke the hand-built JSON.
+				zmJSON, _ := json.Marshal(map[string]any{"type": "sz", "filename": fname, "size": fsize})
+				writeFrame(w, 'Z', zmJSON)
 				slog.Info("ZMODEM检测为sz(下载)", "filename", fname, "size", fsize)
 			}
 
@@ -1854,6 +1917,7 @@ func streamPTYFramed(ptyReader io.Reader, w io.Writer, zmChan <-chan []byte, fil
 				inZmodem = false
 				zmSession = nil
 				zmAccum = nil
+				zmDataMore = false
 				uploadBuf = nil
 				uploadReady = false
 				break
@@ -1916,6 +1980,7 @@ func streamPTYFramed(ptyReader io.Reader, w io.Writer, zmChan <-chan []byte, fil
 
 					// Enter ZMODEM mode
 					inZmodem = true
+					zmDataMore = false
 					zmSession = NewZmSession()
 					zmSession.State = zmInit
 

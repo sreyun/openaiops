@@ -101,7 +101,11 @@ func IndexZmodemHeader(data []byte) int {
 type ZmFrame struct {
 	Type  byte
 	Flags [4]byte // ZP0-ZP3 (little-endian: f0,f1,f2,f3)
-	Data  []byte  // payload (hex-decoded or raw)
+	Data  []byte  // payload (hex-decoded or, for binary frames, unescaped subpacket data)
+	Bin   bool    // binary header: Data is already the decoded file data
+	Is32  bool    // CRC-32 framing
+	End   byte    // frame end of the last data subpacket (ZCRCE/G/Q/W), 0 if none
+	More  bool    // ZDATA continues: further subpackets follow without a header
 }
 
 // ZFileInfo is the metadata extracted from a ZFILE frame.
@@ -114,6 +118,13 @@ type ZFileInfo struct {
 }
 
 // ---- Frame parsing ----
+
+// zmMaxAccum bounds the bytes buffered while waiting for a parsable ZMODEM
+// frame before ZMODEM mode is abandoned.
+const zmMaxAccum = 64 << 10
+
+// zmCancelSeq is the ZMODEM abort sequence (8 x CAN followed by 8 x BS).
+var zmCancelSeq = []byte{0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08}
 
 // parseZmFrame parses a ZMODEM frame from the beginning of data.
 // Returns the frame, number of bytes consumed, and error.
@@ -176,130 +187,6 @@ func parseHexFrame(data []byte) (*ZmFrame, int, error) {
 		consumed++
 	}
 	return f, consumed, nil
-}
-
-// parseBinFrame parses a binary ZMODEM header.
-// Format: *\x18A [type][flags:4] [payload...] [crc:2]  (bin-16)
-//
-//	*\x18C [type][flags:4] [payload...] [crc:4]  (bin-32)
-//
-// For ZDATA frames, also extracts subpacket data from the bytes following
-// the binary header. ZDATA subpackets are: ZDLE [subType] [data] [CRC16:2].
-func parseBinFrame(data []byte, is32 bool) (*ZmFrame, int, error) {
-	headerLen := 3 // *\x18 + type byte
-	if len(data) < headerLen+4 {
-		return nil, 0, nil
-	}
-
-	pos := 3
-	typ := data[pos]
-	pos++
-	if pos+4 > len(data) {
-		return nil, 0, nil
-	}
-	var flags [4]byte
-	copy(flags[:], data[pos:pos+4])
-	pos += 4
-
-	// The payload extends until we find a valid subpacket header or end of data.
-	// Binary headers don't have an explicit length; data is terminated by a
-	// ZDLE escape followed by a subpacket end type.
-	// For simplicity, we read the payload until the next ZDLE or end of data.
-	payloadStart := pos
-	crcLen := 2
-	if is32 {
-		crcLen = 4
-	}
-	// Binary header: payload is between flags and CRC
-	// For ZFILE, the payload is the file metadata (null-separated)
-	// For ZDATA, there's usually no payload in the header (data follows in subpackets)
-	// We need to find the end of the payload.
-	// The CRC follows the payload. But we don't know the payload length.
-	// Strategy: scan for ZDLE followed by ZCRCE/ZCRCG/ZCRCQ/ZCRCW (subpacket end)
-	// or for the next header prefix.
-	payloadEnd := pos
-	for payloadEnd < len(data)-crcLen {
-		// Check for ZDLE + subpacket end
-		if data[payloadEnd] == ZDLE && payloadEnd+1 < len(data) {
-			next := data[payloadEnd+1]
-			if next == ZCRCE || next == ZCRCG || next == ZCRCQ || next == ZCRCW {
-				break
-			}
-		}
-		payloadEnd++
-	}
-
-	payload := data[payloadStart:payloadEnd]
-	consumed := payloadEnd + crcLen
-
-	f := &ZmFrame{Type: typ, Flags: flags}
-	if len(payload) > 0 {
-		f.Data = make([]byte, len(payload))
-		copy(f.Data, payload)
-	}
-
-	// For ZDATA frames, extract subpacket data from the bytes following the
-	// binary header. The subpackets are: ZDLE [subType] [fileData] [CRC16:2].
-	// Without this, sz downloads silently produce zero-byte files.
-	if typ == ZDATA {
-		subData, subConsumed := extractSubpacketsFromStream(data[consumed:])
-		if len(subData) > 0 {
-			f.Data = append(f.Data, subData...)
-		}
-		consumed += subConsumed
-	}
-
-	return f, consumed, nil
-}
-
-// extractSubpacketsFromStream extracts file data from ZDATA subpackets in a
-// raw byte stream. Each subpacket is: ZDLE [subType] [data] [CRC16:2].
-// Returns extracted file data and total bytes consumed.
-func extractSubpacketsFromStream(data []byte) (fileData []byte, consumed int) {
-	pos := 0
-	for pos < len(data) {
-		// Find ZDLE
-		zdleIdx := bytes.IndexByte(data[pos:], ZDLE)
-		if zdleIdx < 0 {
-			break
-		}
-		pos += zdleIdx
-		if pos+1 >= len(data) {
-			break
-		}
-		subType := data[pos+1]
-		// Check if it's a valid subpacket type
-		if subType != ZCRCE && subType != ZCRCG && subType != ZCRCQ && subType != ZCRCW {
-			// Not a valid subpacket — might be start of next frame
-			break
-		}
-		// Data starts at pos+2, ends at next ZDLE (minus CRC16) or end of data (minus CRC16)
-		dataStart := pos + 2
-		if dataStart+2 > len(data) {
-			break // not enough data for CRC16
-		}
-		// Find the next ZDLE to determine the end of this subpacket
-		nextZdle := bytes.IndexByte(data[dataStart:], ZDLE)
-		var dataEnd int
-		if nextZdle < 0 {
-			// Last subpacket — data extends to end-2 (CRC16)
-			dataEnd = len(data) - 2
-		} else {
-			// Data extends to the next ZDLE position minus 2 (CRC16)
-			dataEnd = dataStart + nextZdle - 2
-		}
-		if dataEnd > dataStart {
-			fileData = append(fileData, data[dataStart:dataEnd]...)
-		}
-		// Move past this subpacket
-		if nextZdle < 0 {
-			consumed = len(data)
-			break
-		}
-		pos = dataStart + nextZdle
-		consumed = pos
-	}
-	return fileData, consumed
 }
 
 // ---- Frame building ----
@@ -498,11 +385,12 @@ func (s *ZmSession) HandleFrame(f *ZmFrame) [][]byte {
 		// File data — may be raw (from binary frame with subpackets already
 		// extracted) or subpacket-wrapped (from hex frame).
 		s.State = zmData
-		data := extractZdataPayload(f.Data)
-		if len(data) == 0 {
-			// No subpacket structure found — use raw data directly
-			// (binary ZDATA frames already have subpackets extracted by parseBinFrame)
-			data = f.Data
+		data := f.Data
+		if !f.Bin {
+			// Legacy hex-encoded ZDATA carrying raw subpackets.
+			if d := extractZdataPayload(f.Data); len(d) > 0 {
+				data = d
+			}
 		}
 		if len(data) > 0 {
 			// Cap in-memory accumulation so a huge/malicious transfer can't OOM
@@ -515,8 +403,15 @@ func (s *ZmSession) HandleFrame(f *ZmFrame) [][]byte {
 			s.DataBuf.Write(data)
 			s.CRC32 = crc32.Update(s.CRC32, crc32.IEEETable, data)
 		}
-		// Send ZACK
-		responses = append(responses, buildZackFrame(f.Flags))
+		// ZACK only where the sender waits for one (ZCRCQ / ZCRCW), carrying the
+		// receive position; ZCRCG / ZCRCE subpackets expect no response.
+		if f.Bin {
+			if f.End == ZCRCQ || f.End == ZCRCW {
+				responses = append(responses, buildZackFrame(zmPosFlags(s.DataBuf.Len())))
+			}
+		} else {
+			responses = append(responses, buildZackFrame(f.Flags))
+		}
 
 	case ZEOF:
 		// End of file
@@ -622,18 +517,30 @@ func parseZFileInfo(data []byte) *ZFileInfo {
 	if len(parts) >= 1 && parts[0] != "" {
 		info.Name = parts[0]
 	}
+	// The second NUL-terminated field is space separated (spec): length
+	// (decimal), mtime (octal), mode (octal), serial (decimal), ...
 	if len(parts) >= 2 {
-		info.Size, _ = strconv.ParseInt(parts[1], 10, 64)
+		f := strings.Fields(parts[1])
+		if len(f) >= 1 {
+			info.Size, _ = strconv.ParseInt(f[0], 10, 64)
+		}
+		if len(f) >= 2 {
+			info.Mtime, _ = strconv.ParseInt(f[1], 8, 64)
+		}
+		if len(f) >= 3 {
+			mode, _ := strconv.ParseUint(f[2], 8, 32)
+			info.Mode = uint32(mode)
+		}
+		if len(f) >= 4 {
+			info.Serial, _ = strconv.Atoi(f[3])
+		}
 	}
-	if len(parts) >= 3 {
-		mode, _ := strconv.ParseUint(parts[2], 8, 32)
-		info.Mode = uint32(mode)
+	// Only the base name: the peer chooses the path.
+	if i := strings.LastIndexAny(info.Name, "/\\"); i >= 0 {
+		info.Name = info.Name[i+1:]
 	}
-	if len(parts) >= 4 {
-		info.Serial, _ = strconv.Atoi(parts[3])
-	}
-	if len(parts) >= 5 {
-		info.Mtime, _ = strconv.ParseInt(parts[4], 10, 64)
+	if info.Name == "" || info.Name == "." || info.Name == ".." {
+		info.Name = "download.dat"
 	}
 	return info
 }
