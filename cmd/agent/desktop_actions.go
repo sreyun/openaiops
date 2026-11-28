@@ -138,10 +138,12 @@ func deskMetaExtras(inp deskInput, viewOnly bool) map[string]any {
 	return out
 }
 
-func handleDeskAction(cap deskCapture, inp deskInput, payload []byte, screenW, screenH int, fileTxChan chan<- []byte) {
+// handleDeskAction runs one action and acks it. It reports whether the action
+// changed the display mode, so the session can re-read capture geometry.
+func handleDeskAction(cap deskCapture, inp deskInput, payload []byte, screenW, screenH int, fileTxChan chan<- []byte) (geometryChanged bool) {
 	var req deskActionRequest
 	if json.Unmarshal(payload, &req) != nil || req.Action == "" {
-		return
+		return false
 	}
 	if req.ScreenW <= 0 {
 		req.ScreenW = screenW
@@ -177,6 +179,10 @@ func handleDeskAction(cap deskCapture, inp deskInput, payload []byte, screenW, s
 	default:
 		err = fmt.Errorf("unknown action %q", req.Action)
 	}
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "set_resolution", "reset_resolution":
+		geometryChanged = err == nil
+	}
 	ack := map[string]any{
 		"action_ack": true,
 		"action":     req.Action,
@@ -198,6 +204,7 @@ func handleDeskAction(cap deskCapture, inp deskInput, payload []byte, screenW, s
 	case <-time.After(3 * time.Second):
 		// Still log — operator must not see a silent no-op on CAD/unlock.
 	}
+	return geometryChanged
 }
 
 func deskDoCAD(inp deskInput) error {

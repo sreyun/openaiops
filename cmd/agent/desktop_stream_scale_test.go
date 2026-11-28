@@ -37,16 +37,17 @@ func TestDeskQualityEncodeScaleManualFallback(t *testing.T) {
 	}
 }
 
-func TestDerefInt(t *testing.T) {
-	v := 1440
-	if derefInt(&v, 1920) != 1440 {
-		t.Fatal("deref live")
+func TestDeskDimsGetOr(t *testing.T) {
+	var d deskDims
+	if w, h := d.getOr(1920, 1080); w != 1920 || h != 1080 {
+		t.Fatal("unset dims must fall back")
 	}
-	if derefInt(nil, 1920) != 1920 {
-		t.Fatal("deref nil")
+	d.set(1440, 900)
+	if w, h := d.getOr(1920, 1080); w != 1440 || h != 900 {
+		t.Fatal("live dims")
 	}
-	z := 0
-	if derefInt(&z, 1080) != 1080 {
-		t.Fatal("deref zero")
+	var nilDims *deskDims
+	if w, h := nilDims.getOr(1920, 1080); w != 1920 || h != 1080 {
+		t.Fatal("nil dims")
 	}
 }

@@ -9,11 +9,13 @@ import (
 	"image/jpeg"
 	"image/png"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -288,8 +290,37 @@ func (c *darwinCapture) Capture() (image.Image, error) {
 	b := img.Bounds()
 	c.mu.Lock()
 	c.w, c.h = b.Dx(), b.Dy()
+	// Retina: screencapture returns physical pixels while CGDisplayBounds (the
+	// monitor list, the origins) and cliclick / Quartz events use points.
+	// Remember pixels-per-point so input can convert back.
+	pw := 0
+	for idx, m := range c.monitors {
+		if m.ID == c.monitor || (c.monitor == 0 && idx == 0) {
+			pw = m.Width
+			break
+		}
+	}
 	c.mu.Unlock()
+	if pw > 0 && b.Dx() > 0 {
+		sc := float64(b.Dx()) / float64(pw)
+		if sc < 1 {
+			sc = 1
+		}
+		darwinBackingScale.Store(math.Float64bits(sc))
+	}
 	return img, nil
+}
+
+// darwinBackingScale is the captured display's pixels-per-point (2 on Retina).
+var darwinBackingScale atomic.Uint64
+
+func darwinPointScale() float64 {
+	if v := darwinBackingScale.Load(); v != 0 {
+		if sc := math.Float64frombits(v); sc >= 1 {
+			return sc
+		}
+	}
+	return 1
 }
 
 // darwinInput drives the mouse via cliclick (osascript cannot move the cursor to
@@ -379,8 +410,9 @@ elif action == "wheel":
 }
 
 func (i *darwinInput) MouseMove(x, y int) error {
+	sc := darwinPointScale() // frame pixels → screen points (Retina)
 	i.mu.Lock()
-	ax, ay := i.monX+x, i.monY+y
+	ax, ay := i.monX+int(float64(x)/sc), i.monY+int(float64(y)/sc)
 	i.lastX, i.lastY = ax, ay
 	hc := i.hasCliclick
 	i.mu.Unlock()

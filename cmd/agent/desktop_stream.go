@@ -370,6 +370,11 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 	}()
 
 	sw, sh := cap.Size()
+	// dims is the cross-goroutine copy of the screen size: the encoder owns
+	// sw/sh, the rx goroutine (input scaling, monitor switch) only reads / writes
+	// dims. They used to share sw/sh directly (data race).
+	var dims deskDims
+	dims.set(sw, sh)
 	mons := cap.Monitors()
 	clipOK := deskClipboardSupported()
 	// Resolve preferred codec before h264OK: on macOS prefer may lazily probe
@@ -500,6 +505,9 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 		var lastFullAt time.Time
 		tilesSinceKey := false // 自上一张整帧以来发过差分吗（决定要不要补关键帧）
 		for !stop.Load() {
+			if w, h := dims.get(); w > 0 && h > 0 {
+				sw, sh = w, h // a monitor switch on the rx goroutine
+			}
 			actMu.Lock()
 			inputHot := time.Since(lastActive) < 1800*time.Millisecond
 			actMu.Unlock()
@@ -609,6 +617,7 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 					syncDeskOrigin(cap, inp)
 					if nw, nh := cap.Size(); nw > 0 && nh > 0 && (nw != sw || nh != sh) {
 						sw, sh = nw, nh
+						dims.set(sw, sh)
 						js, _ := json.Marshal(map[string]any{"w": sw, "h": sh, "monitors": cap.Monitors()})
 						_ = writeTx(deskTxFrame('S', js))
 					}
@@ -649,6 +658,7 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 			// Keep mouse mapping in sync when RDP/DPI resizes the desktop mid-session.
 			if nw, nh := cap.Size(); nw > 0 && nh > 0 && (nw != sw || nh != sh) {
 				sw, sh = nw, nh
+				dims.set(sw, sh)
 				js, _ := json.Marshal(map[string]any{"w": sw, "h": sh, "monitors": cap.Monitors()})
 				_ = writeTx(deskTxFrame('S', js))
 			}
@@ -909,8 +919,13 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 	}
 
 	applyMonitor := func(id int) {
-		if id <= 0 {
-			return
+		if id <= 0 { // refresh the current monitor (after a display-mode change)
+			monMu.Lock()
+			id = currentMon.ID
+			monMu.Unlock()
+			if id <= 0 {
+				id = 1
+			}
 		}
 		_ = cap.SetMonitor(id)
 		syncDeskOrigin(cap, inp)
@@ -919,12 +934,13 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 				monMu.Lock()
 				currentMon = m
 				monMu.Unlock()
-				sw, sh = m.Width, m.Height
+				dims.set(m.Width, m.Height)
 				break
 			}
 		}
 		stopH264()
-		js, _ := json.Marshal(map[string]any{"w": sw, "h": sh, "monitors": cap.Monitors(), "monitor": id})
+		mw, mh := dims.get()
+		js, _ := json.Marshal(map[string]any{"w": mw, "h": mh, "monitors": cap.Monitors(), "monitor": id})
 		_ = writeTx(deskTxFrame('S', js))
 	}
 	syncDeskOrigin(cap, inp)
@@ -938,7 +954,7 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 		}
 		defer resp.Body.Close()
 		dr := newDeadlineReader(resp.Body, 90*time.Second)
-		readDeskFrames(dr, cap, inp, lang, &q, &qMu, touch, fileTxChan, &sw, &sh, applyMonitor, func(id int) {
+		readDeskFrames(dr, cap, inp, lang, &q, &qMu, touch, fileTxChan, &dims, applyMonitor, func(id int) {
 			// Quality updates repeat the current monitor (the browser sends one on
 			// every resize); only an actual change may restart the encoder.
 			monMu.Lock()
@@ -1221,14 +1237,34 @@ func mathMin(a, b float64) float64 {
 	return b
 }
 
-func derefInt(p *int, fallback int) int {
-	if p == nil || *p <= 0 {
-		return fallback
-	}
-	return *p
+// deskDims is a screen size shared between the desktop session goroutines.
+type deskDims struct{ w, h atomic.Int64 }
+
+func (d *deskDims) set(w, h int) {
+	d.w.Store(int64(w))
+	d.h.Store(int64(h))
 }
 
-func readDeskFrames(r io.Reader, cap deskCapture, inp deskInput, lang string, q *deskQuality, qMu *sync.Mutex, touch func(), fileTxChan chan<- []byte, screenW, screenH *int, applyMonitor, applyMonitorIfChanged func(int)) {
+func (d *deskDims) get() (int, int) {
+	if d == nil {
+		return 0, 0
+	}
+	return int(d.w.Load()), int(d.h.Load())
+}
+
+// getOr returns the size, substituting fallbacks for unset dimensions.
+func (d *deskDims) getOr(fw, fh int) (int, int) {
+	w, h := d.get()
+	if w <= 0 {
+		w = fw
+	}
+	if h <= 0 {
+		h = fh
+	}
+	return w, h
+}
+
+func readDeskFrames(r io.Reader, cap deskCapture, inp deskInput, lang string, q *deskQuality, qMu *sync.Mutex, touch func(), fileTxChan chan<- []byte, dims *deskDims, applyMonitor, applyMonitorIfChanged func(int)) {
 	var hdr [3]byte
 	type fileUploadState struct {
 		file     *os.File
@@ -1320,7 +1356,8 @@ func readDeskFrames(r io.Reader, cap deskCapture, inp deskInput, lang string, q 
 					}
 				}
 				applied := *q
-				eff := applied.encodeScale(derefInt(screenW, 1920), derefInt(screenH, 1080))
+				dw, dh := dims.getOr(1920, 1080)
+				eff := applied.encodeScale(dw, dh)
 				mon := nq.Monitor
 				qMu.Unlock()
 				if mon > 0 && applyMonitorIfChanged != nil {
@@ -1378,13 +1415,7 @@ func readDeskFrames(r io.Reader, cap deskCapture, inp deskInput, lang string, q 
 			if json.Unmarshal(payload, &ev) != nil {
 				continue
 			}
-			sw, sh := 1920, 1080
-			if screenW != nil && *screenW > 0 {
-				sw = *screenW
-			}
-			if screenH != nil && *screenH > 0 {
-				sh = *screenH
-			}
+			sw, sh := dims.getOr(1920, 1080)
 			x := int(ev.X)
 			y := int(ev.Y)
 			useNorm := false
@@ -1471,14 +1502,14 @@ func readDeskFrames(r io.Reader, cap deskCapture, inp deskInput, lang string, q 
 				_ = inp.Key(vk, ev.Down)
 			}
 		case 'A':
-			sw0, sh0 := 0, 0
-			if screenW != nil {
-				sw0 = *screenW
+			sw0, sh0 := dims.get()
+			// A resolution change alters the capture size: re-read the current
+			// monitor's geometry, restart the encoder and send fresh 'S' meta
+			// (the X11 grab otherwise kept the old -video_size and cropped or
+			// failed, and the H.264 pipe respawned every frame).
+			if handleDeskAction(cap, inp, payload, sw0, sh0, fileTxChan) && applyMonitor != nil {
+				applyMonitor(0)
 			}
-			if screenH != nil {
-				sh0 = *screenH
-			}
-			handleDeskAction(cap, inp, payload, sw0, sh0, fileTxChan)
 		case 'f':
 			var meta struct {
 				Filename   string `json:"filename"`
