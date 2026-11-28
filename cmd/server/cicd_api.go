@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -108,7 +109,11 @@ func (s *Server) handleCICDConnectionUpdate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := s.cfg.UpdateCICDConnection(id, c); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		status := http.StatusNotFound
+		if errors.Is(err, errCICDTokenReentry) {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "info",
@@ -137,13 +142,19 @@ func (s *Server) handleCICDConnectionTest(w http.ResponseWriter, r *http.Request
 	}
 	// Editing an existing connection sends a masked token — fall back to the stored one.
 	if stored, ok := s.resolveCICDConnection(c.ID); ok {
-		if c.Token == "" || strings.Contains(c.Token, "****") {
+		if c.Provider == "" {
+			c = stored
+		} else if c.Token == "" || strings.Contains(c.Token, "****") {
+			// 已存令牌只能发往它保存时的那个地址（见 cicdTokenTargetChanged）。
+			probe := c
+			validateCICDConnection(&probe)
+			if cicdTokenTargetChanged(probe, stored) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": errCICDTokenReentry.Error()})
+				return
+			}
 			c.Token = stored.Token
 		} else {
 			c.Token = encryptSecret(c.Token)
-		}
-		if c.Provider == "" {
-			c = stored
 		}
 	} else if c.Token != "" {
 		c.Token = encryptSecret(c.Token)

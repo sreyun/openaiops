@@ -713,6 +713,9 @@ func (h *SreyunCore) execK8sScale(args map[string]any) (string, error) {
 	if err != nil {
 		return "k8s_scale 参数无效：" + err.Error(), nil
 	}
+	if h.actorHostScope(scopeActorFromArgs(args)) != nil { // 与 /k8s 写接口同口径（requireK8sUnscoped）
+		return k8sScopedDeniedMsg, nil
+	}
 	if msg, blocked := h.sreyunWriteBlocked("k8s_scale", cid+"/"+ns+"/"+name, args); blocked {
 		return msg, nil
 	}
@@ -739,6 +742,9 @@ func (h *SreyunCore) execK8sRestart(args map[string]any) (string, error) {
 	cid, _ := args["cluster_id"].(string)
 	ns, _ := args["namespace"].(string)
 	name, _ := args["name"].(string)
+	if h.actorHostScope(scopeActorFromArgs(args)) != nil { // 与 /k8s 写接口同口径（requireK8sUnscoped）
+		return k8sScopedDeniedMsg, nil
+	}
 	if msg, blocked := h.sreyunWriteBlocked("k8s_restart", cid+"/"+ns+"/"+name, args); blocked {
 		return msg, nil
 	}

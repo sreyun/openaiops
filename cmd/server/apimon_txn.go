@@ -93,18 +93,74 @@ type txnResult struct {
 
 // txnState 是合成事务调度/状态的内存态。
 type txnState struct {
-	mu      sync.Mutex
-	status  map[string]txnResult
-	down    map[string]bool
-	lastRun map[string]time.Time
-	fail    map[string]int
-	ok      map[string]int
+	mu       sync.Mutex
+	status   map[string]txnResult
+	down     map[string]bool
+	lastRun  map[string]time.Time
+	fail     map[string]int
+	ok       map[string]int
+	inflight map[string]bool // 已派发未结束的事务：10 步×60s 的慢事务不会被每轮 sweep 重复叠加
 }
 
 func newTxnState() *txnState {
 	return &txnState{
 		status: map[string]txnResult{}, down: map[string]bool{},
 		lastRun: map[string]time.Time{}, fail: map[string]int{}, ok: map[string]int{},
+		inflight: map[string]bool{},
+	}
+}
+
+// tryDispatch marks transaction id in flight (see apiRunner.tryDispatch).
+func (ts *txnState) tryDispatch(id string, now time.Time, iv time.Duration, force bool) bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.inflight[id] {
+		return false
+	}
+	if !force {
+		if last := ts.lastRun[id]; !last.IsZero() && now.Sub(last) < iv {
+			return false
+		}
+	}
+	ts.lastRun[id] = now
+	ts.inflight[id] = true
+	return true
+}
+
+func (ts *txnState) clearInflight(id string) {
+	ts.mu.Lock()
+	delete(ts.inflight, id)
+	ts.mu.Unlock()
+}
+
+// gc drops the runtime state of transactions that no longer exist.
+func (ts *txnState) gc(live map[string]bool) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for id := range ts.lastRun {
+		if !live[id] && !ts.inflight[id] {
+			delete(ts.lastRun, id)
+		}
+	}
+	for id := range ts.status {
+		if !live[id] {
+			delete(ts.status, id)
+		}
+	}
+	for id := range ts.down {
+		if !live[id] {
+			delete(ts.down, id)
+		}
+	}
+	for id := range ts.fail {
+		if !live[id] {
+			delete(ts.fail, id)
+		}
+	}
+	for id := range ts.ok {
+		if !live[id] {
+			delete(ts.ok, id)
+		}
 	}
 }
 
@@ -204,7 +260,10 @@ func (ar *apiRunner) runTxn(t APITransaction) txnResult {
 // sweepTxn 按各事务的间隔调度执行（受 sem 限流 + panic 恢复）。
 func (ar *apiRunner) sweepTxn() {
 	now := time.Now()
-	for _, t := range ar.cfg.APITransactions() {
+	txns := ar.cfg.APITransactions()
+	live := make(map[string]bool, len(txns))
+	for _, t := range txns {
+		live[t.ID] = true
 		if !t.Enabled || len(t.Steps) == 0 {
 			continue
 		}
@@ -212,20 +271,16 @@ func (ar *apiRunner) sweepTxn() {
 		if iv < 5 {
 			iv = 60
 		}
-		ar.txn.mu.Lock()
-		last := ar.txn.lastRun[t.ID]
-		due := last.IsZero() || now.Sub(last) >= time.Duration(iv)*time.Second
-		if due {
-			ar.txn.lastRun[t.ID] = now
-		}
-		ar.txn.mu.Unlock()
-		if due {
+		if ar.txn.tryDispatch(t.ID, now, time.Duration(iv)*time.Second, false) {
 			go ar.probeTxnLimited(t)
 		}
 	}
+	ar.txn.gc(live)
 }
 
+// probeTxnLimited 的调用方必须先经 txnState.tryDispatch 标记在途。
 func (ar *apiRunner) probeTxnLimited(t APITransaction) {
+	defer ar.txn.clearInflight(t.ID)
 	ar.sem <- struct{}{}
 	defer func() { <-ar.sem }()
 	defer func() {
@@ -304,10 +359,9 @@ func (ar *apiRunner) txnStatusSnapshot() map[string]txnResult {
 func (ar *apiRunner) runTxnNow(id string) {
 	for _, t := range ar.cfg.APITransactions() {
 		if t.ID == id && t.Enabled {
-			ar.txn.mu.Lock()
-			ar.txn.lastRun[t.ID] = time.Now()
-			ar.txn.mu.Unlock()
-			go ar.probeTxnLimited(t)
+			if ar.txn.tryDispatch(t.ID, time.Now(), 0, true) {
+				go ar.probeTxnLimited(t)
+			}
 			return
 		}
 	}

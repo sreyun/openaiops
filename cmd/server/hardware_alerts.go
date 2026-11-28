@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -23,7 +24,28 @@ type hwHostEntry struct {
 	hostname  string
 	ip        string
 	updatedAt int64
+	gap       int64 // 最近两次上报的间隔（秒）：BMC 轮询周期可配（≥30s，可到小时级）
 	snaps     []shared.HardwareSnapshot
+}
+
+// hwStaleFloor：硬件快照多久没刷新就不再参与告警评估（周期更长时取 3 倍上报间隔）。
+// 取得宽：长周期 BMC 轮询在服务重启后第一个周期内还没测出间隔。
+const hwStaleFloor = int64(2 * 3600)
+
+// removeHost drops every cached hardware snapshot and health state of one host.
+func (hs *hardwareStore) removeHost(hostID string) {
+	if hs == nil || hostID == "" {
+		return
+	}
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	delete(hs.byID, hostID)
+	prefix := hostID + "|"
+	for k := range hs.lastHealth {
+		if strings.HasPrefix(k, prefix) {
+			delete(hs.lastHealth, k)
+		}
+	}
 }
 
 // hardwareStore holds the most recent hardware snapshots per host.
@@ -48,8 +70,9 @@ func (hs *hardwareStore) remove(hostID, targetName string) {
 	if !ok {
 		return
 	}
-	// 从快照列表中移除指定 target
-	kept := e.snaps[:0]
+	// 从快照列表中移除指定 target。分配新切片：snapshot() 交出去的条目与这里共享底层
+	// 数组，EvaluateHardware 在锁外遍历，就地前移元素会与读者竞争。
+	kept := make([]shared.HardwareSnapshot, 0, len(e.snaps))
 	for _, s := range e.snaps {
 		if s.TargetName != targetName {
 			kept = append(kept, s)
@@ -105,8 +128,13 @@ func (hs *hardwareStore) put(hostID, hostname, ip string, snaps []shared.Hardwar
 	}
 	cp := make([]shared.HardwareSnapshot, len(snaps))
 	copy(cp, snaps)
+	now := time.Now().Unix()
 	hs.mu.Lock()
-	hs.byID[hostID] = hwHostEntry{hostname: hostname, ip: ip, updatedAt: time.Now().Unix(), snaps: cp}
+	var gap int64
+	if prev, ok := hs.byID[hostID]; ok && prev.updatedAt > 0 && now > prev.updatedAt {
+		gap = now - prev.updatedAt
+	}
+	hs.byID[hostID] = hwHostEntry{hostname: hostname, ip: ip, updatedAt: now, gap: gap, snaps: cp}
 	hs.mu.Unlock()
 }
 
@@ -168,6 +196,9 @@ func EvaluateHardware(hs *hardwareStore) []Alert {
 	var alerts []Alert
 
 	for hostID, e := range entries {
+		if telemetryStale(e.updatedAt, e.gap, now, hwStaleFloor) {
+			continue // 不再上报（agent 下线 / 去掉了 BMC 目标）：最后一份 Critical 不能永远挂着
+		}
 		for _, snap := range e.snaps {
 			target := snap.TargetName
 			if target == "" {

@@ -21,10 +21,20 @@ func (s *Server) handleAPIMonOverview(w http.ResponseWriter, r *http.Request) {
 		agg = s.vm.queryAPIAggregate()
 	}
 
+	// 请求头 / 请求体是业务接口凭据：只读账号只看打码值（见 probe_secrets.go）。
+	showSecrets := s.probeSecretsVisible(r)
 	out := make([]map[string]any, 0, len(systems))
 	for _, sys := range systems {
+		if !showSecrets {
+			sys.CommonHeaders = maskHeaderValues(sys.CommonHeaders)
+			sys.CommonBody = maskSecret(sys.CommonBody)
+		}
 		eps := make([]map[string]any, 0, len(sys.Endpoints))
 		for _, ep := range sys.Endpoints {
+			if !showSecrets {
+				ep.Headers = maskHeaderValues(ep.Headers)
+				ep.Body = maskSecret(ep.Body)
+			}
 			m := map[string]any{
 				"id": ep.ID, "name": ep.Name, "url": ep.URL, "method": ep.Method,
 				"enabled": ep.Enabled, "headers": ep.Headers, "body": ep.Body,
@@ -83,10 +93,27 @@ func (s *Server) handleUpsertAPISystem(w http.ResponseWriter, r *http.Request) {
 		sys.Level = "critical"
 	}
 	sys.Env = strings.ToLower(strings.TrimSpace(sys.Env)) // 环境标签规整（prod/staging/dev 或自定义）
+	// 覆盖已有系统等同于删除它：受限账号不能借 {id:<别人的系统>, host_ids:[]} 绕过删除闸门，
+	// 先按**已存**的承载主机校验。
+	var storedHosts []string
+	if stored, ok := s.apiSystemByID(sys.ID); ok {
+		if !s.requireAPISystemHosts(w, r, stored.HostIDs) {
+			return
+		}
+		storedHosts = stored.HostIDs
+	}
 	// 承载主机关联会经 /apimon/systems/{id}/hosts 回传 CPU/内存等实时指标——
-	// 受限账号不能把范围外主机绑进来当指标旁路。
-	if !s.requireHostIDsAccess(w, r, sys.HostIDs) {
+	// 受限账号不能把范围外主机绑进来当指标旁路。已删除主机的旧绑定原样回传时不拦
+	// （否则受限账号永远存不了一个还挂着下线主机的系统），新加的未知主机照旧拒绝。
+	if !s.requireHostIDsAccess(w, r, s.submittedAPISystemHosts(sys.HostIDs, storedHosts)) {
 		return
+	}
+	// 分布式探测任务只有 HTTP 语义（ProbeTask 无协议字段）：WebSocket 接口下发给 agent
+	// 必然 "unsupported protocol scheme" 全部失败、推出假的「全局故障」，这里直接关掉。
+	for i := range sys.Endpoints {
+		if sys.Endpoints[i].Protocol == "websocket" {
+			sys.Endpoints[i].Distributed = false
+		}
 	}
 	// 分布式探测任务会随每次 agent report 下发到**整支舰队**（含授权范围外主机），
 	// 等同于让外机去访问探测 URL。主机范围受限的账号不得开启。
@@ -132,15 +159,67 @@ func (s *Server) handleUpsertAPISystem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": saved.ID})
 }
 
-func (s *Server) handleDeleteAPISystem(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+// apiSystemByID returns the stored business system with id.
+func (s *Server) apiSystemByID(id string) (APISystem, bool) {
+	if strings.TrimSpace(id) == "" {
+		return APISystem{}, false
+	}
 	for _, sys := range s.cfg.APISystems() {
 		if sys.ID == id {
-			if !s.requireHostIDsAccess(w, r, sys.HostIDs) {
-				return
-			}
-			break
+			return sys, true
 		}
+	}
+	return APISystem{}, false
+}
+
+// requireAPISystemHosts enforces the caller's host scope on the hosts a stored
+// system is bound to. Bindings to hosts that no longer exist are ignored: they
+// expose nothing, and hostAccessFor denies unknown IDs, which would otherwise
+// lock every scoped user out of a system that still lists a decommissioned host.
+func (s *Server) requireAPISystemHosts(w http.ResponseWriter, r *http.Request, hostIDs []string) bool {
+	live := make([]string, 0, len(hostIDs))
+	for _, id := range hostIDs {
+		if _, ok := s.store.GetHost(strings.TrimSpace(id)); ok {
+			live = append(live, id)
+		}
+	}
+	return s.requireHostIDsAccess(w, r, live)
+}
+
+// submittedAPISystemHosts returns the submitted host IDs that need a scope check:
+// all of them except stale bindings (already stored, host since deleted).
+func (s *Server) submittedAPISystemHosts(submitted, stored []string) []string {
+	had := make(map[string]bool, len(stored))
+	for _, id := range stored {
+		had[strings.TrimSpace(id)] = true
+	}
+	out := make([]string, 0, len(submitted))
+	for _, id := range submitted {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := s.store.GetHost(id); !ok && had[id] {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// requireAPISystemAccess resolves a stored system by path id and enforces the
+// caller's scope on its hosts. Unknown ids pass (handlers answer not-found / no-op).
+func (s *Server) requireAPISystemAccess(w http.ResponseWriter, r *http.Request, id string) bool {
+	if sys, ok := s.apiSystemByID(id); ok {
+		return s.requireAPISystemHosts(w, r, sys.HostIDs)
+	}
+	return true
+}
+
+func (s *Server) handleDeleteAPISystem(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.requireAPISystemAccess(w, r, id) {
+		return
 	}
 	_ = s.cfg.DeleteAPISystem(id)
 	s.addAuditLog(r, LogEntry{Kind: KindOperation, Level: "warning", Message: "删除 API 监控业务系统：" + id})
@@ -151,6 +230,10 @@ func (s *Server) handleDeleteAPISystem(w http.ResponseWriter, r *http.Request) {
 // 窗口内探测照常进行（数据仍入 VM），仅抑制该系统的告警推送。
 func (s *Server) handleAPISystemMaint(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	// 维护窗口会静音该系统的全部告警，与删除同尺校验承载主机授权。
+	if !s.requireAPISystemAccess(w, r, id) {
+		return
+	}
 	var req struct {
 		Minutes int `json:"minutes"`
 	}
@@ -173,7 +256,11 @@ func (s *Server) handleAPISystemMaint(w http.ResponseWriter, r *http.Request) {
 
 // handleRunAPISystem 立即探测某业务系统的全部接口（fire-and-forget）。
 func (s *Server) handleRunAPISystem(w http.ResponseWriter, r *http.Request) {
-	s.apimon.runNow(r.PathValue("id"))
+	id := r.PathValue("id")
+	if !s.requireAPISystemAccess(w, r, id) {
+		return
+	}
+	s.apimon.runNow(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -182,13 +269,7 @@ func (s *Server) handleAPIEndpointHistory(w http.ResponseWriter, r *http.Request
 	id := r.PathValue("id")
 	var pts []APIHistPoint
 	if s.vm != nil && s.vm.enabled() {
-		to := time.Now().Unix()
-		from := to - 24*3600 // 默认最近 24h
-		if m := r.URL.Query().Get("since_min"); m != "" {
-			if v, _ := strconv.Atoi(m); v > 0 {
-				from = to - int64(v)*60
-			}
-		}
+		from, to := apiHistoryRange(r, time.Now().Unix())
 		pts = s.vm.queryAPIHistory(id, from, to)
 	}
 	if pts == nil {
@@ -197,14 +278,51 @@ func (s *Server) handleAPIEndpointHistory(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, pts)
 }
 
+// apiHistoryRange resolves the [from, to] window of an endpoint history request.
+//
+// 前端自定义/锚定时间段会带上 from/to（Unix 秒），并按 [from,to] 在本地再筛一遍；
+// 服务端此前只认 since_min、窗口永远贴着「现在」，于是「昨天 10:00–12:00」拿回的是
+// 最近两小时的数据、被前端筛成空，显示「该时间范围暂无数据」。与 handleCheckHistory 一致：
+// 合法的 from/to 优先，since_min 兜底，缺省最近 24h。
+func apiHistoryRange(r *http.Request, now int64) (int64, int64) {
+	q := r.URL.Query()
+	to := now
+	from := to - 24*3600
+	if m := q.Get("since_min"); m != "" {
+		if v, _ := strconv.Atoi(m); v > 0 {
+			from = to - int64(v)*60
+		}
+	}
+	f, errF := strconv.ParseInt(q.Get("from"), 10, 64)
+	t, errT := strconv.ParseInt(q.Get("to"), 10, 64)
+	switch {
+	case errF == nil && errT == nil && f > 0 && t > f:
+		from, to = f, t
+	case errF == nil && f > 0 && f < now && q.Get("to") == "":
+		from, to = f, now
+	}
+	if to > now+60 { // 未来时刻没有数据，钳到当前
+		to = now
+	}
+	if from >= to {
+		from = to - 3600
+	}
+	return from, to
+}
+
 // ---- API 合成事务（迭代 C）HTTP 端点 ----
 
 // handleAPITxnOverview 返回所有合成事务 + 每个事务的最新执行结果（含分步结果）。
 func (s *Server) handleAPITxnOverview(w http.ResponseWriter, r *http.Request) {
 	txns := s.cfg.APITransactions()
 	st := s.apimon.txnStatusSnapshot()
+	showSecrets := s.probeSecretsVisible(r) // 初始变量 / 步骤头与体含静态密钥：只读账号只看打码值
 	out := make([]map[string]any, 0, len(txns))
 	for _, t := range txns {
+		if !showSecrets {
+			t.Vars = maskStringValues(t.Vars)
+			t.Steps = maskAPIStepsSecrets(t.Steps)
+		}
 		m := map[string]any{
 			"id": t.ID, "name": t.Name, "interval_sec": t.IntervalSec, "level": t.Level,
 			"enabled": t.Enabled, "vars": t.Vars, "steps": t.Steps, "created_at": t.CreatedAt,
@@ -320,13 +438,10 @@ func (s *Server) handleSLAReport(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAPISystemHosts(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var hostIDs []string
-	for _, sys := range s.cfg.APISystems() {
-		if sys.ID == id {
-			hostIDs = sys.HostIDs
-			break
-		}
+	if sys, ok := s.apiSystemByID(id); ok {
+		hostIDs = sys.HostIDs
 	}
-	if !s.requireHostIDsAccess(w, r, hostIDs) {
+	if !s.requireAPISystemHosts(w, r, hostIDs) {
 		return
 	}
 	now := time.Now().Unix()

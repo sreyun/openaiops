@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Provider identifiers.
@@ -164,6 +165,10 @@ func (cs *ConfigStore) UpdateCICDConnection(id string, updated CICDConnection) e
 		// A blank or masked token means "keep what is stored" — the browser never
 		// receives the real value, so it cannot echo it back.
 		if updated.Token == "" || strings.Contains(updated.Token, "****") {
+			if cicdTokenTargetChanged(updated, c) {
+				cs.mu.Unlock()
+				return errCICDTokenReentry
+			}
 			updated.Token = c.Token
 		} else {
 			updated.Token = encryptSecret(updated.Token)
@@ -179,6 +184,20 @@ func (cs *ConfigStore) UpdateCICDConnection(id string, updated CICDConnection) e
 		return fmt.Errorf("cicd connection not found")
 	}
 	return cs.save()
+}
+
+// errCICDTokenReentry rejects reusing a stored (masked) token for a different endpoint.
+var errCICDTokenReentry = errors.New("修改了平台或服务地址，请重新填写访问令牌（已保存的令牌不会发往新的地址）")
+
+// cicdTokenTargetChanged reports whether sending the stored token with updated
+// would deliver it to a different API endpoint than the one it was saved for.
+//
+// 令牌在浏览器里只显示打码值，「留空 = 沿用已存令牌」本来是为了编辑别的字段不用重填。
+// 但测试 / 保存时如果同时把 base_url 改成自己的服务器，服务端就会拿已存的明文令牌
+// 去请求那个地址——打码形同虚设。换了目标地址就必须重新输入令牌。
+func cicdTokenTargetChanged(updated, stored CICDConnection) bool {
+	return !strings.EqualFold(strings.TrimSpace(updated.Provider), strings.TrimSpace(stored.Provider)) ||
+		cicdAPIRoot(updated) != cicdAPIRoot(stored)
 }
 
 func (cs *ConfigStore) DeleteCICDConnection(id string) error {
@@ -991,16 +1010,61 @@ func (s *Server) FetchCICDJobLog(ctx context.Context, c CICDConnection, jobID st
 	if resp.StatusCode >= 300 {
 		return "", fmt.Errorf("%s: HTTP %d", c.Provider, resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)*4))
+	tail, truncated, err := readLogTail(resp.Body, maxBytes, cicdLogReadCap)
 	if err != nil {
 		return "", err
 	}
-	text := string(raw)
-	// The tail is where failures live; keep the last maxBytes worth of runes.
-	if len(text) > maxBytes {
-		text = "…（已截断前段）\n" + text[len(text)-maxBytes:]
+	text := string(tail)
+	if truncated {
+		text = "…（已截断前段）\n" + text
 	}
 	return text, nil
+}
+
+// cicdLogReadCap bounds how much of a job log is streamed while looking for its tail.
+const cicdLogReadCap = 64 << 20
+
+// readLogTail streams r and keeps only its last maxBytes bytes (cut forward to a
+// UTF-8 rune boundary), reading at most capBytes in total.
+//
+// 失败信息在日志**末尾**。原来 io.ReadAll(LimitReader(body, 4×maxBytes)) 读的是日志
+// **开头**的 4×maxBytes，再取其中最后 maxBytes——日志一旦超过 4×maxBytes（AI 证据只取
+// 12KB，即 48KB 以上的日志，非常常见），拿到的是构建中段，失败那一步根本不在里面；
+// 按字节切还可能把一个汉字切成两半。
+func readLogTail(r io.Reader, maxBytes int, capBytes int64) ([]byte, bool, error) {
+	if maxBytes <= 0 {
+		return nil, false, nil
+	}
+	buf := make([]byte, 0, 2*maxBytes)
+	chunk := make([]byte, 32*1024)
+	truncated := false
+	lr := io.LimitReader(r, capBytes)
+	for {
+		n, err := lr.Read(chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			if len(buf) > 2*maxBytes { // 摊还：攒到两倍再一次性丢掉前段
+				buf = append(buf[:0], buf[len(buf)-maxBytes:]...)
+				truncated = true
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if len(buf) > maxBytes {
+		buf = buf[len(buf)-maxBytes:]
+		truncated = true
+	}
+	if truncated {
+		for len(buf) > 0 && !utf8.RuneStart(buf[0]) {
+			buf = buf[1:]
+		}
+	}
+	return buf, truncated, nil
 }
 
 // maskCICDConnection strips the token before the record reaches the browser.

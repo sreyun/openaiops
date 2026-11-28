@@ -25,7 +25,53 @@ type snmpHostEntry struct {
 	hostname  string
 	ip        string
 	updatedAt int64
+	gap       int64 // 最近两次上报的间隔（秒），用于判定数据是否已停更
 	snaps     []shared.SNMPSnapshot
+}
+
+// snmpStaleFloor：SNMP 数据多久没刷新就不再参与告警评估（再叠加 3 个轮询周期）。
+const snmpStaleFloor = int64(30 * 60)
+
+// stale reports whether the host's SNMP feed stopped refreshing: the agent was
+// removed / stopped polling, so its last link-down or poll failure must not keep
+// firing forever.
+func (e snmpHostEntry) stale(now int64) bool {
+	floor := snmpStaleFloor
+	for _, s := range e.snaps {
+		if w := 3*int64(s.IntervalSec) + 300; w > floor {
+			floor = w
+		}
+	}
+	return telemetryStale(e.updatedAt, e.gap, now, floor)
+}
+
+// telemetryStale reports whether an in-memory feed entry last refreshed at
+// updatedAt is older than max(floor, 3 × the observed gap between reports).
+func telemetryStale(updatedAt, gap, now, floor int64) bool {
+	if updatedAt <= 0 {
+		return false
+	}
+	win := floor
+	if 3*gap > win {
+		win = 3 * gap
+	}
+	return now-updatedAt > win
+}
+
+// removeHost drops every cached SNMP device and interface state of one host.
+func (ss *snmpStore) removeHost(hostID string) {
+	if ss == nil || hostID == "" {
+		return
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	delete(ss.byID, hostID)
+	prefix := hostID + "|"
+	for k := range ss.operSeen {
+		if strings.HasPrefix(k, prefix) {
+			delete(ss.operSeen, k)
+		}
+	}
 }
 
 // snmpStore holds the most recent SNMP device snapshots per host (agent),
@@ -52,7 +98,15 @@ func (ss *snmpStore) put(hostID, hostname, ip string, snaps []shared.SNMPSnapsho
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	e := ss.byID[hostID]
-	e.hostname, e.ip, e.updatedAt = hostname, ip, time.Now().Unix()
+	now := time.Now().Unix()
+	if e.updatedAt > 0 && now > e.updatedAt {
+		e.gap = now - e.updatedAt
+	}
+	e.hostname, e.ip, e.updatedAt = hostname, ip, now
+	// 写时复制：snapshot() 只复制 map，条目里的 snaps 切片头仍指向这里的底层数组；
+	// EvaluateSNMP 在锁外遍历它。就地 e.snaps[i] = cp 会与读者并发改写多字长结构体
+	// （字符串/切片），撕裂读可能产出离谱告警甚至越界崩溃。先复制一份再改。
+	e.snaps = append(make([]shared.SNMPSnapshot, 0, len(e.snaps)+len(snaps)), e.snaps...)
 
 	idxOf := func(key string) int {
 		for i, s := range e.snaps {
@@ -134,7 +188,7 @@ func (ss *snmpStore) remove(hostID, deviceName string) {
 	if !ok {
 		return
 	}
-	kept := e.snaps[:0]
+	kept := make([]shared.SNMPSnapshot, 0, len(e.snaps)) // 新切片：不在读者手里的底层数组上挪动元素
 	for _, s := range e.snaps {
 		if s.TargetName == deviceName {
 			continue
@@ -226,6 +280,9 @@ func EvaluateSNMP(ss *snmpStore, th Thresholds) []Alert {
 	now := time.Now().Unix()
 
 	for hostID, e := range ss.snapshot() {
+		if e.stale(now) {
+			continue // 采集已停更（agent 下线/移除了 SNMP 目标）：最后一份的 down/失败不能永远挂着
+		}
 		for _, snap := range e.snaps {
 			device := snap.TargetName
 			add := func(level, scope, msg string, val float64) {

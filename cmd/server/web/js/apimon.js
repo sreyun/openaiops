@@ -227,6 +227,8 @@ function addAPIEndpointRow(ep) {
   const rows = $("apiEndpointRows");
   const div = document.createElement("div");
   div.className = "api-ep-row";
+  // 回传接口 ID：服务端据此沿用原 ID，保存后历史曲线 / 可用率 / SLA / 异常态不被清零
+  if (ep && ep.id) div.dataset.epId = ep.id;
   const m = (ep && ep.method) || "GET";
   const methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"].map(x => `<option ${x === m ? "selected" : ""}>${x}</option>`).join("");
   const proto = (ep && ep.protocol) || "http";
@@ -271,6 +273,7 @@ async function saveAPISystem() {
     const headers = {};
     (g(".ep-headers").value || "").split("\n").forEach(line => { const i = line.indexOf(":"); if (i > 0) { const k = line.slice(0, i).trim(); if (k) headers[k] = line.slice(i + 1).trim(); } });
     return {
+      id: row.dataset.epId || "",
       name: g(".ep-name").value.trim(),
       url: g(".ep-url").value.trim(),
       method: g(".ep-method").value,

@@ -421,6 +421,35 @@ function ctWire(panel) {
   }
 }
 
+// 容器内执行一条命令。服务端与容器终端同一道闸门（终端开关 / 冻结窗 / 终端二次验证）：
+// 未验证时走终端密码验证流程，验证通过后自动重放这条命令（只重放一次）。
+async function runContainerExec(host, id, name, cmd, replayed) {
+  const outEl = $("ctExecOut");
+  if (outEl) { outEl.style.display = "block"; outEl.textContent = ctT("ui.loading", "执行中…"); }
+  try {
+    const r = await fetch(`${API}/containers/${encodeURIComponent(host)}/${encodeURIComponent(id)}/exec`, {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: cmd, name }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 403 && !replayed && (j.code === "terminal_verify_required" || j.code === "terminal_password_not_set")
+        && typeof checkTerminalAccess === "function") {
+      if (outEl) outEl.textContent = j.error || "";
+      TERM_AUTH_PENDING = { id: host, name, action: "callback", cb: () => runContainerExec(host, id, name, cmd, true) };
+      TERM_AUTH_VERIFIED = false;
+      checkTerminalAccess();
+      return;
+    }
+    if (!r.ok) throw new Error(j.error || j.output || `HTTP ${r.status}`);
+    if (outEl) outEl.textContent = j.output || "(empty)";
+    toast(ctT("containers.exec_ok", "Exec 完成"), "ok");
+  } catch (e) {
+    if (outEl) outEl.textContent = String(e.message || e);
+    toast(String(e.message || e), "err");
+  }
+}
+
 async function ctOnClick(ev) {
   const panel = $("containersPanel");
   if (!panel || !document.querySelector("#view-containers.active")) return;
@@ -510,22 +539,7 @@ async function ctOnClick(ev) {
     const name = execBtn.getAttribute("data-name") || id;
     const cmd = prompt(ctT("containers.exec_prompt", "在容器内执行命令（非交互，如：ps aux | head）"), "ps aux | head -n 20");
     if (cmd === null || !String(cmd).trim()) return;
-    const outEl = $("ctExecOut");
-    if (outEl) { outEl.style.display = "block"; outEl.textContent = ctT("ui.loading", "执行中…"); }
-    try {
-      const r = await fetch(`${API}/containers/${encodeURIComponent(host)}/${encodeURIComponent(id)}/exec`, {
-        method: "POST", credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ command: String(cmd).trim(), name }),
-      });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || j.output || `HTTP ${r.status}`);
-      if (outEl) outEl.textContent = j.output || "(empty)";
-      toast(ctT("containers.exec_ok", "Exec 完成"), "ok");
-    } catch (e) {
-      if (outEl) outEl.textContent = String(e.message || e);
-      toast(String(e.message || e), "err");
-    }
+    await runContainerExec(host, id, name, String(cmd).trim(), false);
     return;
   }
 

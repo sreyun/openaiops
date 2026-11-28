@@ -5,19 +5,28 @@ import (
 )
 
 type k8sHostIndex struct {
-	byName map[string]*Host
-	byIP   map[string]*Host
+	byName  map[string]*Host
+	byIP    map[string]*Host
+	byShort map[string]*Host // FQDN 主机名的短名（第一个点之前）→ 主机
 }
 
-// matchHostForK8sNode finds a managed host by node name or addresses (InternalIP/Hostname).
+// buildK8sHostIndex indexes managed hosts for matching K8s nodes. Build it once
+// per request: it copies the whole host list.
 func (s *Server) buildK8sHostIndex() k8sHostIndex {
 	idx := k8sHostIndex{
-		byName: map[string]*Host{},
-		byIP:   map[string]*Host{},
+		byName:  map[string]*Host{},
+		byIP:    map[string]*Host{},
+		byShort: map[string]*Host{},
 	}
 	for _, h := range s.store.ListHosts() {
 		if h.Hostname != "" {
-			idx.byName[strings.ToLower(h.Hostname)] = h
+			name := strings.ToLower(h.Hostname)
+			idx.byName[name] = h
+			if i := strings.IndexByte(name, '.'); i > 0 {
+				if _, dup := idx.byShort[name[:i]]; !dup {
+					idx.byShort[name[:i]] = h
+				}
+			}
 		}
 		if h.IP != "" {
 			idx.byIP[h.IP] = h
@@ -26,25 +35,21 @@ func (s *Server) buildK8sHostIndex() k8sHostIndex {
 	return idx
 }
 
+// matchHostForK8sNodeWithIndex finds a managed host by node name or addresses (InternalIP/Hostname).
 func (s *Server) matchHostForK8sNodeWithIndex(nodeName string, addrs []string, idx k8sHostIndex) *Host {
 	if nodeName != "" {
 		ln := strings.ToLower(nodeName)
 		if h := idx.byName[ln]; h != nil {
 			return h
 		}
-		// short hostname vs FQDN (either side)
+		// short hostname vs FQDN (either side)：节点是 FQDN、主机是短名 → byName[短名]；
+		// 节点是短名、主机是 FQDN → byShort。原来这里每个节点都把全部主机名扫一遍。
 		if i := strings.IndexByte(ln, '.'); i > 0 {
 			if h := idx.byName[ln[:i]]; h != nil {
 				return h
 			}
-		}
-		for name, h := range idx.byName {
-			if i := strings.IndexByte(name, '.'); i > 0 && name[:i] == ln {
-				return h
-			}
-			if i := strings.IndexByte(ln, '.'); i > 0 && ln[:i] == name {
-				return h
-			}
+		} else if h := idx.byShort[ln]; h != nil {
+			return h
 		}
 	}
 	for _, a := range addrs {
@@ -94,10 +99,17 @@ func k8sNodeAddresses(obj map[string]any) (ips []string, hostnames []string) {
 }
 
 func (s *Server) enrichK8sNodeRow(it map[string]any, row map[string]any) {
+	s.enrichK8sNodeRowWithIndex(it, row, s.buildK8sHostIndex())
+}
+
+// enrichK8sNodeRowWithIndex is enrichK8sNodeRow with a prebuilt host index:
+// node lists and auto-discovery build it once instead of once per node
+// (300 节点 × 5000 主机 ≈ 一次请求 150 万次 map 写入)。
+func (s *Server) enrichK8sNodeRowWithIndex(it map[string]any, row map[string]any, idx k8sHostIndex) {
 	_, name := k8sMetaName(it)
 	ips, hostnames := k8sNodeAddresses(it)
 	addrs := append(append([]string{}, ips...), hostnames...)
-	if h := s.matchHostForK8sNode(name, addrs); h != nil {
+	if h := s.matchHostForK8sNodeWithIndex(name, addrs, idx); h != nil {
 		row["linked_host_id"] = h.ID
 		row["linked_host_name"] = h.Hostname
 	}

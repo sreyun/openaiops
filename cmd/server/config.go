@@ -1558,6 +1558,9 @@ func (cs *ConfigStore) save() error {
 	if len(c.ScrapeTargets) > 0 {
 		c.ScrapeTargets = deepCopyScrapeTargets(c.ScrapeTargets)
 	}
+	if len(c.APITransactions) > 0 {
+		c.APITransactions = deepCopyAPITransactions(c.APITransactions)
+	}
 	pg := cs.pg
 	path := cs.path
 	// Encrypt + marshal while STILL holding the read lock. The value copy above

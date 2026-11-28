@@ -165,17 +165,54 @@ func (s *Server) handleK8sNodes(w http.ResponseWriter, r *http.Request) {
 		writeK8sGatewayErr(w, err)
 		return
 	}
+	idx := s.buildK8sHostIndex()
+	can := s.listHostAccess(r)
 	rows := make([]map[string]any, 0, len(items))
 	for _, it := range items {
 		_, name := k8sMetaName(it)
 		row := map[string]any{
 			"name": name, "ready": k8sNodeReady(it),
 		}
-		s.enrichK8sNodeRow(it, row)
+		s.enrichK8sNodeRowWithIndex(it, row, idx)
+		scrubK8sLinkedHost(row, can)
 		rows = append(rows, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": rows})
 }
+
+// scrubK8sLinkedHost drops the managed-host link of a node / pod row when the
+// caller's host scope does not cover that host (can == nil: unrestricted).
+func scrubK8sLinkedHost(row map[string]any, can func(string) bool) {
+	if can == nil {
+		return
+	}
+	if hid, _ := row["linked_host_id"].(string); hid != "" && !can(hid) {
+		delete(row, "linked_host_id")
+		delete(row, "linked_host_name")
+	}
+}
+
+// requireK8sUnscoped denies cluster mutations and pod exec to host-scope
+// restricted non-admin accounts.
+//
+// K8s 集群不按主机授权划分：受限 operator 进 Pod 执行命令、kubectl apply 一个特权
+// hostPath DaemonSet、扩缩/删除别人的工作负载，影响的是集群里**所有**节点——包括映射到
+// 授权范围外纳管主机的节点。同一批机器上的 Docker 容器操作是逐台按主机授权的
+// （containers_api.go），K8s 这条路不能更宽。集群级授权之前，受限账号只读。
+func (s *Server) requireK8sUnscoped(w http.ResponseWriter, r *http.Request) bool {
+	u, ok := s.currentUser(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return false
+	}
+	if u.hostScopeRestricted() && roleRank(u.Role) < roleRank(RoleAdmin) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": k8sScopedDeniedMsg})
+		return false
+	}
+	return true
+}
+
+const k8sScopedDeniedMsg = "主机范围受限账号不能在 K8s 集群上执行变更或进入 Pod（集群不按主机授权划分，操作会影响授权范围外的节点）"
 
 func (s *Server) handleK8sPods(w http.ResponseWriter, r *http.Request) {
 	cfg, ok := s.k8sClusterOrErr(w, r)
@@ -198,6 +235,7 @@ func (s *Server) handleK8sPods(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	idx := s.buildK8sHostIndex()
+	can := s.listHostAccess(r)
 	items := res.Items
 	rows := make([]map[string]any, 0, len(items))
 	for _, it := range items {
@@ -220,6 +258,7 @@ func (s *Server) handleK8sPods(w http.ResponseWriter, r *http.Request) {
 				row["linked_host_name"] = hname
 			}
 		}
+		scrubK8sLinkedHost(row, can)
 		rows = append(rows, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -340,6 +379,9 @@ func (s *Server) handleK8sPodLog(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleK8sScaleDeployment(w http.ResponseWriter, r *http.Request) {
+	if !s.requireK8sUnscoped(w, r) {
+		return
+	}
 	cfg, ok := s.k8sClusterOrErr(w, r)
 	if !ok {
 		return
@@ -368,6 +410,9 @@ func (s *Server) handleK8sScaleDeployment(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleK8sRestartDeployment(w http.ResponseWriter, r *http.Request) {
+	if !s.requireK8sUnscoped(w, r) {
+		return
+	}
 	cfg, ok := s.k8sClusterOrErr(w, r)
 	if !ok {
 		return
@@ -388,6 +433,9 @@ func (s *Server) handleK8sRestartDeployment(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleK8sUndoDeployment(w http.ResponseWriter, r *http.Request) {
+	if !s.requireK8sUnscoped(w, r) {
+		return
+	}
 	cfg, ok := s.k8sClusterOrErr(w, r)
 	if !ok {
 		return
@@ -408,6 +456,9 @@ func (s *Server) handleK8sUndoDeployment(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleK8sDeletePod(w http.ResponseWriter, r *http.Request) {
+	if !s.requireK8sUnscoped(w, r) {
+		return
+	}
 	cfg, ok := s.k8sClusterOrErr(w, r)
 	if !ok {
 		return
@@ -428,6 +479,9 @@ func (s *Server) handleK8sDeletePod(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleK8sApply(w http.ResponseWriter, r *http.Request) {
+	if !s.requireK8sUnscoped(w, r) {
+		return
+	}
 	cfg, ok := s.k8sClusterOrErr(w, r)
 	if !ok {
 		return
@@ -456,6 +510,9 @@ func (s *Server) handleK8sApply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleK8sCreateNamespace(w http.ResponseWriter, r *http.Request) {
+	if !s.requireK8sUnscoped(w, r) {
+		return
+	}
 	cfg, ok := s.k8sClusterOrErr(w, r)
 	if !ok {
 		return
@@ -478,6 +535,9 @@ func (s *Server) handleK8sCreateNamespace(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleK8sPodExec(w http.ResponseWriter, r *http.Request) {
+	if !s.requireK8sUnscoped(w, r) {
+		return
+	}
 	cfg, ok := s.k8sClusterOrErr(w, r)
 	if !ok {
 		return

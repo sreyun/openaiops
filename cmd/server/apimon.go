@@ -192,11 +192,16 @@ func deepCopyAPISystems(in []APISystem) []APISystem {
 // CreatedAt；任何缺 ID 的接口都会补一个稳定 ID（供指标 label 与历史查询使用）。
 func (cs *ConfigStore) UpsertAPISystem(sys APISystem) (APISystem, error) {
 	cs.mu.Lock()
-	for i := range sys.Endpoints {
-		if strings.TrimSpace(sys.Endpoints[i].ID) == "" {
-			sys.Endpoints[i].ID = genToken()[:8]
+	var prev []APIEndpoint
+	if sys.ID != "" {
+		for _, old := range cs.cfg.APISystems {
+			if old.ID == sys.ID {
+				prev = old.Endpoints
+				break
+			}
 		}
 	}
+	assignAPIEndpointIDs(sys.Endpoints, prev)
 	if sys.ID == "" {
 		sys.ID = genToken()[:8]
 		sys.CreatedAt = time.Now().Unix()
@@ -218,6 +223,61 @@ func (cs *ConfigStore) UpsertAPISystem(sys APISystem) (APISystem, error) {
 	}
 	cs.mu.Unlock()
 	return sys, cs.save()
+}
+
+// assignAPIEndpointIDs gives every endpoint a stable ID, reusing the stored one
+// whenever the edited endpoint is recognisably the same interface.
+//
+// 接口 ID 是 VM 里 aiops_api_* 序列的 api_id 标签，也是实时状态、异常态、SLA 报表、
+// 分布式探测结果的键。编辑表单此前不回传 id，每次保存（哪怕只改了探测周期）都会给
+// 全部接口重新发号：历史曲线、1h/24h 可用率、30 天 SLA 全部清零，处于异常的接口丢掉
+// 异常态、永远等不到恢复通知。这里按「同 ID → 同名同 URL → 同名」依次认领旧 ID，
+// 每个旧 ID 只认领一次；提交里重复的 ID 视为无效重新发号。
+func assignAPIEndpointIDs(eps, prev []APIEndpoint) {
+	used := make(map[string]bool, len(eps))
+	known := make(map[string]bool, len(prev))
+	for _, p := range prev {
+		known[p.ID] = true
+	}
+	// 1) 客户端带回的 ID：必须属于本系统原有接口且不重复——不能借别的系统的接口 ID
+	//    把两组探测结果写进同一条 VM 序列。
+	for i := range eps {
+		id := strings.TrimSpace(eps[i].ID)
+		if id == "" || used[id] || !known[id] {
+			eps[i].ID = ""
+			continue
+		}
+		eps[i].ID = id
+		used[id] = true
+	}
+	claim := func(match func(p APIEndpoint, e APIEndpoint) bool) {
+		for i := range eps {
+			if eps[i].ID != "" {
+				continue
+			}
+			for _, p := range prev {
+				if p.ID == "" || used[p.ID] || !match(p, eps[i]) {
+					continue
+				}
+				eps[i].ID = p.ID
+				used[p.ID] = true
+				break
+			}
+		}
+	}
+	// 2) 同名同 URL（最可靠）；3) 仅同名（改了 URL/路径，仍是同一个业务接口）。
+	claim(func(p, e APIEndpoint) bool { return p.Name == e.Name && p.URL == e.URL })
+	claim(func(p, e APIEndpoint) bool { return p.Name == e.Name })
+	for i := range eps {
+		if eps[i].ID == "" {
+			id := genToken()[:8]
+			for used[id] {
+				id = genToken()[:8]
+			}
+			eps[i].ID = id
+			used[id] = true
+		}
+	}
 }
 
 func (cs *ConfigStore) DeleteAPISystem(id string) error {
@@ -298,8 +358,12 @@ type apiRunner struct {
 	lastRun   map[string]time.Time
 	failCount map[string]int
 	okCount   map[string]int
-	sem       chan struct{} // 并发探测限流：避免大量接口同时到期时打爆目标/本机 fd
-	txn       *txnState     // 合成事务的调度/状态（迭代 C）
+	// inflight 标记已派发、尚未结束（含排队等 sem）的接口：目标黑洞时一次探测最长
+	// 60s×(1+3 次重试)，周期最短 5s，不加这道闸每轮 sweep 都会再派一个 goroutine，
+	// 积压无上限，结果还会迟到、乱序，打乱去抖与告警时序（checkRunner 早已这样修过）。
+	inflight map[string]bool
+	sem      chan struct{} // 并发探测限流：避免大量接口同时到期时打爆目标/本机 fd
+	txn      *txnState     // 合成事务的调度/状态（迭代 C）
 }
 
 func newAPIRunner(cr *checkRunner, cfg *ConfigStore, store *Store, notifier *Notifier, vm *vmWriter) *apiRunner {
@@ -311,9 +375,35 @@ func newAPIRunner(cr *checkRunner, cfg *ConfigStore, store *Store, notifier *Not
 		lastRun:   map[string]time.Time{},
 		failCount: map[string]int{},
 		okCount:   map[string]int{},
+		inflight:  map[string]bool{},
 		sem:       make(chan struct{}, 16), // 最多 16 个并发探测
 		txn:       newTxnState(),
 	}
+}
+
+// tryDispatch marks endpoint id in flight and records its run time. It returns
+// false when a probe of that endpoint is still queued or running (or, with
+// force=false, when it is not due yet).
+func (ar *apiRunner) tryDispatch(id string, now time.Time, iv time.Duration, force bool) bool {
+	ar.mu.Lock()
+	defer ar.mu.Unlock()
+	if ar.inflight[id] {
+		return false
+	}
+	if !force {
+		if last := ar.lastRun[id]; !last.IsZero() && now.Sub(last) < iv {
+			return false
+		}
+	}
+	ar.lastRun[id] = now
+	ar.inflight[id] = true
+	return true
+}
+
+func (ar *apiRunner) clearInflight(id string) {
+	ar.mu.Lock()
+	delete(ar.inflight, id)
+	ar.mu.Unlock()
 }
 
 func (ar *apiRunner) Run(tick time.Duration) {
@@ -341,14 +431,7 @@ func (ar *apiRunner) sweep() {
 			if !ep.Enabled || strings.TrimSpace(ep.URL) == "" {
 				continue
 			}
-			ar.mu.Lock()
-			last := ar.lastRun[ep.ID]
-			due := last.IsZero() || now.Sub(last) >= time.Duration(iv)*time.Second
-			if due {
-				ar.lastRun[ep.ID] = now
-			}
-			ar.mu.Unlock()
-			if due {
+			if ar.tryDispatch(ep.ID, now, time.Duration(iv)*time.Second, false) {
 				go ar.probeLimited(sys, ep) // 接口独立并发；受 sem 限流 + panic 恢复
 			}
 		}
@@ -365,14 +448,23 @@ func (ar *apiRunner) gc() {
 		}
 	}
 	ar.mu.Lock()
+	drop := func(id string) {
+		delete(ar.status, id)
+		delete(ar.down, id)
+		delete(ar.downSince, id)
+		delete(ar.lastRun, id)
+		delete(ar.failCount, id)
+		delete(ar.okCount, id)
+	}
 	for id := range ar.status {
 		if !live[id] {
-			delete(ar.status, id)
-			delete(ar.down, id)
-			delete(ar.downSince, id)
-			delete(ar.lastRun, id)
-			delete(ar.failCount, id)
-			delete(ar.okCount, id)
+			drop(id)
+		}
+	}
+	// 从未产出结果就被删掉的接口（如一直在黑洞里超时）只在 lastRun 里留痕。
+	for id := range ar.lastRun {
+		if !live[id] && !ar.inflight[id] {
+			drop(id)
 		}
 	}
 	ar.mu.Unlock()
@@ -380,7 +472,9 @@ func (ar *apiRunner) gc() {
 
 // probeLimited 是 probe 的受控入口：sem 并发限流 + panic 恢复，供 sweep/runNow 的 go 启动点复用，
 // 避免单接口 panic 拖垮整个 server，也避免海量接口同时到期时的 goroutine/连接风暴。
+// 调用方必须先经 tryDispatch 标记在途；结束（含 panic）时在这里清除。
 func (ar *apiRunner) probeLimited(sys APISystem, ep APIEndpoint) {
+	defer ar.clearInflight(ep.ID)
 	ar.sem <- struct{}{}
 	defer func() { <-ar.sem }()
 	defer func() {
@@ -510,10 +604,10 @@ func (ar *apiRunner) runNow(systemID string) {
 			if !ep.Enabled || strings.TrimSpace(ep.URL) == "" {
 				continue
 			}
-			ar.mu.Lock()
-			ar.lastRun[ep.ID] = time.Now()
-			ar.mu.Unlock()
-			go ar.probeLimited(sys, ep)
+			// 仍在途的接口不重复派发：结果出来后照常更新，不必再叠一个 goroutine。
+			if ar.tryDispatch(ep.ID, time.Now(), 0, true) {
+				go ar.probeLimited(sys, ep)
+			}
 		}
 		return
 	}

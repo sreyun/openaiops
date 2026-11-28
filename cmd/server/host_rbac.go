@@ -594,6 +594,9 @@ func (s *Server) topologyRefsHostIDs(refs ...string) []string {
 			for _, hid := range s.expandTopoRefToHosts(ref, cats) {
 				add(hid)
 			}
+		default:
+			// container:<host>/<name>、vm:<host>/<name>、svc:compose:<host>/<proj>
+			add(autoTopoQualifiedHost(ref))
 		}
 	}
 	return out
@@ -677,6 +680,11 @@ func (s *Server) scopeTopologyRCA(can func(string) bool, rca TopologyRCA) Topolo
 					return false
 				}
 			}
+		}
+		// 自动发现的 container:<host>/<name>、vm:<host>/<name>、svc:compose:<host>/<proj>
+		// 引用本身带着所在主机 ID。
+		if h := autoTopoQualifiedHost(ref); h != "" {
+			return ok(h)
 		}
 		return true
 	}

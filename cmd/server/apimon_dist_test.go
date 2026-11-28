@@ -35,14 +35,25 @@ func TestDistProbeManager(t *testing.T) {
 	if old := m.aggregate("ep1", now+700); old.Total != 0 || old.Scope != "ok" {
 		t.Fatalf("过期点应剔除，实际 %+v", old)
 	}
-	// 范围转换：首次变化 true，相同 false，再变化 true
-	if !m.scopeTransition("ep1", "regional") {
-		t.Error("首次应判为变化")
+	// 范围转换：首次出现的非 ok 范围先观察（观察期内不告警），观察期过后才判为变化；
+	// 之后相同 false，再变化 true。
+	if m.scopeTransition("ep1", "regional", now) {
+		t.Error("首次出现的非 ok 范围在观察期内不应告警")
 	}
-	if m.scopeTransition("ep1", "regional") {
+	if !m.scopeTransition("ep1", "regional", now+distScopeGraceMin) {
+		t.Error("观察期过后仍为 regional 应判为变化")
+	}
+	if m.scopeTransition("ep1", "regional", now+distScopeGraceMin+10) {
 		t.Error("相同范围不应重复告警")
 	}
-	if !m.scopeTransition("ep1", "global") {
+	if !m.scopeTransition("ep1", "global", now+distScopeGraceMin+20) {
 		t.Error("范围变化应判为变化")
+	}
+	// 首次即 ok：静默记下，不推「已恢复」
+	if m.scopeTransition("ep2", "ok", now) {
+		t.Error("首次 ok 不应判为变化（重启后会推一条假的已恢复）")
+	}
+	if !m.scopeTransition("ep2", "global", now+1) {
+		t.Error("ok → global 应判为变化")
 	}
 }

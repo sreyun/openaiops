@@ -261,16 +261,35 @@ type scrapeManager struct {
 	vm  *vmWriter
 	sem chan struct{} // 并发抓取限流
 
-	mu      sync.Mutex
-	status  map[string]scrapeStatus
-	lastRun map[string]time.Time
+	mu       sync.Mutex
+	status   map[string]scrapeStatus
+	lastRun  map[string]time.Time
+	inflight map[string]bool // 已派发未结束（含排队等 sem）的目标：挂死的 exporter 不会被每轮重复叠加
 }
 
 func newScrapeManager(cfg *ConfigStore, vm *vmWriter) *scrapeManager {
 	return &scrapeManager{
 		cfg: cfg, vm: vm, sem: make(chan struct{}, 8),
 		status: map[string]scrapeStatus{}, lastRun: map[string]time.Time{},
+		inflight: map[string]bool{},
 	}
+}
+
+// tryDispatch marks target id in flight (see apiRunner.tryDispatch).
+func (m *scrapeManager) tryDispatch(id string, now time.Time, iv time.Duration, force bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inflight[id] {
+		return false
+	}
+	if !force {
+		if last := m.lastRun[id]; !last.IsZero() && now.Sub(last) < iv {
+			return false
+		}
+	}
+	m.lastRun[id] = now
+	m.inflight[id] = true
+	return true
 }
 
 func (m *scrapeManager) Run(tick time.Duration) {
@@ -292,14 +311,7 @@ func (m *scrapeManager) sweep() {
 		if iv < 5 {
 			iv = 30
 		}
-		m.mu.Lock()
-		last := m.lastRun[tg.ID]
-		due := last.IsZero() || now.Sub(last) >= time.Duration(iv)*time.Second
-		if due {
-			m.lastRun[tg.ID] = now
-		}
-		m.mu.Unlock()
-		if due {
+		if m.tryDispatch(tg.ID, now, time.Duration(iv)*time.Second, false) {
 			go m.scrapeLimited(tg)
 		}
 	}
@@ -319,10 +331,21 @@ func (m *scrapeManager) gc() {
 			delete(m.lastRun, id)
 		}
 	}
+	for id := range m.lastRun {
+		if !live[id] && !m.inflight[id] {
+			delete(m.lastRun, id)
+		}
+	}
 	m.mu.Unlock()
 }
 
+// scrapeLimited 的调用方必须先经 tryDispatch 标记在途；结束（含 panic）时清除。
 func (m *scrapeManager) scrapeLimited(t ScrapeTarget) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.inflight, t.ID)
+		m.mu.Unlock()
+	}()
 	m.sem <- struct{}{}
 	defer func() { <-m.sem }()
 	defer func() {
@@ -401,10 +424,9 @@ func (m *scrapeManager) snapshot() map[string]scrapeStatus {
 func (m *scrapeManager) runNow(id string) {
 	for _, tg := range m.cfg.ScrapeTargets() {
 		if tg.ID == id && tg.Enabled {
-			m.mu.Lock()
-			m.lastRun[tg.ID] = time.Now()
-			m.mu.Unlock()
-			go m.scrapeLimited(tg)
+			if m.tryDispatch(tg.ID, time.Now(), 0, true) {
+				go m.scrapeLimited(tg)
+			}
 			return
 		}
 	}

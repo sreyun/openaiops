@@ -173,3 +173,29 @@ var guardedTransport = sync.OnceValue(func() *http.Transport {
 func newGuardedHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: guardedTransport()}
 }
+
+// guardedProbeTransport 是拨测 / API 监控专用的 Transport：同样的 SSRF 拨号校验与代理，
+// 但**禁用长连接**。
+//
+// 拨测要量的恰恰是建连：DNS / TCP / TLS 分段耗时、证书剩余天数、DNS 切换是否生效。
+// 走共用连接池时，上一次探测读完响应体就把连接还回池里，30–60 秒后的下一次探测
+// （IdleConnTimeout 90s 之内）直接复用：httptrace 的 DNSStart/ConnectStart/
+// TLSHandshakeStart 一个都不触发，分段曲线几乎全是 0；resp.TLS 还是几天前那次握手，
+// 证书续期后旧的到期告警一直不消，DNS 故障/切换也被长连接掩盖。
+var guardedProbeTransport = sync.OnceValue(func() *http.Transport {
+	d := &net.Dialer{Timeout: 10 * time.Second, Control: ssrfDialControl}
+	return &http.Transport{
+		Proxy:                 guardedProxy,
+		DialContext:           d.DialContext,
+		ForceAttemptHTTP2:     true,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+})
+
+// newGuardedProbeClient returns an SSRF-guarded client whose every request does
+// a fresh DNS + TCP + TLS handshake (see guardedProbeTransport).
+func newGuardedProbeClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: guardedProbeTransport()}
+}

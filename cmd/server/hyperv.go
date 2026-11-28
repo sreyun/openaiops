@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"aiops-monitor/shared"
@@ -72,8 +73,12 @@ func (s *Server) handleAgentHyperV(w http.ResponseWriter, r *http.Request) {
 		s.recordHyperVChanges(rep.HostID, guests)
 		s.pg.upsertHyperVInventory(rep.HostID, hostname, guests)
 		// Agent 重装会换 host_id：同机旧清单会残留并在树里并排出现。上报成功后顺手清掉
-		// 同指纹/同名的孤儿行，避免等用户点清理。
-		s.purgeStaleHyperVDuplicates(rep.HostID)
+		// 同指纹/同名的孤儿行，避免等用户点清理。清理要整表读出全部清单逐行比对，按主机
+		// 节流（首次上报立即做，之后每小时至多一次）——每台宿主机每分钟一次上报，不节流
+		// 就是 N 台宿主机每分钟 N 次全表扫描。
+		if hypervPurgeDue(rep.HostID, time.Now().Unix()) {
+			s.purgeStaleHyperVDuplicates(rep.HostID)
+		}
 	}
 
 	// 每 VM 数值指标写入 VictoriaMetrics（趋势曲线 + 历史）。
@@ -225,9 +230,28 @@ func (s *Server) removeHyperVForHost(hostID string) {
 		return
 	}
 	s.hv.remove(hostID)
+	hypervPurgeLast.Delete(hostID)
 	if s.pg != nil {
 		s.pg.deleteHyperVInventory(hostID)
 	}
+}
+
+// hypervPurgeEvery throttles the duplicate purge run from the report path.
+const hypervPurgeEvery = int64(3600)
+
+// hypervPurgeLast: hostID → unix time the report path last ran the purge.
+var hypervPurgeLast sync.Map
+
+// hypervPurgeDue reports (and records) whether the report path should run the
+// duplicate purge for hostID now.
+func hypervPurgeDue(hostID string, now int64) bool {
+	if v, ok := hypervPurgeLast.Load(hostID); ok {
+		if last, _ := v.(int64); now-last < hypervPurgeEvery {
+			return false
+		}
+	}
+	hypervPurgeLast.Store(hostID, now)
+	return true
 }
 
 // purgeStaleHyperVDuplicates deletes orphan inventories that share a group with

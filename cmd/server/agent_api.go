@@ -253,8 +253,9 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	s.vm.enqueue(rep.HostID, rep.Hostname, s.effectiveCategory(rep.HostID), time.Now().Unix(), rep.Metrics)
 	// Slow degradation detection: check if resources are trending upward near thresholds.
 	go s.checkSlowDegradation(rep.HostID)
-	// 响应体额外下发「分布式探测任务」：agent 作为多地探针执行并回报（迭代 D，additive/向后兼容）
-	writeJSON(w, http.StatusOK, shared.ReportResponse{Status: "ok", HostID: h.ID, ProbeTasks: s.distProbeTasks()})
+	// 响应体额外下发「分布式探测任务」：agent 作为多地探针执行并回报（迭代 D，additive/向后兼容）。
+	// 只下发本周期到期的任务，探测频率才受接口 interval_sec 约束。
+	writeJSON(w, http.StatusOK, shared.ReportResponse{Status: "ok", HostID: h.ID, ProbeTasks: s.distProbeTasksForHost(h.ID)})
 }
 
 // handleAgentBackfill 接收 Agent 在失联期间攒下的采样（POST /api/v1/agent/backfill）。

@@ -43,6 +43,7 @@ type Server struct {
 	remediation  *remediationManager      // closed-loop auto-remediation
 	slos         *sloManager              // SLO + error budgets
 	distProbes   *distProbeManager        // 分布式多点探测（迭代 D）
+	autoTopo     autoTopoCache            // 拓扑自动发现结果的短时缓存（零值可用）
 	tickets      *ticketManager           // work orders
 	oncall       *onCallManager           // on-call escalation pages
 	changes      *changeManager           // change records
