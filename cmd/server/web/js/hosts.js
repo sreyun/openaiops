@@ -1880,14 +1880,14 @@ function renderDetailToolbar(from, to) {
   const t = (typeof toLocalDatetimeValue === "function") ? toLocalDatetimeValue(to) : "";
   return `<div class="chart-controls" id="detailChartControls">
         ${renderChartControls(DETAIL_CUSTOM ? -1 : DETAIL_TIME_RANGE, "range")}
-        <button type="button" class="chip-btn ${DETAIL_CUSTOM ? "active" : ""}" data-custom-toggle title="${I18N.t("time.custom_range") || "自定义时间范围"}">${I18N.t("time.custom") || "自定义"}</button>
+        <button type="button" class="chip-btn ${DETAIL_CUSTOM ? "active" : ""}" data-custom-toggle title="${I18N.t("time.custom_range", "自定义时间范围")}">${I18N.t("time.custom", "自定义")}</button>
         ${typeof forecastChipHTML === "function" ? forecastChipHTML("host-detail") : ""}
         <button type="button" class="chip-btn ai-assist-btn" id="detailAIBtn" title="${I18N.t("hosts.ai_analyze_title","用 AI 解读该主机近期指标趋势")}"><span class="ai-assist-btn-ic">🤖</span>${I18N.t("hosts.ai_analyze","AI 分析")}</button>
         <span class="chart-custom-range" id="detailCustomPanel"${DETAIL_CUSTOM ? "" : " hidden"}>
           <input type="datetime-local" id="detailCustomFrom" class="dt-input" value="${f}">
           <span class="dt-sep">→</span>
           <input type="datetime-local" id="detailCustomTo" class="dt-input" value="${t}">
-          <button type="button" class="chip-btn primary" data-custom-apply>${I18N.t("time.custom_apply") || "应用"}</button>
+          <button type="button" class="chip-btn primary" data-custom-apply>${I18N.t("time.custom_apply", "应用")}</button>
         </span>
         ${renderDetailRemoteActions()}
       </div>`;
@@ -2455,7 +2455,7 @@ async function loadAndRenderCharts() {
     put(gDisk, 'chartDisk', withTh(
       diskSeries.length
         ? diskSeries
-        : [{ key: 'disk_percent', label: (I18N.t("section.root_partition") || "根分区") + " · " + I18N.t("section.disk_agg", "聚合"), color: '#f7b23b', fmt: pct }],
+        : [{ key: 'disk_percent', label: (I18N.t("section.root_partition", "根分区")) + " · " + I18N.t("section.disk_agg", "聚合"), color: '#f7b23b', fmt: pct }],
       [thLine('th_disk_w', I18N.t("section.disk_usage"), TH.disk_warn, false, pct),
        thLine('th_disk_c', I18N.t("section.disk_usage"), TH.disk_crit, true, pct)], true
     ), 0, 100, I18N.t("section.disk_usage"));
@@ -3077,7 +3077,7 @@ function createChart(canvasId, allSamples, series, yMin = null, yMax = null, opt
   }
   const dim = sizeChartCanvas(canvas, cssH);
   if (!allSamples || !allSamples.length) {
-    drawChartEmpty(canvas.getContext("2d"), dim.W, dim.H, I18N.t("empty.no_trend_data") || "暂无趋势数据");
+    drawChartEmpty(canvas.getContext("2d"), dim.W, dim.H, I18N.t("empty.no_trend_data", "暂无趋势数据"));
     return null;
   }
   allSamples = downsampleChartSamples(allSamples, 720);
@@ -3092,7 +3092,7 @@ function createChart(canvasId, allSamples, series, yMin = null, yMax = null, opt
       if (any) break;
     }
     if (!any) {
-      drawChartEmpty(canvas.getContext("2d"), dim.W, dim.H, I18N.t("empty.no_trend_data") || "暂无趋势数据");
+      drawChartEmpty(canvas.getContext("2d"), dim.W, dim.H, I18N.t("empty.no_trend_data", "暂无趋势数据"));
       return null;
     }
   }
@@ -3647,7 +3647,7 @@ function renderZoomRangeControls() {
   const can = ZOOM_CTX.canReload;
   box.innerHTML = `
     ${can ? renderChartControls(rangeH, "zoom-range") : `<span class="hint">${I18N.t("ui.zoom_range_local", "当前图仅支持框选缩放（无主机历史可重载）")}</span>`}
-    ${can ? `<button type="button" class="chip-btn ${ZOOM_CTX.custom ? "active" : ""}" data-zoom-custom-toggle title="${I18N.t("time.custom_range") || "自定义时间范围"}">${I18N.t("time.custom") || "自定义"}</button>` : ""}
+    ${can ? `<button type="button" class="chip-btn ${ZOOM_CTX.custom ? "active" : ""}" data-zoom-custom-toggle title="${I18N.t("time.custom_range", "自定义时间范围")}">${I18N.t("time.custom", "自定义")}</button>` : ""}
   `;
   const panel = $("chartZoomCustomPanel");
   if (panel) {

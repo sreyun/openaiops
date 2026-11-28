@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -91,6 +92,11 @@ func sanitizeAttachments(in []Attachment) []Attachment {
 			if len(a.Data) > maxAttachImageBytes {
 				continue
 			}
+			// The data is rendered as a data: URL: accept only real base64 of a raster
+			// image type (no markup, no javascript:, no SVG with scripts).
+			if !attachmentImageMimeOK(a.Mime) || !attachmentBase64OK(a.Data) {
+				continue
+			}
 			if a.Name == "" {
 				a.Name = "image"
 			}
@@ -118,4 +124,20 @@ func sanitizeAttachments(in []Attachment) []Attachment {
 		return nil
 	}
 	return out
+}
+
+// attachmentImageMimeOK reports whether mime is an allowed raster image type
+// (empty means the default image/png).
+func attachmentImageMimeOK(mime string) bool {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "", "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp":
+		return true
+	}
+	return false
+}
+
+// attachmentBase64OK reports whether data is valid standard base64.
+func attachmentBase64OK(data string) bool {
+	_, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(data), ""))
+	return err == nil
 }

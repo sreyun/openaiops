@@ -4,7 +4,9 @@ import "testing"
 
 func TestSanitizeAttachments(t *testing.T) {
 	in := []Attachment{
-		{Kind: "image", Name: "a.png", Data: "abc"},
+		{Kind: "image", Name: "a.png", Data: "iVBORw0KGgo="},
+		{Kind: "image", Name: "x.png", Data: "\" onmouseover=alert(1) x=\""},    // not base64: dropped
+		{Kind: "image", Name: "s.svg", Mime: "image/svg+xml", Data: "PHN2Zz4="}, // svg: dropped
 		{Kind: "file", Name: "b.txt", Text: "hello"},
 		{Kind: "file", Name: "empty"}, // dropped
 		{Kind: "image", Data: ""},     // dropped
@@ -27,7 +29,7 @@ func TestTicketCommentAllowsAttachmentOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = m.Comment(tk.ID, "bob", "", []Attachment{{Kind: "image", Name: "x.png", Data: "qq"}})
+	_, err = m.Comment(tk.ID, "bob", "", []Attachment{{Kind: "image", Name: "x.png", Data: "iVBORw0KGgo="}})
 	if err != nil {
 		t.Fatal(err)
 	}

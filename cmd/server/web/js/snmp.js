@@ -43,7 +43,7 @@ function renderSNMPPanel() {
 
   // 先拉「有网络设备数据的主机」，再渲染；避免把无 SNMP 数据的主机塞进下拉。
   if (snSNMPHosts === null) {
-    container.innerHTML = `<div class="loading-dots">${I18N.t("common.loading") || "加载中..."}</div>`;
+    container.innerHTML = `<div class="loading-dots">${I18N.t("common.loading", "加载中...")}</div>`;
     fetch(`/api/v1/snmp/hosts`, { credentials: "same-origin" })
       .then(r => r.json())
       .then(d => { snSNMPHosts = d.hosts || []; renderSNMPPanel(); })
@@ -58,7 +58,7 @@ function renderSNMPPanel() {
 
   let html = `<div class="nf-toolbar">`;
   html += `<input type="search" id="snHostSearch" class="nf-input" value="${esc(snHostQuery)}"
-    placeholder="${esc(I18N.t("netflow.search_ph") || "搜索主机")}" autocomplete="off">`;
+    placeholder="${esc(I18N.t("netflow.search_ph", "搜索主机"))}" autocomplete="off">`;
   html += `<select id="snHostSelect" class="nf-select">`;
   let shown = 0;
   snSNMPHosts.forEach(sh => {
@@ -71,25 +71,25 @@ function renderSNMPPanel() {
     const sel = sh.host_id === snCurrentHost ? " selected" : "";
     const dev = Number(sh.devices) || 0;
     // 下拉直接标出设备数，一眼看出哪些主机纳管了网络设备
-    html += `<option value="${esc(sh.host_id)}"${sel}>${esc(name)}${dev ? " · " + dev + " " + (I18N.t("snmp.dev_unit") || "设备") : ""}</option>`;
+    html += `<option value="${esc(sh.host_id)}"${sel}>${esc(name)}${dev ? " · " + dev + " " + (I18N.t("snmp.dev_unit", "设备")) : ""}</option>`;
   });
   html += `</select>`;
   // Tab: 设备 / Trap
   html += `<span class="sn-tabs">`;
-  html += `<button class="nf-btn${snTab === "devices" ? " sn-active" : ""}" data-snact="tab-devices">${esc(I18N.t("snmp.tab_devices") || "设备与接口")}</button>`;
-  html += `<button class="nf-btn${snTab === "traps" ? " sn-active" : ""}" data-snact="tab-traps">${esc(I18N.t("snmp.tab_traps") || "Trap 事件")}</button>`;
+  html += `<button class="nf-btn${snTab === "devices" ? " sn-active" : ""}" data-snact="tab-devices">${esc(I18N.t("snmp.tab_devices", "设备与接口"))}</button>`;
+  html += `<button class="nf-btn${snTab === "traps" ? " sn-active" : ""}" data-snact="tab-traps">${esc(I18N.t("snmp.tab_traps", "Trap 事件"))}</button>`;
   html += `</span>`;
-  html += `<button class="nf-btn" data-snact="refresh">${I18N.t("common.refresh") || "刷新"}</button>`;
-  html += `<button class="nf-btn" data-snact="ai">${esc(I18N.t("snmp.ai_diagnose") || "🤖 AI 诊断")}</button>`;
+  html += `<button class="nf-btn" data-snact="refresh">${I18N.t("common.refresh", "刷新")}</button>`;
+  html += `<button class="nf-btn" data-snact="ai">${esc(I18N.t("snmp.ai_diagnose", "🤖 AI 诊断"))}</button>`;
   html += `</div>`;
 
   if (snSNMPHosts.length === 0) {
-    container.innerHTML = html + `<div class="empty-state">${I18N.t("snmp.no_snmp_hosts") || "暂无纳管网络设备的主机（未配置 SNMP 轮询/Trap，或 Agent 未上报）"}</div>`;
+    container.innerHTML = html + `<div class="empty-state">${I18N.t("snmp.no_snmp_hosts", "暂无纳管网络设备的主机（未配置 SNMP 轮询/Trap，或 Agent 未上报）")}</div>`;
     snBindToolbar();
     return;
   }
   if (shown === 0) {
-    container.innerHTML = html + `<div class="empty-state">${I18N.t("empty.no_host_match2") || "没有匹配的主机"}</div>`;
+    container.innerHTML = html + `<div class="empty-state">${I18N.t("empty.no_host_match2", "没有匹配的主机")}</div>`;
     snBindToolbar();
     return;
   }
@@ -130,18 +130,18 @@ window.loadSNMPData = function() {
   const host = snCurrentHost || ($("snHostSelect") || {}).value;
   if (!host) return;
   const body = $("snBody");
-  if (body) body.innerHTML = `<div class="loading-dots">${I18N.t("common.loading") || "加载中..."}</div>`;
+  if (body) body.innerHTML = `<div class="loading-dots">${I18N.t("common.loading", "加载中...")}</div>`;
 
   if (snTab === "traps") {
     fetch(`/api/v1/snmp/traps?host=${encodeURIComponent(host)}&limit=100`, { credentials: "same-origin" })
       .then(r => r.json())
       .then(data => { snTraps = data.traps || []; renderSNTraps(body, snTraps); })
-      .catch(() => { if (body) body.innerHTML = `<div class="empty-state">${I18N.t("netflow.load_error") || "加载失败"}</div>`; });
+      .catch(() => { if (body) body.innerHTML = `<div class="empty-state">${I18N.t("netflow.load_error", "加载失败")}</div>`; });
   } else {
     fetch(`/api/v1/snmp/list?host=${encodeURIComponent(host)}`, { credentials: "same-origin" })
       .then(r => r.json())
       .then(data => { snDevices = data.devices || []; renderSNDevices(body, snDevices); })
-      .catch(() => { if (body) body.innerHTML = `<div class="empty-state">${I18N.t("netflow.load_error") || "加载失败"}</div>`; });
+      .catch(() => { if (body) body.innerHTML = `<div class="empty-state">${I18N.t("netflow.load_error", "加载失败")}</div>`; });
   }
 };
 
@@ -166,7 +166,7 @@ function snIfFilterChips() {
 function renderSNDevices(container, devices) {
   if (!container) return;
   if (devices.length === 0) {
-    container.innerHTML = `<div class="empty-state">${I18N.t("snmp.no_devices") || "暂无 SNMP 设备数据（未配置轮询目标或 Agent 未上报）"}</div>`;
+    container.innerHTML = `<div class="empty-state">${I18N.t("snmp.no_devices", "暂无 SNMP 设备数据（未配置轮询目标或 Agent 未上报）")}</div>`;
     return;
   }
   let html = `<div class="sn-toolbar-row">${snIfFilterChips()}</div>`;
@@ -179,22 +179,22 @@ function renderSNDevices(container, devices) {
     const reachable = d.reachable !== false;
     html += `<div class="sn-dev">`;
     html += `<div class="sn-dev-head">
-      <div class="sn-dev-title" title="${esc(d.device_name || "")}">${esc(d.device_name || "设备")}${reachable ? `<span class="sn-pill ok">${I18N.t("snmp.reachable") || "可达"}</span>` : `<span class="sn-pill bad">${I18N.t("snmp.unreachable") || "不可达"}</span>`}</div>
+      <div class="sn-dev-title" title="${esc(d.device_name || "")}">${esc(d.device_name || "设备")}${reachable ? `<span class="sn-pill ok">${I18N.t("snmp.reachable", "可达")}</span>` : `<span class="sn-pill bad">${I18N.t("snmp.unreachable", "不可达")}</span>`}</div>
       <div class="sn-dev-sub" title="${esc((d.device_ip || "") + (sys.name ? " · " + sys.name : ""))}">${esc(d.device_ip || "")}${sys.name ? " · " + esc(sys.name) : ""}</div>
       <span style="flex:1"></span>
-      <button class="icon-btn danger" data-sndel="${esc(d.device_name || "")}" data-snhost="${esc(snCurrentHost || "")}" title="${esc(I18N.t("snmp.delete") || "删除")}">
+      <button class="icon-btn danger" data-sndel="${esc(d.device_name || "")}" data-snhost="${esc(snCurrentHost || "")}" title="${esc(I18N.t("snmp.delete", "删除"))}">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2m3 0v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6h14z"/></svg>
       </button>
     </div>`;
     if (snap.error) {
-      html += `<div class="empty-state">${esc(I18N.t("snmp.poll_error") || "采集失败")}: ${esc(snap.error)}</div></div>`;
+      html += `<div class="empty-state">${esc(I18N.t("snmp.poll_error", "采集失败"))}: ${esc(snap.error)}</div></div>`;
       return;
     }
     html += `<div class="sn-stats">
-      <span class="sn-stat" data-snifilter="all" style="cursor:pointer" title="${esc(I18N.t("snmp.if_all", "全部"))}"><b>${ifs.length}</b>${I18N.t("snmp.interfaces") || "接口"}</span>
+      <span class="sn-stat" data-snifilter="all" style="cursor:pointer" title="${esc(I18N.t("snmp.if_all", "全部"))}"><b>${ifs.length}</b>${I18N.t("snmp.interfaces", "接口")}</span>
       <span class="sn-stat ok" data-snifilter="up" style="cursor:pointer" title="${esc(I18N.t("snmp.if_up", "在线"))}"><b>${up}</b>UP</span>
       <span class="sn-stat ${down > 0 ? "bad" : ""}" data-snifilter="down" style="cursor:pointer" title="${esc(I18N.t("snmp.if_down", "离线"))}"><b>${down}</b>DOWN</span>
-      <span class="sn-stat"><b>${snFmtUptime(sys.uptime_sec)}</b>${I18N.t("snmp.uptime") || "运行"}</span>
+      <span class="sn-stat"><b>${snFmtUptime(sys.uptime_sec)}</b>${I18N.t("snmp.uptime", "运行")}</span>
     </div>`;
     html += `<div class="nf-table-wrap"><table class="nf-flow-table"><thead><tr>`;
     ["snmp.if_name:接口", "snmp.if_status:状态", "snmp.if_speed:速率", "snmp.if_in:入向", "snmp.if_out:出向", "snmp.if_util:利用率", "snmp.if_err:错误/丢包", "snmp.history:历史趋势"].forEach(kv => {
@@ -220,7 +220,7 @@ function renderSNDevices(container, devices) {
         html += `<td class="nf-num">${i.rate_valid ? snFmtBps(i.out_bps) : "-"}</td>`;
         html += `<td>${i.rate_valid ? snUtilCell(util) : "-"}</td>`;
         html += `<td class="nf-num">${i.rate_valid ? err.toFixed(1) : "-"}</td>`;
-        html += `<td><button class="nf-btn sm" data-snhist="1" data-device="${esc(d.device_name || "")}" data-device-ip="${esc(d.device_ip || "")}" data-ifindex="${esc(i.index)}" data-ifname="${esc(i.name || "")}">${esc(I18N.t("snmp.view_history") || "查看曲线")}</button></td>`;
+        html += `<td><button class="nf-btn sm" data-snhist="1" data-device="${esc(d.device_name || "")}" data-device-ip="${esc(d.device_ip || "")}" data-ifindex="${esc(i.index)}" data-ifname="${esc(i.name || "")}">${esc(I18N.t("snmp.view_history", "查看曲线"))}</button></td>`;
         html += `</tr>`;
       });
     }
@@ -240,10 +240,10 @@ function snIfBad(i) {
 function renderSNTraps(container, traps) {
   if (!container) return;
   if (traps.length === 0) {
-    container.innerHTML = `<div class="empty-state">${I18N.t("snmp.no_traps") || "暂无 Trap 事件"}</div>`;
+    container.innerHTML = `<div class="empty-state">${I18N.t("snmp.no_traps", "暂无 Trap 事件")}</div>`;
     return;
   }
-  let html = `<div class="nf-section"><h3>${I18N.t("snmp.tab_traps") || "Trap 事件"}</h3>`;
+  let html = `<div class="nf-section"><h3>${I18N.t("snmp.tab_traps", "Trap 事件")}</h3>`;
   html += `<div class="nf-table-wrap"><table class="nf-flow-table"><thead><tr>`;
   ["snmp.trap_time:时间", "snmp.trap_severity:级别", "snmp.trap_source:来源", "snmp.trap_oid:Trap OID"].forEach(kv => {
     const [k, fb] = kv.split(":");
@@ -290,16 +290,16 @@ function snAIDiagnose() {
   if (!host) return;
   const hn = snHostDisplayName(host);
   if (snTab === "traps") {
-    if (!snTraps.length) { alert(I18N.t("snmp.no_traps") || "暂无 Trap 事件"); return; }
+    if (!snTraps.length) { alert(I18N.t("snmp.no_traps", "暂无 Trap 事件")); return; }
     let ctx = `主机 ${hn} 最近 SNMP Trap 事件（${snTraps.length} 条）:\n`;
     snTraps.slice(0, 80).forEach((t, i) => {
       ctx += `${i + 1}. [${t.severity}] 来自 ${t.source_ip} trapOID=${t.trap_oid} @ ${snFmtTime(t.received_at)}\n`;
     });
-    openAIAssist({ task: "trap_diagnosis", title: I18N.t("snmp.ai_trap_title") || "🤖 AI Trap 诊断", mode: "analyze", context: ctx.slice(0, 14000) });
+    openAIAssist({ task: "trap_diagnosis", title: I18N.t("snmp.ai_trap_title", "🤖 AI Trap 诊断"), mode: "analyze", context: ctx.slice(0, 14000) });
   } else {
-    if (!snDevices.length) { alert(I18N.t("snmp.no_devices") || "暂无设备数据"); return; }
+    if (!snDevices.length) { alert(I18N.t("snmp.no_devices", "暂无设备数据")); return; }
     let ctx = `主机 ${hn}\n` + snDevicesToText(snDevices);
-    openAIAssist({ task: "snmp_diagnosis", title: I18N.t("snmp.ai_dev_title") || "🤖 AI 网络设备诊断", mode: "analyze", context: ctx.slice(0, 14000) });
+    openAIAssist({ task: "snmp_diagnosis", title: I18N.t("snmp.ai_dev_title", "🤖 AI 网络设备诊断"), mode: "analyze", context: ctx.slice(0, 14000) });
   }
 }
 
@@ -345,13 +345,13 @@ function snMatrixSamples(series) {
 function snHistoryControls(from, to) {
   const custom = snHist.custom;
   return `${renderChartControls(custom ? -1 : snHist.range, "snhrange")}
-    <button class="chip-btn ${custom ? "active" : ""}" data-snh-custom-toggle>${I18N.t("time.custom") || "自定义"}</button>
+    <button class="chip-btn ${custom ? "active" : ""}" data-snh-custom-toggle>${I18N.t("time.custom", "自定义")}</button>
     ${typeof forecastChipHTML === "function" ? forecastChipHTML("snmp") : ""}
     <span class="chart-custom-range" id="snhCustomPanel"${custom ? "" : " hidden"}>
       <input type="datetime-local" id="snhCustomFrom" class="dt-input" value="${toLocalDatetimeValue(from)}">
       <span class="dt-sep">→</span>
       <input type="datetime-local" id="snhCustomTo" class="dt-input" value="${toLocalDatetimeValue(to)}">
-      <button class="chip-btn primary" data-snh-custom-apply>${I18N.t("time.custom_apply") || "应用"}</button>
+      <button class="chip-btn primary" data-snh-custom-apply>${I18N.t("time.custom_apply", "应用")}</button>
     </span>`;
 }
 
@@ -360,7 +360,7 @@ function snOpenInterfaceHistory(btn) {
     host: snCurrentHost, device: btn.dataset.device || "", deviceIP: btn.dataset.deviceIp || "",
     ifindex: btn.dataset.ifindex || "", ifname: btn.dataset.ifname || "", range: 1, custom: null,
   };
-  $("networkHistTitle").textContent = `${snHist.device} · ${snHist.ifname} · ${I18N.t("snmp.history") || "接口历史趋势"}`;
+  $("networkHistTitle").textContent = `${snHist.device} · ${snHist.ifname} · ${I18N.t("snmp.history", "接口历史趋势")}`;
   $("networkHistMask").classList.add("show");
   snLoadInterfaceHistory();
 }
@@ -368,7 +368,7 @@ function snOpenInterfaceHistory(btn) {
 async function snLoadInterfaceHistory() {
   const body = $("networkHistBody");
   if (!body) return;
-  body.innerHTML = `<div class="empty-line">${I18N.t("ui.loading") || "加载中…"}</div>`;
+  body.innerHTML = `<div class="empty-line">${I18N.t("ui.loading", "加载中…")}</div>`;
   const now = Math.floor(Date.now() / 1000);
   const anchorKey = "snmp:" + (snHist.host || "") + ":" + (snHist.ifindex || "");
   const win = (typeof resolveAnchoredRange === "function")
@@ -393,13 +393,13 @@ async function snLoadInterfaceHistory() {
     const samples = snMatrixSamples(data.series || {});
     const controls = snHistoryControls(from, to);
     if (!samples.length) {
-      body.innerHTML = `<div class="chart-controls">${controls}</div><div class="empty-line">${I18N.t("empty.no_trend_data") || "该时间范围暂无趋势数据"}</div>`;
+      body.innerHTML = `<div class="chart-controls">${controls}</div><div class="empty-line">${I18N.t("empty.no_trend_data", "该时间范围暂无趋势数据")}</div>`;
       return;
     }
-    const wrap = id => `<div class="chart-wrap"><canvas id="${id}" width="1000" height="240"></canvas><button class="chart-enlarge" data-sn-chart="${id}" title="${I18N.t("ui.zoom_preview") || "放大预览"}">⛶</button></div>`;
+    const wrap = id => `<div class="chart-wrap"><canvas id="${id}" width="1000" height="240"></canvas><button class="chart-enlarge" data-sn-chart="${id}" title="${I18N.t("ui.zoom_preview", "放大预览")}">⛶</button></div>`;
     body.innerHTML = `<div class="chart-controls">${controls}</div><div class="chart-container">
       ${wrap("snhThroughput")}${wrap("snhUtil")}${wrap("snhErrors")}${wrap("snhState")}${wrap("snhSpeed")}
-    </div><div class="hint">${I18N.t("snmp.history_hint") || "包含收发速率、利用率、错误/丢包、链路状态和接口速率；悬停查看数值，拖动框选放大，双击还原。"}</div>`;
+    </div><div class="hint">${I18N.t("snmp.history_hint", "包含收发速率、利用率、错误/丢包、链路状态和接口速率；悬停查看数值，拖动框选放大，双击还原。")}</div>`;
     const snOpts = (title, extra) => Object.assign({ title, cssH: 220, legendMode: "dash" }, extra || {});
     const specs = [
       { id: "snhThroughput", samples, series: [
@@ -430,7 +430,7 @@ async function snLoadInterfaceHistory() {
   } catch (e) {
     if (e && (e.name === "AbortError" || /aborted/i.test(String(e.message || e)))) return;
     if (!load.isCurrent()) return;
-    body.innerHTML = `<div class="empty-line">${I18N.t("netflow.load_error") || "加载失败"}: ${esc(e)}</div>`;
+    body.innerHTML = `<div class="empty-line">${I18N.t("netflow.load_error", "加载失败")}: ${esc(e)}</div>`;
   }
 }
 document.addEventListener("chart-forecast-toggle", (ev) => {
@@ -463,19 +463,19 @@ safeAddEventListener("snmpPanel", "click", e => {
     const device = delBtn.dataset.sndel;
     const hostID = delBtn.dataset.snhost || snCurrentHost;
     if (!device || !hostID) return;
-    if (!confirm(I18N.t("snmp.confirm_delete") || "确定删除该网络设备记录？删除后不可恢复。")) return;
+    if (!confirm(I18N.t("snmp.confirm_delete", "确定删除该网络设备记录？删除后不可恢复。"))) return;
     fetch(`/api/v1/snmp/${encodeURIComponent(hostID)}?device=${encodeURIComponent(device)}`, {
       method: "DELETE", credentials: "same-origin",
     })
       .then(r => r.ok ? r.json() : Promise.reject(r.statusText))
       .then(() => {
-        if (typeof toast === "function") toast(I18N.t("toast.deleted") || "已删除", "ok");
+        if (typeof toast === "function") toast(I18N.t("toast.deleted", "已删除"), "ok");
         snSNMPHosts = null;
         renderSNMPPanel();
       })
       .catch(err => {
-        if (typeof toast === "function") toast((I18N.t("snmp.delete_failed") || "删除失败") + ": " + err, "err");
-        else alert((I18N.t("snmp.delete_failed") || "删除失败") + ": " + err);
+        if (typeof toast === "function") toast((I18N.t("snmp.delete_failed", "删除失败")) + ": " + err, "err");
+        else alert((I18N.t("snmp.delete_failed", "删除失败")) + ": " + err);
       });
     return;
   }

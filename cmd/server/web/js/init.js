@@ -259,7 +259,7 @@ function collectForwardItems() {
   const items = [];
   (LAST_FORWARDS || []).forEach(f => {
     const jumpTag = f.remote_target ? ` · <span class="badge warn" title="跳板目标">⇢ ${esc(f.remote_target)}</span>` : "";
-    const wlTag = f.whitelist_enabled ? ` · <span class="badge" title="${esc((f.whitelist || []).join(", "))}">${I18N.t("forward.wl_badge") || "白名单"}</span>` : "";
+    const wlTag = f.whitelist_enabled ? ` · <span class="badge" title="${esc((f.whitelist || []).join(", "))}">${I18N.t("forward.wl_badge", "白名单")}</span>` : "";
     items.push({
       type: "tcp", id: f.id,
       enabled: f.enabled !== false,
@@ -451,7 +451,7 @@ async function createTcpForward(hostID, targetPort) {
   const wlEnabled = !!$("fwdWhitelistEnabled")?.checked;
   const whitelist = parseWhitelistLines("fwdWhitelist");
   if (wlEnabled && !whitelist.length) {
-    toast(I18N.t("forward.wl_need_entry") || "已启用白名单，请至少填写一条 IP/CIDR", "err");
+    toast(I18N.t("forward.wl_need_entry", "已启用白名单，请至少填写一条 IP/CIDR"), "err");
     return;
   }
   const body = { host_id: hostID, target_port: targetPort, local_port: localPort, protocol, whitelist_enabled: wlEnabled, whitelist };
@@ -641,7 +641,7 @@ async function deleteForwardGroup(gid, count) {
   if (!confirm(`确认删除该端口范围组的全部 ${count || ""} 条转发规则？`)) return;
   try {
     const res = await fetch(`/api/v1/forward/group/${encodeURIComponent(gid)}`, { method: "DELETE", credentials: "include" });
-    if (!res.ok) { toast(I18N.t("toast.delete_failed") || "删除失败", "err"); return; }
+    if (!res.ok) { toast(I18N.t("toast.delete_failed", "删除失败"), "err"); return; }
     const j = await res.json().catch(() => ({}));
     toast("已删除整组 " + (j.deleted || 0) + " 条转发", "ok");
     loadForwards();
@@ -810,7 +810,7 @@ async function saveForwardEdit() {
     const wlEnabled = !!$("fwdEditWhitelistEnabled")?.checked;
     const whitelist = parseWhitelistLines("fwdEditWhitelist");
     if (wlEnabled && !whitelist.length) {
-      toast(I18N.t("forward.wl_need_entry") || "已启用白名单，请至少填写一条 IP/CIDR", "err");
+      toast(I18N.t("forward.wl_need_entry", "已启用白名单，请至少填写一条 IP/CIDR"), "err");
       return;
     }
     try {

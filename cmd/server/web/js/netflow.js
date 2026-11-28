@@ -24,7 +24,7 @@ function renderNetFlowPanel() {
 
   // 先拉「有流量的主机」列表，再渲染面板。避免把成百上千台无流量主机塞进下拉。
   if (nfTrafficHosts === null) {
-    container.innerHTML = `<div class="loading-dots">${I18N.t("common.loading") || "加载中..."}</div>`;
+    container.innerHTML = `<div class="loading-dots">${I18N.t("common.loading", "加载中...")}</div>`;
     fetch(`/api/v1/netflow/hosts?range=${encodeURIComponent(nfCurrentRange)}`, { credentials: "same-origin" })
       .then(r => r.json())
       .then(d => { nfTrafficHosts = d.hosts || []; renderNetFlowPanel(); })
@@ -39,7 +39,7 @@ function renderNetFlowPanel() {
 
   let html = `<div class="nf-toolbar">`;
   html += `<input type="search" id="nfHostSearch" class="nf-input" value="${esc(nfHostQuery)}"
-    placeholder="${esc(I18N.t("netflow.search_ph") || "搜索主机")}" autocomplete="off">`;
+    placeholder="${esc(I18N.t("netflow.search_ph", "搜索主机"))}" autocomplete="off">`;
   html += `<select id="nfHostSelect" class="nf-select">`;
   let shown = 0;
   nfTrafficHosts.forEach(th => {
@@ -56,35 +56,35 @@ function renderNetFlowPanel() {
   html += `</select>`;
   html += `<select id="nfRangeSelect" class="nf-select">`;
   [["1h", "最近1小时"], ["6h", "最近6小时"], ["24h", "最近24小时"], ["7d", "最近7天"]].forEach(([v, fb]) => {
-    html += `<option value="${v}"${v === nfCurrentRange ? " selected" : ""}>${I18N.t("netflow.last_" + v) || fb}</option>`;
+    html += `<option value="${v}"${v === nfCurrentRange ? " selected" : ""}>${I18N.t("netflow.last_" + v, fb)}</option>`;
   });
   html += `</select>`;
   // 聚合维度：后端本来就支持，之前前端写死了 src_ip，等于把能力藏起来了
-  html += `<select id="nfDimSelect" class="nf-select" title="${esc(I18N.t("netflow.dimension") || "聚合维度")}">`;
+  html += `<select id="nfDimSelect" class="nf-select" title="${esc(I18N.t("netflow.dimension", "聚合维度"))}">`;
   [["dst_ip", "netflow.dst_ip", "目的IP"], ["src_ip", "netflow.src_ip", "源IP"],
    ["dst_port", "netflow.dst_port", "目的端口"], ["src_port", "netflow.src_port", "源端口"],
    ["protocol", "netflow.protocol", "协议"]].forEach(([v, k, fb]) => {
-    html += `<option value="${v}"${v === nfDimension ? " selected" : ""}>${esc(I18N.t(k) || fb)}</option>`;
+    html += `<option value="${v}"${v === nfDimension ? " selected" : ""}>${esc(I18N.t(k, fb))}</option>`;
   });
   html += `</select>`;
-  html += `<button class="nf-btn" data-nfact="refresh">${I18N.t("common.refresh") || "刷新"}</button>`;
+  html += `<button class="nf-btn" data-nfact="refresh">${I18N.t("common.refresh", "刷新")}</button>`;
   html += `<button class="nf-btn nf-ai-btn" data-nfact="ai" title="${esc(I18N.t("netflow.ai_hint", "AI 分析该主机流量并沉淀记忆"))}">🤖 ${esc(I18N.t("ai.analyze", "AI 分析"))}</button>`;
   html += `</div>`;
 
   if (nfTrafficHosts.length === 0) {
-    container.innerHTML = html + `<div class="empty-state">${I18N.t("netflow.no_traffic_hosts") || "所选时间范围内没有产生流量的主机"}</div>`;
+    container.innerHTML = html + `<div class="empty-state">${I18N.t("netflow.no_traffic_hosts", "所选时间范围内没有产生流量的主机")}</div>`;
     nfBindToolbar();
     return;
   }
   if (shown === 0) {
-    container.innerHTML = html + `<div class="empty-state">${I18N.t("empty.no_host_match2") || "没有匹配的主机"}</div>`;
+    container.innerHTML = html + `<div class="empty-state">${I18N.t("empty.no_host_match2", "没有匹配的主机")}</div>`;
     nfBindToolbar();
     return;
   }
 
   html += `<div id="nfContent" class="nf-content">`;
-  html += `<div id="nfSummary" class="nf-section"><h3>${I18N.t("netflow.top_talkers") || "流量排行"}</h3><div id="nfSummaryBody"></div></div>`;
-  html += `<div id="nfFlows" class="nf-section"><h3>${I18N.t("netflow.flow_detail") || "Flow 明细"}</h3><div id="nfFlowsBody"></div></div>`;
+  html += `<div id="nfSummary" class="nf-section"><h3>${I18N.t("netflow.top_talkers", "流量排行")}</h3><div id="nfSummaryBody"></div></div>`;
+  html += `<div id="nfFlows" class="nf-section"><h3>${I18N.t("netflow.flow_detail", "Flow 明细")}</h3><div id="nfFlowsBody"></div></div>`;
   html += `</div>`;
 
   container.innerHTML = html;
@@ -137,7 +137,7 @@ window.loadNetFlowData = function() {
 
   const summaryBody = $("nfSummaryBody");
   const flowsBody = $("nfFlowsBody");
-  if (summaryBody) summaryBody.innerHTML = `<div class="loading-dots">${I18N.t("common.loading") || "加载中..."}</div>`;
+  if (summaryBody) summaryBody.innerHTML = `<div class="loading-dots">${I18N.t("common.loading", "加载中...")}</div>`;
   if (flowsBody) flowsBody.innerHTML = "";
 
   // Fetch Top-N summary
@@ -151,14 +151,14 @@ window.loadNetFlowData = function() {
     renderNfSummary(summaryBody, sumData.summary || [], sumData.dimension || nfDimension);
     renderNfFlows(flowsBody, flowData.flows || []);
   }).catch(() => {
-    if (summaryBody) summaryBody.innerHTML = `<div class="empty-state">${I18N.t("netflow.load_error") || "加载失败"}</div>`;
+    if (summaryBody) summaryBody.innerHTML = `<div class="empty-state">${I18N.t("netflow.load_error", "加载失败")}</div>`;
   });
 };
 
 function renderNfSummary(container, summary, dimension) {
   if (!container) return;
   if (summary.length === 0) {
-    container.innerHTML = `<div class="empty-state">${I18N.t("netflow.no_data") || "暂无流量数据"}</div>`;
+    container.innerHTML = `<div class="empty-state">${I18N.t("netflow.no_data", "暂无流量数据")}</div>`;
     return;
   }
 
@@ -182,7 +182,7 @@ function renderNfFlows(container, flows) {
   if (!container) return;
   window._nfFlowsCache = flows; // 存全量（供 CSV 导出 + 分页）
   if (flows.length === 0) {
-    container.innerHTML = `<div class="empty-state">${I18N.t("netflow.no_flows") || "暂无 Flow 记录"}</div>`;
+    container.innerHTML = `<div class="empty-state">${I18N.t("netflow.no_flows", "暂无 Flow 记录")}</div>`;
     return;
   }
   const total = flows.length;
@@ -190,24 +190,24 @@ function renderNfFlows(container, flows) {
   const pageFlows = flows.slice((nfFlowPage - 1) * nfFlowSize, nfFlowPage * nfFlowSize);
 
   let html = `<div class="nf-flows-toolbar">`;
-  html += `<input id="nfFilterInput" type="text" class="nf-input" placeholder="${I18N.t("netflow.filter_placeholder") || "筛选: src_ip:10.0.0.1 或 dst_port:443"}">`;
-  html += `<button class="nf-btn" data-nfact="filter">${I18N.t("netflow.filter") || "筛选"}</button>`;
-  html += `<button class="nf-btn" data-nfact="export">${I18N.t("netflow.export_csv") || "导出 CSV"}</button>`;
+  html += `<input id="nfFilterInput" type="text" class="nf-input" placeholder="${I18N.t("netflow.filter_placeholder", "筛选: src_ip:10.0.0.1 或 dst_port:443")}">`;
+  html += `<button class="nf-btn" data-nfact="filter">${I18N.t("netflow.filter", "筛选")}</button>`;
+  html += `<button class="nf-btn" data-nfact="export">${I18N.t("netflow.export_csv", "导出 CSV")}</button>`;
   html += `</div>`;
 
   html += `<div class="nf-table-wrap"><table class="nf-flow-table">`;
   html += `<thead><tr>`;
-  html += `<th>${I18N.t("netflow.source") || "来源"}</th>`;
-  html += `<th>${I18N.t("netflow.src_ip") || "源IP"}</th>`;
-  html += `<th>${I18N.t("netflow.src_port") || "源端口"}</th>`;
-  html += `<th>${I18N.t("netflow.dst_ip") || "目的IP"}</th>`;
-  html += `<th>${I18N.t("netflow.dst_port") || "目的端口"}</th>`;
-  html += `<th>${I18N.t("netflow.proto") || "协议"}</th>`;
-  html += `<th>${I18N.t("netflow.bytes") || "字节"}</th>`;
-  html += `<th>${I18N.t("netflow.packets") || "包"}</th>`;
-  html += `<th>${I18N.t("netflow.avg_pkt") || "平均包长"}</th>`;
-  html += `<th>${I18N.t("netflow.duration") || "时长"}</th>`;
-  html += `<th>${I18N.t("netflow.last_seen") || "最后活跃"}</th>`;
+  html += `<th>${I18N.t("netflow.source", "来源")}</th>`;
+  html += `<th>${I18N.t("netflow.src_ip", "源IP")}</th>`;
+  html += `<th>${I18N.t("netflow.src_port", "源端口")}</th>`;
+  html += `<th>${I18N.t("netflow.dst_ip", "目的IP")}</th>`;
+  html += `<th>${I18N.t("netflow.dst_port", "目的端口")}</th>`;
+  html += `<th>${I18N.t("netflow.proto", "协议")}</th>`;
+  html += `<th>${I18N.t("netflow.bytes", "字节")}</th>`;
+  html += `<th>${I18N.t("netflow.packets", "包")}</th>`;
+  html += `<th>${I18N.t("netflow.avg_pkt", "平均包长")}</th>`;
+  html += `<th>${I18N.t("netflow.duration", "时长")}</th>`;
+  html += `<th>${I18N.t("netflow.last_seen", "最后活跃")}</th>`;
   html += `</tr></thead><tbody>`;
 
   pageFlows.forEach(f => {
@@ -311,7 +311,7 @@ function nfEnrichText(e) {
 // nfIPCell 渲染一个 IP 单元格：IP 在上，富化的域名/归属在下（小字）。
 function nfIPCell(ip, enrich, dimension) {
   const sub = nfEnrichText(enrich);
-  return `<button class="nf-ip-link" data-nfip="${esc(ip || "")}" data-nfdim="${esc(dimension || "dst_ip")}" title="${esc(I18N.t("netflow.view_ip_history") || "查看该 IP 历史趋势与下钻分析")}">${esc(ip || "")}</button>${sub ? `<div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(sub)}</div>` : ""}`;
+  return `<button class="nf-ip-link" data-nfip="${esc(ip || "")}" data-nfdim="${esc(dimension || "dst_ip")}" title="${esc(I18N.t("netflow.view_ip_history", "查看该 IP 历史趋势与下钻分析"))}">${esc(ip || "")}</button>${sub ? `<div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(sub)}</div>` : ""}`;
 }
 
 function formatBytes(bytes) {
@@ -366,13 +366,13 @@ function nfOpenAI() {
 function nfHistoryControls(from, to) {
   const custom = nfIPHist.custom;
   return `${renderChartControls(custom ? -1 : nfIPHist.range, "nfhrange")}
-    <button class="chip-btn ${custom ? "active" : ""}" data-nfh-custom-toggle>${I18N.t("time.custom") || "自定义"}</button>
+    <button class="chip-btn ${custom ? "active" : ""}" data-nfh-custom-toggle>${I18N.t("time.custom", "自定义")}</button>
     ${typeof forecastChipHTML === "function" ? forecastChipHTML("netflow") : ""}
     <span class="chart-custom-range" id="nfhCustomPanel"${custom ? "" : " hidden"}>
       <input type="datetime-local" id="nfhCustomFrom" class="dt-input" value="${toLocalDatetimeValue(from)}">
       <span class="dt-sep">→</span>
       <input type="datetime-local" id="nfhCustomTo" class="dt-input" value="${toLocalDatetimeValue(to)}">
-      <button class="chip-btn primary" data-nfh-custom-apply>${I18N.t("time.custom_apply") || "应用"}</button>
+      <button class="chip-btn primary" data-nfh-custom-apply>${I18N.t("time.custom_apply", "应用")}</button>
     </span>`;
 }
 
@@ -383,7 +383,7 @@ function nfOpenIPHistory(ip, dimension, keepRange) {
     host: nfCurrentHost, ip, dimension: dimension === "src_ip" ? "src_ip" : "dst_ip",
     label: ip, range: keepRange ? prev.range : 1, custom: keepRange ? prev.custom : null,
   };
-  $("networkHistTitle").textContent = `${ip} · ${I18N.t("netflow.ip_history") || "IP 流量历史与下钻"}`;
+  $("networkHistTitle").textContent = `${ip} · ${I18N.t("netflow.ip_history", "IP 流量历史与下钻")}`;
   $("networkHistMask").classList.add("show");
   nfLoadIPHistory();
 }
@@ -402,7 +402,7 @@ function nfDrillList(title, rows, kind) {
 async function nfLoadIPHistory() {
   const body = $("networkHistBody");
   if (!body) return;
-  body.innerHTML = `<div class="empty-line">${I18N.t("ui.loading") || "加载中…"}</div>`;
+  body.innerHTML = `<div class="empty-line">${I18N.t("ui.loading", "加载中…")}</div>`;
   const now = Math.floor(Date.now() / 1000);
   const anchorKey = "netflow:" + (nfIPHist.host || "") + ":" + (nfIPHist.ip || "") + ":" + (nfIPHist.dimension || "");
   const win = (typeof resolveAnchoredRange === "function")
@@ -427,22 +427,22 @@ async function nfLoadIPHistory() {
     const samples = data.points || [];
     const controls = nfHistoryControls(from, to);
     if (!samples.length) {
-      body.innerHTML = `<div class="chart-controls">${controls}</div><div class="empty-line">${I18N.t("empty.no_trend_data") || "该时间范围暂无趋势数据"}</div>`;
+      body.innerHTML = `<div class="chart-controls">${controls}</div><div class="empty-line">${I18N.t("empty.no_trend_data", "该时间范围暂无趋势数据")}</div>`;
       return;
     }
-    const wrap = id => `<div class="chart-wrap"><canvas id="${id}" width="1000" height="240"></canvas><button class="chart-enlarge" data-nf-chart="${id}" title="${I18N.t("ui.zoom_preview") || "放大预览"}">⛶</button></div>`;
+    const wrap = id => `<div class="chart-wrap"><canvas id="${id}" width="1000" height="240"></canvas><button class="chart-enlarge" data-nf-chart="${id}" title="${I18N.t("ui.zoom_preview", "放大预览")}">⛶</button></div>`;
     const totalBytes = samples.reduce((s, p) => s + (Number(p.bytes) || 0), 0);
     const totalPackets = samples.reduce((s, p) => s + (Number(p.packets) || 0), 0);
     const totalFlows = samples.reduce((s, p) => s + (Number(p.flows) || 0), 0);
     body.innerHTML = `<div class="chart-controls">${controls}</div>
-      <div class="nf-ip-kpis"><span><b>${formatBytes(totalBytes)}</b>${I18N.t("netflow.bytes") || "流量"}</span><span><b>${totalPackets}</b>${I18N.t("netflow.packets") || "包"}</span><span><b>${totalFlows}</b>Flow</span><button class="nf-btn" data-nf-filter-ip="1">${I18N.t("netflow.related_flows") || "查看相关 Flow"}</button></div>
+      <div class="nf-ip-kpis"><span><b>${formatBytes(totalBytes)}</b>${I18N.t("netflow.bytes", "流量")}</span><span><b>${totalPackets}</b>${I18N.t("netflow.packets", "包")}</span><span><b>${totalFlows}</b>Flow</span><button class="nf-btn" data-nf-filter-ip="1">${I18N.t("netflow.related_flows", "查看相关 Flow")}</button></div>
       <div class="chart-container">${wrap("nfhTraffic")}${wrap("nfhPackets")}${wrap("nfhActivity")}${wrap("nfhPacketSize")}</div>
       <div class="nf-drill-grid">
-        ${nfDrillList(I18N.t("netflow.top_peers") || "主要通信对端", data.peers, "peer")}
-        ${nfDrillList(I18N.t("netflow.protocol_breakdown") || "协议分布", data.protocols, "protocol")}
-        ${nfDrillList(I18N.t("netflow.dst_port_breakdown") || "目的端口", data.dst_ports, "port")}
-        ${nfDrillList(I18N.t("netflow.src_port_breakdown") || "源端口", data.src_ports, "port")}
-      </div><div class="hint">${I18N.t("netflow.drill_hint") || "点击通信对端可继续下钻；曲线按时间桶聚合，包含流量、包数、Flow 数、对端数和平均包长。"}</div>`;
+        ${nfDrillList(I18N.t("netflow.top_peers", "主要通信对端"), data.peers, "peer")}
+        ${nfDrillList(I18N.t("netflow.protocol_breakdown", "协议分布"), data.protocols, "protocol")}
+        ${nfDrillList(I18N.t("netflow.dst_port_breakdown", "目的端口"), data.dst_ports, "port")}
+        ${nfDrillList(I18N.t("netflow.src_port_breakdown", "源端口"), data.src_ports, "port")}
+      </div><div class="hint">${I18N.t("netflow.drill_hint", "点击通信对端可继续下钻；曲线按时间桶聚合，包含流量、包数、Flow 数、对端数和平均包长。")}</div>`;
     const nfOpts = (title) => ({ title, cssH: 220, legendMode: "dash" });
     const specs = [
       { id: "nfhTraffic", samples, series: [
@@ -466,7 +466,7 @@ async function nfLoadIPHistory() {
   } catch (e) {
     if (e && (e.name === "AbortError" || /aborted/i.test(String(e.message || e)))) return;
     if (!load.isCurrent()) return;
-    body.innerHTML = `<div class="empty-line">${I18N.t("netflow.load_error") || "加载失败"}: ${esc(e)}</div>`;
+    body.innerHTML = `<div class="empty-line">${I18N.t("netflow.load_error", "加载失败")}: ${esc(e)}</div>`;
   }
 }
 document.addEventListener("chart-forecast-toggle", (ev) => {

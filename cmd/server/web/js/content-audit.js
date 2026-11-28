@@ -125,7 +125,7 @@ window.loadContentAudit = function() {
   const host = caHost || ($("caHostSelect") || {}).value;
   if (!host) return;
   const body = $("caBody");
-  if (body) body.innerHTML = `<div class="loading-dots">${I18N.t("common.loading") || "加载中..."}</div>`;
+  if (body) body.innerHTML = `<div class="loading-dots">${I18N.t("common.loading", "加载中...")}</div>`;
   const rawFilter = caKw.trim();
   const advanced = /^(src_ip|dst_ip|host|method|protocol|backend|body_mode|provider|model|principal|decision|risk|sens):/i.test(rawFilter);
   const filter = rawFilter ? (advanced ? rawFilter : ("kw:" + rawFilter)) : "";
@@ -137,7 +137,7 @@ window.loadContentAudit = function() {
       caLastEvents = d.events || [];
       renderCA(body, caLastEvents);
     })
-    .catch(e => { if (body) body.innerHTML = `<div class="empty-state">${esc(String(e.message || I18N.t("netflow.load_error") || "加载失败"))}</div>`; });
+    .catch(e => { if (body) body.innerHTML = `<div class="empty-state">${esc(String(e.message || I18N.t("netflow.load_error", "加载失败")))}</div>`; });
 };
 
 function renderCA(container, events) {
@@ -163,19 +163,19 @@ function renderCA(container, events) {
   html += `<div class="sec-metric"><b>${esc(tokenTotal.toLocaleString())}</b><span>${esc(caT("ca.token_total", "Token"))}</span></div>`;
   html += `</div><div class="nf-table-wrap"><table class="data-table hs-table">`;
   html += `<thead><tr>`;
-  html += `<th>${I18N.t("ca.time") || "时间"}</th>`;
-  html += `<th>${I18N.t("ca.sensitive") || "敏感"}</th>`;
-  html += `<th>${I18N.t("netflow.src_ip") || "源IP"}</th>`;
-  html += `<th>${I18N.t("ca.dest") || "目的（域名/端点）"}</th>`;
-  html += `<th>${I18N.t("ca.method") || "方法"}</th>`;
-  html += `<th>${I18N.t("ca.status") || "状态"}</th>`;
-  html += `<th>${I18N.t("ca.req_body") || "请求（prompt）"}</th>`;
-  html += `<th>${I18N.t("ca.resp_body") || "响应（completion）"}</th>`;
+  html += `<th>${I18N.t("ca.time", "时间")}</th>`;
+  html += `<th>${I18N.t("ca.sensitive", "敏感")}</th>`;
+  html += `<th>${I18N.t("netflow.src_ip", "源IP")}</th>`;
+  html += `<th>${I18N.t("ca.dest", "目的（域名/端点）")}</th>`;
+  html += `<th>${I18N.t("ca.method", "方法")}</th>`;
+  html += `<th>${I18N.t("ca.status", "状态")}</th>`;
+  html += `<th>${I18N.t("ca.req_body", "请求（prompt）")}</th>`;
+  html += `<th>${I18N.t("ca.resp_body", "响应（completion）")}</th>`;
   html += `</tr></thead><tbody>`;
   const cell = (text, trunc) => {
     const s = (text || "").slice(0, 2000);
     if (!s) return `<span style="color:var(--muted)">—</span>`;
-    return `<div class="ca-body-cell">${esc(s)}${(text || "").length > 2000 ? " …" : ""}${trunc ? `<span style="color:#e0a300"> [${esc(I18N.t("ca.truncated") || "已截断")}]</span>` : ""}</div>`;
+    return `<div class="ca-body-cell">${esc(s)}${(text || "").length > 2000 ? " …" : ""}${trunc ? `<span style="color:#e0a300"> [${esc(I18N.t("ca.truncated", "已截断"))}]</span>` : ""}</div>`;
   };
   // 仅响应行（抓包起于连接中途/请求丢包 → 只捕到响应）：方法/请求为空，标注清楚不是"没内容"的 bug。
   const promptCell = (e) => {
@@ -193,7 +193,7 @@ function renderCA(container, events) {
   const baseIdx = (caPage - 1) * caSize;
   pageEvents.forEach((e, i) => {
     const idx = baseIdx + i;
-    html += `<tr class="ca-row"${e.sensitive ? ` style="background:rgba(224,77,90,.06)"` : ""} data-ca-idx="${idx}" title="${esc(I18N.t("ca.click_detail") || "点击查看详情")}">`;
+    html += `<tr class="ca-row"${e.sensitive ? ` style="background:rgba(224,77,90,.06)"` : ""} data-ca-idx="${idx}" title="${esc(I18N.t("ca.click_detail", "点击查看详情"))}">`;
     html += `<td style="white-space:nowrap">${esc(caTime(e.observed_at))}</td>`;
     html += `<td>${e.sensitive ? `<span class="badge crit" title="${esc(e.sensitive)}">${esc(String(e.sensitive).slice(0, 48))}</span>` : `<span class="muted">—</span>`}</td>`;
     html += `<td class="nf-mono">${esc(e.src_ip || "")}</td>`;
@@ -226,9 +226,9 @@ function caKv(k, v) {
 function caPreBlock(label, text, truncated) {
   const body = (text || "").length
     ? `<pre class="ca-detail-pre mono">${esc(text)}</pre>`
-    : `<div class="ca-detail-empty">${esc(I18N.t("ca.no_content") || "无内容")}</div>`;
+    : `<div class="ca-detail-empty">${esc(I18N.t("ca.no_content", "无内容"))}</div>`;
   const truncHint = truncated
-    ? `<span class="ca-detail-trunc">[${esc(I18N.t("ca.truncated") || "已截断")}]</span>`
+    ? `<span class="ca-detail-trunc">[${esc(I18N.t("ca.truncated", "已截断"))}]</span>`
     : "";
   return `<div class="ca-detail-sec"><div class="ca-detail-sec-h">${esc(label)}${truncHint}</div>${body}</div>`;
 }
@@ -242,25 +242,25 @@ function openCADetail(e) {
   if (!bodyEl || !mask) return;
 
   const dest = (e.host || e.dst_ip || "") + (e.dst_port ? (":" + e.dst_port) : "");
-  const titleParts = [e.protocol === "tls" ? "TLS" : (e.method || (I18N.t("ca.resp_only") || "仅响应")), dest || "—", e.path || ""].filter(Boolean);
-  if (titleEl) titleEl.textContent = titleParts.join(" ") || (I18N.t("ca.detail_title") || "内容审计详情");
+  const titleParts = [e.protocol === "tls" ? "TLS" : (e.method || (I18N.t("ca.resp_only", "仅响应"))), dest || "—", e.path || ""].filter(Boolean);
+  if (titleEl) titleEl.textContent = titleParts.join(" ") || (I18N.t("ca.detail_title", "内容审计详情"));
 
   const endpoint = dest
     ? (e.path ? `${e.protocol === "tls" ? "https" : "http"}://${dest}${e.path}` : dest)
     : (e.path || "—");
 
   let meta = "";
-  meta += caKv(I18N.t("ca.time") || "时间", esc(caTime(e.observed_at) || "—"));
-  meta += caKv(I18N.t("netflow.src_ip") || "源IP", `<span class="nf-mono">${esc(e.src_ip || "—")}</span>`);
-  meta += caKv(I18N.t("ca.dest") || "目的（域名/端点）", `<span class="nf-mono">${esc(endpoint)}</span>`);
-  meta += caKv(I18N.t("ca.method") || "方法", e.protocol === "tls" ? "TLS ClientHello" : (e.method ? esc(e.method) : esc(I18N.t("ca.resp_only") || "仅响应")));
+  meta += caKv(I18N.t("ca.time", "时间"), esc(caTime(e.observed_at) || "—"));
+  meta += caKv(I18N.t("netflow.src_ip", "源IP"), `<span class="nf-mono">${esc(e.src_ip || "—")}</span>`);
+  meta += caKv(I18N.t("ca.dest", "目的（域名/端点）"), `<span class="nf-mono">${esc(endpoint)}</span>`);
+  meta += caKv(I18N.t("ca.method", "方法"), e.protocol === "tls" ? "TLS ClientHello" : (e.method ? esc(e.method) : esc(I18N.t("ca.resp_only", "仅响应"))));
   meta += caKv("协议", esc(e.protocol || "unknown"));
-  meta += caKv(I18N.t("ca.status") || "状态", e.status ? esc(String(e.status)) : "—");
-  meta += caKv(I18N.t("ca.sensitive") || "敏感", e.sensitive
+  meta += caKv(I18N.t("ca.status", "状态"), e.status ? esc(String(e.status)) : "—");
+  meta += caKv(I18N.t("ca.sensitive", "敏感"), e.sensitive
     ? `<span class="badge crit">${esc(e.sensitive)}</span>`
     : `<span style="color:var(--muted)">—</span>`);
-  meta += caKv(I18N.t("ca.ctype") || "类型", esc(e.ctype || "—"));
-  meta += caKv(I18N.t("ca.resp_ctype") || "响应类型", esc(e.resp_ctype || "—"));
+  meta += caKv(I18N.t("ca.ctype", "类型"), esc(e.ctype || "—"));
+  meta += caKv(I18N.t("ca.resp_ctype", "响应类型"), esc(e.resp_ctype || "—"));
   meta += caKv("采集来源 / 正文策略", esc((e.capture_backend || "legacy") + " / " + (e.body_mode || "legacy")));
   meta += caKv("正文规模", `request ${esc(String(e.req_bytes || 0))} B · response ${esc(String(e.resp_bytes || 0))} B`);
   if (e.req_sha256 || e.resp_sha256) {
@@ -288,8 +288,8 @@ function openCADetail(e) {
 
   bodyEl.innerHTML =
     `<div class="ca-detail-meta">${meta}</div>` +
-    caPreBlock(I18N.t("ca.req_full") || "请求全文", e.body, e.req_truncated) +
-    caPreBlock(I18N.t("ca.resp_full") || "响应全文", e.resp_body, e.resp_truncated);
+    caPreBlock(I18N.t("ca.req_full", "请求全文"), e.body, e.req_truncated) +
+    caPreBlock(I18N.t("ca.resp_full", "响应全文"), e.resp_body, e.resp_truncated);
 
   mask.classList.add("show");
 }

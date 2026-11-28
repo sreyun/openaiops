@@ -826,7 +826,7 @@ function connectTermWS(tab) {
         overlay.style.cssText = "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:10;background:rgba(0,0,0,0.6);cursor:pointer;";
         overlay.innerHTML = `<div style="text-align:center;color:#ccc;font-size:14px;">
           <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom:8px;"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
-          <div>${I18N.t("misc.reconnect_hint") || "点击重新连接"}</div>
+          <div>${I18N.t("misc.reconnect_hint", "点击重新连接")}</div>
         </div>`;
         overlay.addEventListener("click", () => {
           overlay.remove();

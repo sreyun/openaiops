@@ -1130,7 +1130,12 @@ function notifyCriticalAlerts(critCount) {
   // 可选声音提醒
   if (NOTIF_SOUND_ENABLED) {
     try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      // One shared AudioContext: browsers cap live contexts, and a new one per
+      // beep (never closed) eventually stopped all sound.
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!window._aiopsBeepCtx && AC) window._aiopsBeepCtx = new AC();
+      const ctx = window._aiopsBeepCtx;
+      if (ctx.state === "suspended" && ctx.resume) ctx.resume().catch(() => {});
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.connect(gain); gain.connect(ctx.destination);
@@ -1152,7 +1157,9 @@ function trapFocus(mask) {
   const first = focusable[0], last = focusable[focusable.length - 1];
   first.focus();
   FOCUS_TRAP = function(e) {
-    if (e.key === "Escape") { closeMask(mask); return; }
+    // Stop here: the global Escape handlers (nav.js, AI panel) would otherwise
+    // close the dialog underneath too.
+    if (e.key === "Escape") { e.stopPropagation(); closeMask(mask); return; }
     if (e.key !== "Tab") return;
     if (e.shiftKey) {
       if (document.activeElement === first) { e.preventDefault(); last.focus(); }

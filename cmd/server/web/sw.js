@@ -37,7 +37,13 @@ self.addEventListener("fetch", e => {
   if (req.method !== "GET") return;
 
   const url = new URL(req.url);
-  if (url.pathname.startsWith("/api/")) return;
+  // Never intercept other origins or dynamic endpoints: /proxy/ (port-forward
+  // apps), downloads, websockets, metrics and health checks were served from a
+  // stale cache and cached forever.
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/proxy/") || url.pathname.startsWith("/dl/") ||
+      url.pathname.startsWith("/ws/") || url.pathname === "/metrics" || url.pathname === "/healthz" ||
+      url.pathname.startsWith("/install") || url.pathname.startsWith("/status")) return;
 
   // 页面 / JS / CSS：始终走网络，避免 UI 微调被旧缓存卡住；离线时再回落缓存。
   const p = url.pathname;
@@ -48,7 +54,9 @@ self.addEventListener("fetch", e => {
     return;
   }
 
-  // Other static assets (icons / manifest / fonts): stale-while-revalidate.
+  // Other static assets (icons / manifest / fonts): stale-while-revalidate —
+  // only for a known set of shell assets; anything else goes to the network.
+  if (!/\.(svg|png|ico|webmanifest|json|woff2?|ttf)$/.test(p)) return;
   e.respondWith(
     caches.open(CACHE).then(async cache => {
       const cached = await cache.match(req);

@@ -422,18 +422,18 @@ const PAGE_META = {
   apimon:   { title: "监控", sub: _SUB_MON },
   automation: { title: "编排", sub: I18N.t("section.automation_desc") },
   forward:  { title: I18N.t("section.port_forward"), sub: I18N.t("section.forward_desc") },
-  sre:      { title: I18N.t("nav.sre") || "SRE 中枢", sub: I18N.t("section.sre_desc") },
+  sre:      { title: I18N.t("nav.sre", "SRE 中枢"), sub: I18N.t("section.sre_desc") },
   logs:     { title: "日志", sub: I18N.t("section.logs_desc") },
   log:      { title: "审计日志", sub: I18N.t("section.log_desc") },
   datasource: { title: "数据源", sub: I18N.t("section.datasource_desc") },
-  "sql-toolkit": { title: I18N.t("nav.sql_toolkit") || "SQL 工具", sub: I18N.t("section.sql_toolkit_desc") || "MySQL 美化 / 审核 / 优化 + EXPLAIN" },
+  "sql-toolkit": { title: I18N.t("nav.sql_toolkit", "SQL 工具"), sub: I18N.t("section.sql_toolkit_desc", "MySQL 美化 / 审核 / 优化 + EXPLAIN") },
   cicd: { title: "CI/CD", sub: "GitLab / GitHub Actions / Gitee Go 流水线：查看 · 触发 · 重跑/取消 · 失败 AI 诊断" },
-  hardware:  { title: I18N.t("nav.resources") || "资源", sub: I18N.t("section.resources_desc") || "物理硬件 / 虚拟机 / 容器 / Kubernetes" },
-  hyperv:    { title: I18N.t("nav.resources") || "资源", sub: I18N.t("section.resources_desc") || "物理硬件 / 虚拟机 / 容器 / Kubernetes" },
-  containers:{ title: I18N.t("nav.resources") || "资源", sub: I18N.t("containers.tag") || "主机 Docker / Podman 容器" },
-  k8s:       { title: I18N.t("nav.resources") || "资源", sub: I18N.t("k8s.tag") || "Kubernetes 集群资源" },
-  netflow:   { title: I18N.t("nav.network") || "网络", sub: I18N.t("section.netflow_desc") || "NetFlow 网络流量分析" },
-  snmp:      { title: I18N.t("nav.network") || "网络", sub: I18N.t("section.snmp_desc") || "SNMP 网络设备接口流量与 Trap 事件" },
+  hardware:  { title: I18N.t("nav.resources", "资源"), sub: I18N.t("section.resources_desc", "物理硬件 / 虚拟机 / 容器 / Kubernetes") },
+  hyperv:    { title: I18N.t("nav.resources", "资源"), sub: I18N.t("section.resources_desc", "物理硬件 / 虚拟机 / 容器 / Kubernetes") },
+  containers:{ title: I18N.t("nav.resources", "资源"), sub: I18N.t("containers.tag", "主机 Docker / Podman 容器") },
+  k8s:       { title: I18N.t("nav.resources", "资源"), sub: I18N.t("k8s.tag", "Kubernetes 集群资源") },
+  netflow:   { title: I18N.t("nav.network", "网络"), sub: I18N.t("section.netflow_desc", "NetFlow 网络流量分析") },
+  snmp:      { title: I18N.t("nav.network", "网络"), sub: I18N.t("section.snmp_desc", "SNMP 网络设备接口流量与 Trap 事件") },
   "host-security": { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("section.host_security_desc", "主机安全扫描") },
   "security-overview": { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("sec.tab_overview", "总览") },
   "web-security": { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("section.web_security_desc", "Web 漏洞扫描") },
@@ -441,7 +441,7 @@ const PAGE_META = {
   "ai-tool-audit": { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("sec.tab_ai_tools", "AI 工具审计") },
   "audit-export": { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("sec.tab_export", "审计外发") },
   oidc: { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("sec.tab_oidc", "单点登录") },
-  dashboards: { title: I18N.t("nav.dashboards") || "仪表盘", sub: I18N.t("section.dashboards_desc") || "自定义仪表盘 · 一键导入 Grafana 看板 · 面板走 VictoriaMetrics" },
+  dashboards: { title: I18N.t("nav.dashboards", "仪表盘"), sub: I18N.t("section.dashboards_desc", "自定义仪表盘 · 一键导入 Grafana 看板 · 面板走 VictoriaMetrics") },
 };
 // Rebuild the JS-baked page-meta strings in the current language (called on
 // i18n:changed so titles/subtitles follow an in-place language switch).
@@ -456,18 +456,18 @@ function rebuildPageMeta() {
   PAGE_META.scrape     = { title: "监控", sub: _SUB_MON };
   PAGE_META.automation = { title: "编排", sub: I18N.t("section.automation_desc") };
   PAGE_META.forward    = { title: I18N.t("section.port_forward"), sub: I18N.t("section.forward_desc") };
-  PAGE_META.sre        = { title: I18N.t("nav.sre") || "SRE 中枢", sub: I18N.t("section.sre_desc") };
+  PAGE_META.sre        = { title: I18N.t("nav.sre", "SRE 中枢"), sub: I18N.t("section.sre_desc") };
   PAGE_META.logs       = { title: "日志", sub: I18N.t("section.logs_desc") };
   PAGE_META.log        = { title: "审计日志", sub: I18N.t("section.log_desc") };
   PAGE_META.datasource = { title: "数据源", sub: I18N.t("section.datasource_desc") };
-  PAGE_META["sql-toolkit"] = { title: I18N.t("nav.sql_toolkit") || "SQL 工具", sub: I18N.t("section.sql_toolkit_desc") || "MySQL 美化 / 审核 / 优化 + EXPLAIN" };
+  PAGE_META["sql-toolkit"] = { title: I18N.t("nav.sql_toolkit", "SQL 工具"), sub: I18N.t("section.sql_toolkit_desc", "MySQL 美化 / 审核 / 优化 + EXPLAIN") };
   PAGE_META.cicd = { title: "CI/CD", sub: "GitLab / GitHub Actions / Gitee Go 流水线：查看 · 触发 · 重跑/取消 · 失败 AI 诊断" };
-  PAGE_META.hardware   = { title: I18N.t("nav.resources") || "资源", sub: I18N.t("section.resources_desc") || "物理硬件 / 虚拟机 / 容器 / Kubernetes" };
-  PAGE_META.hyperv     = { title: I18N.t("nav.resources") || "资源", sub: I18N.t("section.resources_desc") || "物理硬件 / 虚拟机 / 容器 / Kubernetes" };
-  PAGE_META.containers = { title: I18N.t("nav.resources") || "资源", sub: I18N.t("containers.tag") || "主机 Docker / Podman 容器" };
-  PAGE_META.k8s        = { title: I18N.t("nav.resources") || "资源", sub: I18N.t("k8s.tag") || "Kubernetes 集群资源" };
-  PAGE_META.netflow    = { title: I18N.t("nav.network") || "网络", sub: I18N.t("section.netflow_desc") || "NetFlow 网络流量分析" };
-  PAGE_META.snmp       = { title: I18N.t("nav.network") || "网络", sub: I18N.t("section.snmp_desc") || "SNMP 网络设备接口流量与 Trap 事件" };
+  PAGE_META.hardware   = { title: I18N.t("nav.resources", "资源"), sub: I18N.t("section.resources_desc", "物理硬件 / 虚拟机 / 容器 / Kubernetes") };
+  PAGE_META.hyperv     = { title: I18N.t("nav.resources", "资源"), sub: I18N.t("section.resources_desc", "物理硬件 / 虚拟机 / 容器 / Kubernetes") };
+  PAGE_META.containers = { title: I18N.t("nav.resources", "资源"), sub: I18N.t("containers.tag", "主机 Docker / Podman 容器") };
+  PAGE_META.k8s        = { title: I18N.t("nav.resources", "资源"), sub: I18N.t("k8s.tag", "Kubernetes 集群资源") };
+  PAGE_META.netflow    = { title: I18N.t("nav.network", "网络"), sub: I18N.t("section.netflow_desc", "NetFlow 网络流量分析") };
+  PAGE_META.snmp       = { title: I18N.t("nav.network", "网络"), sub: I18N.t("section.snmp_desc", "SNMP 网络设备接口流量与 Trap 事件") };
   PAGE_META["host-security"] = { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("section.host_security_desc", "主机安全扫描") };
   PAGE_META["security-overview"] = { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("sec.tab_overview", "总览") };
   PAGE_META["web-security"] = { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("section.web_security_desc", "Web 漏洞扫描") };
@@ -475,15 +475,15 @@ function rebuildPageMeta() {
   PAGE_META["ai-tool-audit"] = { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("sec.tab_ai_tools", "AI 工具审计") };
   PAGE_META["audit-export"] = { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("sec.tab_export", "审计外发") };
   PAGE_META.oidc = { title: I18N.t("nav.security", "安全中心"), sub: I18N.t("sec.tab_oidc", "单点登录") };
-  PAGE_META.dashboards = { title: I18N.t("nav.dashboards") || "仪表盘", sub: I18N.t("section.dashboards_desc") || "自定义仪表盘 · 一键导入 Grafana 看板 · 面板走 VictoriaMetrics" };
+  PAGE_META.dashboards = { title: I18N.t("nav.dashboards", "仪表盘"), sub: I18N.t("section.dashboards_desc", "自定义仪表盘 · 一键导入 Grafana 看板 · 面板走 VictoriaMetrics") };
 }
 // IA 重构（方案B）：把「监控(拨测+性能)」「告警(当前+治理)」合并为父导航 + 视图内 Tab。
 // 不搬 DOM、不动各视图内部逻辑——仅减导航项 + 由 switchView 渲染共享 Tab 栏 #viewTabs。
 // NET_TABS：网络流量 + 网络设备（内容审计已升维至「安全中心」）。
 function NET_TABS() {
   return [
-    ["netflow", I18N.t("net.tab_traffic") || "流量"],
-    ["snmp", I18N.t("net.tab_devices") || "网络设备"],
+    ["netflow", I18N.t("net.tab_traffic", "流量")],
+    ["snmp", I18N.t("net.tab_devices", "网络设备")],
   ];
 }
 function SEC_TAB_GROUPS() {
@@ -540,10 +540,10 @@ const VIEW_TAB_GROUPS = {
   "audit-export":  SEC_TAB_GROUPS(),
   oidc:            SEC_TAB_GROUPS(),
   // 「资源」父导航：硬件 / 虚拟机 / 容器 / K8s。parent=hardware=第一个子标签。
-  hardware:   { parent: "hardware", tabs: [["hardware", I18N.t("nav.hardware") || "硬件"], ["hyperv", I18N.t("nav.hyperv") || "虚拟机"], ["containers", I18N.t("nav.containers") || "容器"], ["k8s", I18N.t("nav.k8s") || "K8s"]] },
-  hyperv:     { parent: "hardware", tabs: [["hardware", I18N.t("nav.hardware") || "硬件"], ["hyperv", I18N.t("nav.hyperv") || "虚拟机"], ["containers", I18N.t("nav.containers") || "容器"], ["k8s", I18N.t("nav.k8s") || "K8s"]] },
-  containers: { parent: "hardware", tabs: [["hardware", I18N.t("nav.hardware") || "硬件"], ["hyperv", I18N.t("nav.hyperv") || "虚拟机"], ["containers", I18N.t("nav.containers") || "容器"], ["k8s", I18N.t("nav.k8s") || "K8s"]] },
-  k8s:        { parent: "hardware", tabs: [["hardware", I18N.t("nav.hardware") || "硬件"], ["hyperv", I18N.t("nav.hyperv") || "虚拟机"], ["containers", I18N.t("nav.containers") || "容器"], ["k8s", I18N.t("nav.k8s") || "K8s"]] },
+  hardware:   { parent: "hardware", tabs: [["hardware", I18N.t("nav.hardware", "硬件")], ["hyperv", I18N.t("nav.hyperv", "虚拟机")], ["containers", I18N.t("nav.containers", "容器")], ["k8s", I18N.t("nav.k8s", "K8s")]] },
+  hyperv:     { parent: "hardware", tabs: [["hardware", I18N.t("nav.hardware", "硬件")], ["hyperv", I18N.t("nav.hyperv", "虚拟机")], ["containers", I18N.t("nav.containers", "容器")], ["k8s", I18N.t("nav.k8s", "K8s")]] },
+  containers: { parent: "hardware", tabs: [["hardware", I18N.t("nav.hardware", "硬件")], ["hyperv", I18N.t("nav.hyperv", "虚拟机")], ["containers", I18N.t("nav.containers", "容器")], ["k8s", I18N.t("nav.k8s", "K8s")]] },
+  k8s:        { parent: "hardware", tabs: [["hardware", I18N.t("nav.hardware", "硬件")], ["hyperv", I18N.t("nav.hyperv", "虚拟机")], ["containers", I18N.t("nav.containers", "容器")], ["k8s", I18N.t("nav.k8s", "K8s")]] },
 };
 function renderViewTabs(view) {
   const bar = $("viewTabs"); if (!bar) return;
@@ -1167,9 +1167,9 @@ function applyLoginType(type) {
   const userEl = $("loginUser");
   const labelEl = $("loginUserLabel");
   if (LOGIN_TYPE === "sms") {
-    if (labelEl) labelEl.textContent = I18N.t("profile.phone") || "手机号";
+    if (labelEl) labelEl.textContent = I18N.t("profile.phone", "手机号");
     if (userEl) {
-      userEl.placeholder = I18N.t("login.phone_placeholder") || "输入手机号";
+      userEl.placeholder = I18N.t("login.phone_placeholder", "输入手机号");
       userEl.type = "tel";
       userEl.maxLength = 11;
     }
@@ -1178,20 +1178,20 @@ function applyLoginType(type) {
     if (phoneHint) {
       phoneHint.style.display = "";
       phoneHint.setAttribute("data-i18n", "login.sms_hint");
-      phoneHint.textContent = I18N.t("login.sms_hint") || "使用已绑定手机号与短信验证码登录";
+      phoneHint.textContent = I18N.t("login.sms_hint", "使用已绑定手机号与短信验证码登录");
     }
-    if (switchSms) switchSms.textContent = I18N.t("login.switch_account") || "账号密码登录";
+    if (switchSms) switchSms.textContent = I18N.t("login.switch_account", "账号密码登录");
   } else {
-    if (labelEl) labelEl.textContent = I18N.t("login.account") || "账号";
+    if (labelEl) labelEl.textContent = I18N.t("login.account", "账号");
     if (userEl) {
-      userEl.placeholder = I18N.t("login.account_placeholder") || "用户名或手机号";
+      userEl.placeholder = I18N.t("login.account_placeholder", "用户名或手机号");
       userEl.type = "text";
       userEl.maxLength = 524288;
     }
     if (passField) passField.style.display = "";
     if (smsField) smsField.style.display = "none";
     if (phoneHint) phoneHint.style.display = "none";
-    if (switchSms) switchSms.textContent = I18N.t("login.sms_login_btn") || "短信验证码登录";
+    if (switchSms) switchSms.textContent = I18N.t("login.sms_login_btn", "短信验证码登录");
   }
   if (userEl) userEl.value = "";
   const passEl = $("loginPass"); if (passEl) passEl.value = "";
@@ -1210,8 +1210,8 @@ safeAddEventListener("loginSendSmsBtn", "click", async () => {
   const phone = ($("loginUser") && $("loginUser").value || "").trim();
   const loginErrEl = $("loginErr");
   if (!phone) {
-    if (loginErrEl) loginErrEl.textContent = I18N.t("login.phone_required") || "请输入手机号";
-    else if (typeof toast === "function") toast(I18N.t("login.phone_required") || "请输入手机号", "err");
+    if (loginErrEl) loginErrEl.textContent = I18N.t("login.phone_required", "请输入手机号");
+    else if (typeof toast === "function") toast(I18N.t("login.phone_required", "请输入手机号"), "err");
     return;
   }
   if (btn && btn.disabled) return;
@@ -1222,17 +1222,17 @@ safeAddEventListener("loginSendSmsBtn", "click", async () => {
     }, 15000);
     const j = await r.json().catch(() => ({}));
     if (!r.ok) {
-      const msg = j.error || j.message || I18N.t("login.sms_send_failed") || "短信发送失败";
+      const msg = j.error || j.message || I18N.t("login.sms_send_failed", "短信发送失败");
       if (loginErrEl) loginErrEl.textContent = msg;
       else if (typeof toast === "function") toast(msg, "err");
       return;
     }
-    const okMsg = j.message || I18N.t("login.sms_sent") || "验证码已发送，请检查手机短信";
+    const okMsg = j.message || I18N.t("login.sms_sent", "验证码已发送，请检查手机短信");
     if (typeof toast === "function") toast(okMsg, "ok");
     else if (loginErrEl) loginErrEl.textContent = okMsg;
     if (btn) {
       let left = 60;
-      const label = I18N.t("login.send_sms") || "发送验证码";
+      const label = I18N.t("login.send_sms", "发送验证码");
       btn.disabled = true;
       btn.textContent = `${left}s`;
       if (_loginSmsCooldownTimer) clearInterval(_loginSmsCooldownTimer);
@@ -1252,8 +1252,8 @@ safeAddEventListener("loginSendSmsBtn", "click", async () => {
     if (smsCodeEl) setTimeout(() => smsCodeEl.focus(), 30);
   } catch (err) {
     const msg = err.name === "AbortError"
-      ? (I18N.t("toast.login_timeout_mfa") || "请求超时")
-      : (I18N.t("login.sms_send_failed") || "短信发送失败");
+      ? (I18N.t("toast.login_timeout_mfa", "请求超时"))
+      : (I18N.t("login.sms_send_failed", "短信发送失败"));
     if (loginErrEl) loginErrEl.textContent = msg;
     else if (typeof toast === "function") toast(msg, "err");
   }
@@ -1280,7 +1280,7 @@ safeAddEventListener("loginForm", "submit", async e => {
         const smsEl = $("loginSmsCode");
         payload.sms_code = smsEl ? String(smsEl.value || "").replace(/\D/g, "").slice(0, 8) : "";
         if (!payload.sms_code) {
-          if (loginErrEl) loginErrEl.textContent = I18N.t("login.sms_code_required") || "请输入短信验证码";
+          if (loginErrEl) loginErrEl.textContent = I18N.t("login.sms_code_required", "请输入短信验证码");
           return;
         }
       } else {

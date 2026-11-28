@@ -1197,7 +1197,9 @@ function renderChecks(checks) {
   grid.innerHTML = shown.map(c => {
     const st = !c.enabled ? "unknown" : (c.checked_at ? (c.ok ? "up" : "down") : "unknown");
     const stText = !c.enabled ? I18N.t("ui.disabled_status") : (c.checked_at ? (c.ok ? I18N.t("ui.normal") : I18N.t("ui.abnormal")) : I18N.t("ui.pending"));
-    const typeText = c.type === "http" ? "HTTP" : c.type === "tcp" ? "TCP" : c.type === "ping" ? "Ping" : I18N.t("ui.process");
+    const typeText = c.type === "http" ? "HTTP" : c.type === "tcp" ? "TCP" : c.type === "ping" ? "Ping"
+      : c.type === "udp" ? "UDP" : c.type === "dns" ? I18N.t("check.type_dns", "DNS")
+      : c.type === "process" ? I18N.t("ui.process") : (c.type || I18N.t("ui.process"));
     const builtin = c.builtin ? ' data-builtin="1"' : "";
     const histBtn = `<button class="mini-btn" data-cact="hist" title="${I18N.t('ui.history_chart')}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 13l3-3 3 2 5-6"/></svg></button>`;
     const actions = `<span class="ch-actions">${histBtn}${c.builtin ? "" : `
@@ -1291,7 +1293,9 @@ function checksToText() {
     if (c.enabled === false) disabled++;
     const st = !c.enabled ? "已停用" : (c.checked_at ? (c.ok ? "正常" : "异常") : "未探测");
     if (c.enabled && c.checked_at && !c.ok) down++;
-    const typeText = c.type === "http" ? "HTTP" : c.type === "tcp" ? "TCP" : c.type === "ping" ? "Ping" : c.type === "process" ? "进程" : (c.type || "");
+    const typeText = c.type === "http" ? "HTTP" : c.type === "tcp" ? "TCP" : c.type === "ping" ? "Ping"
+      : c.type === "udp" ? "UDP" : c.type === "dns" ? I18N.t("check.type_dns", "DNS")
+      : c.type === "process" ? I18N.t("ui.process", "进程") : (c.type || "");
     let extra = "";
     if (c.type === "http") extra = ` 状态码=${c.status_code || "—"}${(typeof c.cert_days === "number" && c.cert_days >= 0) ? " 证书剩余=" + c.cert_days + "天" : ""}`;
     else if (c.type === "ping" && typeof c.loss_pct === "number" && c.loss_pct >= 0) extra = ` 丢包=${Math.round(c.loss_pct)}%`;
@@ -1314,6 +1318,9 @@ let CHK_HIST = { id: "", name: "", type: "", range: 1, custom: null }; // range=
 // 自定义监控·历史曲线：复用交互式图表引擎，支持按时间范围筛选 + 自定义绝对区间（与主机趋势图一致）
 function openCheckHistory(id, name, type) {
   CHK_HIST = { id, name, type, range: 1, custom: null };
+  // Reopening must show "the last hour" again, not the window frozen when the
+  // dialog was last open.
+  if (typeof clearAnchoredRange === "function") clearAnchoredRange("checks:" + id);
   $("checkHistTitle").textContent = name + " · 监控历史";
   $("checkHistMask").classList.add("show");
   loadCheckHistory();
@@ -1333,14 +1340,14 @@ async function loadCheckHistory() {
     : { signal: undefined, isCurrent: () => true };
   // 快捷跨度按钮 + 自定义绝对区间 + 预测 + AI（与主机趋势图一致）
   const ctrl = `${renderChartControls(custom ? -1 : range, "crange")}
-    <button class="chip-btn ${custom ? "active" : ""}" data-chk-custom-toggle title="${I18N.t("time.custom_range") || "自定义时间范围"}">${I18N.t("time.custom") || "自定义"}</button>
+    <button class="chip-btn ${custom ? "active" : ""}" data-chk-custom-toggle title="${I18N.t("time.custom_range", "自定义时间范围")}">${I18N.t("time.custom", "自定义")}</button>
     ${typeof forecastChipHTML === "function" ? forecastChipHTML("checks") : ""}
     <button type="button" class="chip-btn ai-assist-btn" data-chk-ai title="${I18N.t("hosts.ai_analyze_title", "用 AI 解读该拨测近期趋势")}"><span class="ai-assist-btn-ic">🤖</span>${I18N.t("hosts.ai_analyze", "AI 分析")}</button>
     <span class="chart-custom-range" id="chkCustomPanel"${custom ? "" : " hidden"}>
       <input type="datetime-local" id="chkCustomFrom" class="dt-input" value="${toLocalDatetimeValue(from > 0 ? from : now - 3600)}">
       <span class="dt-sep">→</span>
       <input type="datetime-local" id="chkCustomTo" class="dt-input" value="${toLocalDatetimeValue(to)}">
-      <button class="chip-btn primary" data-chk-custom-apply>${I18N.t("time.custom_apply") || "应用"}</button>
+      <button class="chip-btn primary" data-chk-custom-apply>${I18N.t("time.custom_apply", "应用")}</button>
     </span>`;
   try {
     const sinceMin = Math.max(1, Math.ceil((to - from) / 60));
