@@ -1,7 +1,10 @@
 package main
 
 import (
+	"errors"
+	"runtime"
 	"sync"
+	"time"
 )
 
 // 远程桌面输入泵：把注入从 WS 读循环上摘下来，并合并被后续位置作废的鼠标移动。
@@ -44,6 +47,7 @@ const (
 	deskOpKey
 	deskOpText
 	deskOpCAD
+	deskOpMeta
 )
 
 type deskInputOp struct {
@@ -52,6 +56,33 @@ type deskInputOp struct {
 	code int  // button / vk / wheel delta
 	down bool // button / key
 	text string
+	// reply / meta make an op synchronous: actions (CAD, unlock typing) need the
+	// injection's real result for their ack, and the desktop-state query must
+	// run on the pump's input thread.
+	reply chan error
+	meta  chan deskInputMeta
+}
+
+var errDeskInputClosed = errors.New("desktop input closed")
+
+// pushWait enqueues op and waits up to d for its result.
+func (p *deskInputPump) pushWait(op deskInputOp, d time.Duration) error {
+	op.reply = make(chan error, 1)
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return errDeskInputClosed
+	}
+	p.push(op)
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case err := <-op.reply:
+		return err
+	case <-t.C:
+		return errors.New("desktop input injection timed out")
+	}
 }
 
 // deskInputQueueMax 是队列上限。正常情况下队列长度是 0~2；到达上限说明注入端已经
@@ -81,16 +112,45 @@ type deskInputPumpAdvanced struct {
 }
 
 // SendCAD 也走同一条队列：它本质上是一串按键，和普通按键抢注入工具会乱序。
+// 它只由动作（action）触发，等待真实结果：原来立即返回 nil，注入失败时动作回执
+// 也报 ok=true。
 func (p *deskInputPumpAdvanced) SendCAD() error {
-	p.push(deskInputOp{kind: deskOpCAD})
-	return nil
+	return p.pushWait(deskInputOp{kind: deskOpCAD}, 15*time.Second)
 }
 
-// DeskInputMeta 是纯查询（能力探测），不是事件，直接转发，不进队列。
-func (p *deskInputPumpAdvanced) DeskInputMeta() deskInputMeta { return p.adv.DeskInputMeta() }
+// TypeTextWait is TypeText that waits for the injection result (used by
+// actions such as unlock / type_text, whose ack must reflect failures).
+func (p *deskInputPumpAdvanced) TypeTextWait(s string) error {
+	return p.pushWait(deskInputOp{kind: deskOpText, text: s}, 30*time.Second+time.Duration(len([]rune(s)))*50*time.Millisecond)
+}
+
+// DeskInputMeta 也进队列在输入线程上执行：Windows 实现会切换线程桌面
+// （ensureInputDesktop），原来直接在 rx 协程里调，与泵协程并发改同一份桌面状态。
+func (p *deskInputPumpAdvanced) DeskInputMeta() deskInputMeta {
+	ch := make(chan deskInputMeta, 1)
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return deskInputMeta{}
+	}
+	p.push(deskInputOp{kind: deskOpMeta, meta: ch})
+	t := time.NewTimer(3 * time.Second)
+	defer t.Stop()
+	select {
+	case m := <-ch:
+		return m
+	case <-t.C:
+		return deskInputMeta{}
+	}
+}
 
 func (p *deskInputPump) run() {
 	defer close(p.done)
+	// The pump goroutine owns the input thread: Windows attaches the input
+	// desktop per OS thread (SetThreadDesktop), so injection must not migrate
+	// between threads. The thread is retired with the goroutine.
+	runtime.LockOSThread()
 	for {
 		p.mu.Lock()
 		for len(p.q) == 0 && !p.closed {
@@ -114,12 +174,28 @@ func (p *deskInputPump) run() {
 		case deskOpKey:
 			_ = p.inp.Key(op.code, op.down)
 		case deskOpText:
+			var err error = errors.New("text input not supported")
 			if adv, ok := p.inp.(deskAdvancedInput); ok {
-				_ = adv.TypeText(op.text)
+				err = adv.TypeText(op.text)
+			}
+			if op.reply != nil {
+				op.reply <- err
 			}
 		case deskOpCAD:
+			var err error = errors.New("secure attention sequence not supported")
 			if adv, ok := p.inp.(deskAdvancedInput); ok {
-				_ = adv.SendCAD()
+				err = adv.SendCAD()
+			}
+			if op.reply != nil {
+				op.reply <- err
+			}
+		case deskOpMeta:
+			var m deskInputMeta
+			if adv, ok := p.inp.(deskAdvancedInput); ok {
+				m = adv.DeskInputMeta()
+			}
+			if op.meta != nil {
+				op.meta <- m
 			}
 		}
 	}

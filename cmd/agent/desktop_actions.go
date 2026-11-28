@@ -216,7 +216,11 @@ func deskDoTypeText(inp deskInput, text string, enter bool) error {
 		text = text[:maxLen]
 	}
 	if adv, ok := inp.(deskAdvancedInput); ok {
-		if err := adv.TypeText(text); err != nil {
+		typeText := adv.TypeText
+		if w, ok := inp.(interface{ TypeTextWait(string) error }); ok {
+			typeText = w.TypeTextWait // actions wait for the real result
+		}
+		if err := typeText(text); err != nil {
 			return err
 		}
 	} else if text != "" {
