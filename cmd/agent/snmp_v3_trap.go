@@ -38,13 +38,40 @@ func (tr *snmpTrapReceiver) parseV3Trap(data []byte, srcIP string, srcAddr net.A
 	}
 	authFlag := sp.flags&0x01 != 0
 	privFlag := sp.flags&0x02 != 0
+	if privFlag && !authFlag {
+		slog.Warn("v3 trap msgFlags 非法(priv 无 auth)，丢弃", "src", srcIP, "user", userName)
+		return
+	}
+	msgLevel := 0
+	if authFlag {
+		msgLevel = 1
+		if privFlag {
+			msgLevel = 3
+		}
+	}
 
+	// 白名单模式（配置了 trap_users 或 trap_communities）下只收已配置的 USM 用户；
+	// 原来 v3 走在 community 校验之前，未知用户发一条 noAuthNoPriv trap 就能绕过白名单。
+	u := tr.matchTrapUser(userName)
+	if u == nil && (len(tr.cfg.TrapUsers) > 0 || len(tr.cfg.TrapCommunities) > 0) {
+		slog.Debug("v3 trap 用户不在白名单，丢弃", "src", srcIP, "user", userName)
+		return
+	}
 	var usr *usmUser
 	var eng *engineEntry
-	if u := tr.matchTrapUser(userName); u != nil {
+	if u != nil {
 		usr = u.toUSMUser()
+		// 报文安全级别不得低于该用户配置的级别：authPriv 用户发来的明文 trap 是伪造或降级。
+		// 先比级别再派生密钥，不满足的包不花任何哈希开销。
+		if msgLevel < usr.secLevel {
+			slog.Warn("v3 trap 安全级别低于用户配置，丢弃", "src", srcIP, "user", userName,
+				"msg_level", msgLevel, "user_level", usr.secLevel)
+			return
+		}
 		eng = &engineEntry{id: sp.engineID, boots: sp.boots, time: sp.time}
-		eng.deriveKeys(usr) // 按发送方(authoritative) engineID 本地化认证/加密密钥
+		if authFlag {
+			eng.deriveKeys(usr) // 按发送方(authoritative) engineID 本地化认证/加密密钥（Ku 有缓存）
+		}
 	}
 
 	// 验签：需 auth 但无匹配用户/校验失败 → 丢弃（防伪造）。
@@ -86,7 +113,8 @@ func (tr *snmpTrapReceiver) parseV3Trap(data []byte, srcIP string, srcAddr net.A
 	}
 	ev.Community = userName // v3 无 community，借该字段展示 USM 用户名
 
-	// inform：回 authenticated Response 确认，避免发送方重传 → 重复告警。
+	// inform：回 Response 确认，避免发送方重传 → 重复告警。只回给已配置且通过了
+	// 级别 / 验签校验的用户（上面不满足的已丢弃）。
 	if pduType == pduInform && usr != nil {
 		tr.sendV3InformResponse(data, srcAddr, usr, eng, reqID, rawVarbinds)
 	}

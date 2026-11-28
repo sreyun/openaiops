@@ -17,7 +17,8 @@ func TestExpandLogTargets(t *testing.T) {
 		return p
 	}
 	write("app.log")
-	write("access.log.1") // 轮转文件
+	write("access.log.1") // 轮转副本（不采）
+	write("app.log.2.gz") // 压缩归档（不采）
 	write("service.out")
 	write("readme.md") // 非日志
 	single := write("single.log")
@@ -31,11 +32,15 @@ func TestExpandLogTargets(t *testing.T) {
 		}
 		return false
 	}
-	if !has("app.log") || !has("access.log.1") || !has("service.out") || !has("single.log") {
+	if !has("app.log") || !has("service.out") || !has("single.log") {
 		t.Fatalf("目录下日志文件未全部采集: %v", got)
 	}
 	if has("readme.md") {
 		t.Fatalf("非日志文件不应采集: %v", got)
+	}
+	// 轮转副本 / 压缩归档里是已经从活动文件采过的旧行，不能再采一遍。
+	if has("access.log.1") || has("app.log.2.gz") {
+		t.Fatalf("轮转副本/压缩归档不应采集: %v", got)
 	}
 	count := 0
 	for _, g := range got {

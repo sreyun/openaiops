@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"aiops-monitor/shared"
@@ -140,4 +144,55 @@ func TestV3ParseResponseVerifiesAuth(t *testing.T) {
 
 func flowRecordForTest(i int) shared.FlowRecord {
 	return shared.FlowRecord{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: uint16(1000 + i), DstPort: 443, Protocol: 6, Bytes: uint64(100 + i), Packets: 1}
+}
+
+// r1-8: a v3 trap below the configured user's security level, or from a user
+// outside the whitelist, is dropped.
+func TestV3TrapSecurityLevelAndWhitelist(t *testing.T) {
+	engineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x05, 0x06, 0x07, 0x08}
+	cfgUsers := []SNMPTrapUser{{User: "secu", SecLevel: "authPriv", AuthProto: "SHA", AuthPass: "authpass123", PrivProto: "AES", PrivPass: "privpass123"}}
+
+	downgraded := buildDeviceV3Trap(t, &usmUser{name: "secu", secLevel: 0}, engineID, 1, 1, 9)
+	tr := newSNMPTrapReceiver(SNMPConfig{TrapUsers: cfgUsers}, "agent", "fp")
+	tr.parseTrap(downgraded, "10.0.0.12", nil)
+	if len(tr.batch) != 0 {
+		t.Fatal("noAuthNoPriv trap for an authPriv user accepted")
+	}
+
+	stranger := buildDeviceV3Trap(t, &usmUser{name: "nobody", secLevel: 0}, engineID, 1, 1, 10)
+	tr.parseTrap(stranger, "10.0.0.12", nil)
+	if len(tr.batch) != 0 {
+		t.Fatal("unknown v3 user accepted although trap_users is a whitelist")
+	}
+
+	// Without any whitelist, unauthenticated v3 traps keep working as before.
+	open := newSNMPTrapReceiver(SNMPConfig{}, "agent", "fp")
+	open.parseTrap(stranger, "10.0.0.12", nil)
+	if len(open.batch) != 1 {
+		t.Fatalf("open receiver dropped a noAuth v3 trap: %d", len(open.batch))
+	}
+}
+
+// r1-11: a capped read returns at most maxLines lines and leaves the rest for
+// the next cycle instead of skipping it.
+func TestReadNewLinesCapKeepsRemainder(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "busy.log")
+	var sb strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&sb, "line %d\n", i)
+	}
+	if err := os.WriteFile(p, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first, off := readNewLinesCap(p, 0, 20)
+	if len(first) != 20 || first[0] != "line 0" || first[19] != "line 19" {
+		t.Fatalf("first batch: %d %q", len(first), first)
+	}
+	rest, off2 := readNewLinesCap(p, off, 0)
+	if len(rest) != 30 || rest[0] != "line 20" || rest[29] != "line 49" {
+		t.Fatalf("remainder: %d %q", len(rest), rest)
+	}
+	if fi, _ := os.Stat(p); off2 != fi.Size() {
+		t.Fatalf("final offset %d != size %d", off2, fi.Size())
+	}
 }

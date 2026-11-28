@@ -40,12 +40,14 @@ func (a *Agent) runLogCollectorFor(t *serverTarget) {
 	}
 	slog.Info("日志采集已启用", "server", t.server, "配置路径数", len(a.logPaths), "加密", a.logEncrypt && len(t.getLogKey()) == 32)
 	offsets := make(map[string]int64)
+	idents := make(map[string]os.FileInfo) // 文件身份：同一路径换了文件（轮转）时从头读新文件
 	ensure := func() []string { // 展开目标文件；新文件定位到当前末尾（只采后续新行）
 		targets := expandLogTargets(a.logPaths)
 		for _, p := range targets {
 			if _, ok := offsets[p]; !ok {
 				if fi, err := os.Stat(p); err == nil {
 					offsets[p] = fi.Size()
+					idents[p] = fi
 				} else {
 					offsets[p] = 0
 				}
@@ -64,18 +66,36 @@ func (a *Agent) runLogCollectorFor(t *serverTarget) {
 		}
 		var batch []shared.LogLine
 		now := time.Now().Unix()
-		for _, p := range targets {
-			lines, newOff := readNewLines(p, offsets[p])
+		// 公平配额：每个文件每轮最多 quota 行、起点轮转，读不完的留到下一轮（偏移只推进到
+		// 已发送的行）。原来总从第一个文件开始、凑够 500 行就 break——一个每 10 秒写 500+
+		// 行的文件会让后面所有文件永远采不到。
+		quota := logCycleBudget
+		if n := len(targets); n > 0 {
+			quota = logCycleBudget / n
+			if quota < logMinFileQuota {
+				quota = logMinFileQuota
+			}
+		}
+		for i := range targets {
+			if len(batch) >= logCycleBudget {
+				break
+			}
+			p := targets[(cycle+i)%len(targets)]
+			if fi, err := os.Stat(p); err == nil {
+				if prev, ok := idents[p]; ok && !os.SameFile(prev, fi) {
+					offsets[p] = 0 // logrotate 换了新文件：从头读新文件，不按旧偏移
+				}
+				idents[p] = fi
+			}
+			want := quota
+			if left := logCycleBudget - len(batch); want > left {
+				want = left
+			}
+			lines, newOff := readNewLinesCap(p, offsets[p], want)
 			offsets[p] = newOff
 			for _, ln := range lines {
 				batch = append(batch, shared.LogLine{Ts: now, Source: p, Level: classifyLogLevel(ln), Message: ln})
 			}
-			if len(batch) >= 500 {
-				break
-			}
-		}
-		if len(batch) > 500 {
-			batch = batch[len(batch)-500:] // keep the most recent
 		}
 		if len(batch) > 0 {
 			a.sendLogBatch(t, batch)
@@ -116,20 +136,44 @@ func expandLogTargets(paths []string) []string {
 	return files
 }
 
+// Per-cycle log shipping bounds (one cycle = 10s).
+const (
+	logCycleBudget  = 500 // lines per cycle across all files
+	logMinFileQuota = 20  // lines per file per cycle, however many files
+	logMaxLineBytes = 1 << 20
+)
+
+// isLogFileName reports whether a directory entry is a LIVE log file to tail
+// (*.log / *.out / *.err / *.txt). Rotated copies (access.log.1,
+// error.log-20240101) and archives (.gz/.bz2/.xz/.zst/.zip) are skipped: they
+// hold lines already shipped from the live file, and after every logrotate the
+// collector used to re-send them — compressed ones as binary garbage.
 func isLogFileName(name string) bool {
 	l := strings.ToLower(name)
+	for _, suf := range []string{".gz", ".bz2", ".xz", ".zst", ".zip", ".7z", ".tar", ".tgz", ".lz4"} {
+		if strings.HasSuffix(l, suf) {
+			return false
+		}
+	}
 	for _, suf := range []string{".log", ".out", ".err", ".txt"} {
 		if strings.HasSuffix(l, suf) {
 			return true
 		}
 	}
-	return strings.Contains(l, ".log") // 轮转文件如 access.log.1 / error.log.2024-01-01
+	return false
 }
 
 // readNewLines returns the lines appended after `off` plus the new offset.
 // A file smaller than `off` is treated as rotated/truncated and re-read from 0;
 // a very large gap only tails the last ~2MB to bound a single cycle.
 func readNewLines(path string, off int64) ([]string, int64) {
+	return readNewLinesCap(path, off, 0)
+}
+
+// readNewLinesCap is readNewLines returning at most maxLines lines (0 = no
+// cap); the offset advances only past the lines returned, so the rest is read
+// next cycle instead of being skipped.
+func readNewLinesCap(path string, off int64, maxLines int) ([]string, int64) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, off
@@ -155,15 +199,42 @@ func readNewLines(path string, off int64) ([]string, int64) {
 		return nil, size
 	}
 	var lines []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
-		ln := strings.TrimRight(sc.Text(), "\r")
+	add := func(b []byte) {
+		ln := strings.TrimRight(string(b), "\r\n")
 		if strings.TrimSpace(ln) != "" {
 			lines = append(lines, ln)
 		}
 	}
-	return lines, size
+	br := bufio.NewReaderSize(f, 64*1024)
+	pos := start
+	for maxLines <= 0 || len(lines) < maxLines {
+		var line []byte
+		n := 0
+		for {
+			frag, err := br.ReadSlice('\n')
+			n += len(frag)
+			if room := logMaxLineBytes - len(line); room > 0 {
+				if len(frag) > room {
+					frag = frag[:room]
+				}
+				line = append(line, frag...)
+			}
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			if err != nil { // EOF: a trailing line without "\n" is taken as is
+				if n > 0 {
+					pos += int64(n)
+					add(line)
+				}
+				return lines, pos
+			}
+			break
+		}
+		pos += int64(n)
+		add(line)
+	}
+	return lines, pos
 }
 
 func classifyLogLevel(line string) string {

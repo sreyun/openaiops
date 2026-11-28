@@ -16,8 +16,8 @@ import (
 	"crypto/cipher"
 	"crypto/des" // #nosec G502 -- SNMPv3 USM 协议强制，需与存量设备互通
 	"crypto/hmac"
+	"crypto/md5" // #nosec G501 -- SNMPv3 USM 认证协议强制
 	"crypto/rand"
-	"crypto/md5"  // #nosec G501 -- SNMPv3 USM 认证协议强制
 	"crypto/sha1" // #nosec G505 -- SNMPv3 USM 认证协议强制
 	"crypto/sha256"
 	"encoding/binary"
@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"hash"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -143,12 +144,36 @@ func localizeKey(proto string, ku, engineID []byte) []byte {
 // deriveKeys 根据用户凭据与 engineID 算出并缓存本地化认证/加密密钥。
 func (e *engineEntry) deriveKeys(u *usmUser) {
 	if u.secLevel >= 1 {
-		e.authKul = localizeKey(u.authProto, passwordToKey(u.authProto, u.authPass), e.id)
+		e.authKul = localizeKey(u.authProto, passwordToKeyCached(u.authProto, u.authPass), e.id)
 	}
 	if u.secLevel >= 3 {
 		// 加密密钥同样用**认证协议**的哈希派生（RFC 3414/3826 约定）。
-		e.privKul = localizeKey(u.authProto, passwordToKey(u.authProto, u.privPass), e.id)
+		e.privKul = localizeKey(u.authProto, passwordToKeyCached(u.authProto, u.privPass), e.id)
 	}
+}
+
+// kuCache memoises passwordToKey (a 1 MiB hash per call). Ku depends only on
+// the protocol and password, which come from configuration, so the cache is
+// bounded by the configured users; only the cheap localisation runs per engine.
+// Before, every incoming v3 trap with a configured user name cost two 1 MiB
+// hashes before any validation — a cheap UDP CPU DoS — and every poll cycle
+// re-derived the same keys.
+var kuCache sync.Map // proto + "\x00" + sha256(password) -> []byte
+
+func passwordToKeyCached(proto string, password []byte) []byte {
+	if len(password) == 0 {
+		return passwordToKey(proto, password)
+	}
+	sum := sha256.Sum256(password)
+	k := proto + "\x00" + string(sum[:])
+	if v, ok := kuCache.Load(k); ok {
+		return v.([]byte)
+	}
+	ku := passwordToKey(proto, password)
+	if ku != nil {
+		kuCache.Store(k, ku)
+	}
+	return ku
 }
 
 // ----------------------------------------------------------------------------
