@@ -25,6 +25,7 @@
   "auth.global_mfa_required": "Administrator has enabled global MFA policy, please complete enrollment to log in",
   "auth.unauthorized": "Unauthorized",
   "auth.relay_unauthorized": "Relay secret verification failed",
+  "auth.demo_locked": "The demo account is shared by all visitors, so its password, profile and two-factor settings cannot be changed.",
   "auth.must_change_password": "Your password has been reset by the administrator. Please change it now.",
   "auth.init_not_required": "Initialization not required: the account is already set up.",
   "login.sms_not_available": "SMS code login is coming soon. Please use username or phone + password.",

@@ -426,6 +426,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				return
 			}
 		}
+		// The shared demo account cannot change its own credentials or second factors.
+		if s.isDemoUser(name) && demoLockedPath(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": Tr(r, "auth.demo_locked")})
+			return
+		}
 		if !s.routeAllowed(r, s.cfg.RoleOf(name)) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": Tr(r, "auth.insufficient_permission")})
 			return
@@ -528,14 +533,19 @@ func (s *Server) authenticateUsernameLogin(w http.ResponseWriter, r *http.Reques
 	// recorded (loginAccountFailed) but never consulted on this — the default —
 	// login path, so an IP-rotating attacker faced no per-account limit at all,
 	// and the MFA code behind a known password could be brute-forced the same way.
-	if !s.auth.loginAccountAllowed(username) {
+	// The shared demo account has a public password, so a per-account lockout
+	// only lets one visitor lock everyone else out; it keeps the per-IP limit.
+	demo := s.isDemoUser(username)
+	if !demo && !s.auth.loginAccountAllowed(username) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": Tr(r, "auth.too_many_attempts")})
 		return AccountConfig{}, false
 	}
 	acc, ok := s.auth.CheckPassword(username, password)
 	if !ok {
 		s.auth.loginFailed(ip)
-		s.auth.loginAccountFailed(username)
+		if !demo {
+			s.auth.loginAccountFailed(username)
+		}
 		s.store.AddLog(LogEntry{Kind: KindSystem, Level: "warning", Actor: username, Username: username, IP: ip, Message: Tz("log.login_failed", username)})
 		if !s.auth.loginAllowed(ip) {
 			s.autoDefendOnLoginLockout(ip, username)

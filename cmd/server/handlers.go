@@ -22,6 +22,7 @@ var webFS embed.FS
 // Server wires the store, the operator-editable config and the notifier to
 // HTTP handlers.
 type Server struct {
+	demo      *demoAccount // demo mode account (nil = off), see demo_mode.go
 	store     *Store
 	cfg       *ConfigStore
 	notifier  *Notifier

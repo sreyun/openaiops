@@ -522,6 +522,7 @@ async function loadSSOLoginButtons() {
   if (!box) return;
   try {
     const j = await fetch(`${API}/auth/sso/info`).then(r => r.json());
+    renderDemoLogin(j && j.demo);
     const list = (j && j.providers) || [];
     if (!list.length) {
       box.innerHTML = "";
@@ -541,6 +542,41 @@ async function loadSSOLoginButtons() {
     box.hidden = true;
     if (divider) divider.hidden = true;
   }
+}
+
+// Demo deployments (AIOPS_DEMO_USER / AIOPS_DEMO_PASSWORD) publish a shared
+// account: show it on the login card, prefill the form and hide the
+// factory-admin hint that does not apply there.
+function renderDemoLogin(demo) {
+  const hint = $("loginHint");
+  let box = $("loginDemoBox");
+  if (!demo || !demo.username) {
+    if (box) box.remove();
+    if (hint) hint.style.display = "";
+    return;
+  }
+  if (!box) {
+    const err = $("loginErr");
+    if (!err || !err.parentNode) return;
+    box = document.createElement("div");
+    box.id = "loginDemoBox";
+    box.className = "login-demo";
+    err.parentNode.insertBefore(box, err.nextSibling);
+  }
+  box.innerHTML =
+    `<div class="login-demo-title">${esc(I18N.t("login.demo_title", "演示环境 · 体验账号"))}</div>` +
+    `<div class="login-demo-row"><span>${esc(I18N.t("login.demo_user", "用户名"))}</span><code>${esc(demo.username)}</code></div>` +
+    `<div class="login-demo-row"><span>${esc(I18N.t("login.demo_pass", "密码"))}</span><code>${esc(demo.password || "")}</code></div>` +
+    `<button type="button" class="btn block" id="loginDemoFill">${esc(I18N.t("login.demo_fill", "一键填入演示账号"))}</button>`;
+  const fill = () => {
+    const u = $("loginUser"), p = $("loginPass");
+    if (u) u.value = demo.username;
+    if (p) p.value = demo.password || "";
+  };
+  $("loginDemoFill").addEventListener("click", () => { fill(); const p = $("loginPass"); if (p) p.focus(); });
+  const u = $("loginUser");
+  if (u && !u.value) fill();
+  if (hint) hint.style.display = "none";
 }
 
 async function loadOIDCLoginButton() { return loadSSOLoginButtons(); }

@@ -2227,6 +2227,12 @@ svg.sparkline{width:100%; height:46px; display:block}
 .login-err{display:none; color:var(--crit-txt); font-size:12.5px; margin:0 0 14px; padding:8px 11px; background:var(--crit-soft); border-radius:var(--r-sm); border:1px solid var(--crit-border); line-height:1.45}
 .login-err:not(:empty){display:block}
 .login-mode-hint{margin:-4px 0 12px; font-size:11.5px; color:var(--muted); line-height:1.4}
+.login-demo{margin:0 0 14px; padding:10px 12px; border:1px dashed var(--accent); border-radius:8px; font-size:13px}
+.login-demo-title{font-weight:600; margin-bottom:6px; color:var(--accent)}
+.login-demo-row{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:2px 0}
+.login-demo-row span{color:var(--muted)}
+.login-demo-row code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px; user-select:all}
+.login-demo .btn{margin-top:8px}
 .login-divider{display:flex; align-items:center; gap:10px; margin:14px 0 10px; color:var(--muted); font-size:11.5px}
 .login-divider::before,.login-divider::after{content:""; flex:1; height:1px; background:var(--line)}
 .login-divider[hidden],.sso-login-btns[hidden]{display:none!important}

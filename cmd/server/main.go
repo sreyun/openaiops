@@ -438,6 +438,7 @@ func main() {
 	server.desk.setRecDir(filepath.Join(filepath.Dir(recordingsDirFor(*cfgPath)), "desktop-recordings"))
 	server.term.pg = pg // 终端会话录制永久留存到 PG（入库审计，不受内存 100 条上限影响）
 	server.bindPG(pg)   // load + periodically persist incidents / work orders / sessions
+	server.setupDemoMode(filepath.Dir(*cfgPath))
 	// 平台自身故障归口：把包级 panic 钩子接到这台 Server（见 self_fault.go）。
 	// 必须在拉起任何常驻循环之前装配，否则最早那几次 panic 会漏掉。
 	server.bindPlatformFaultSinks()
