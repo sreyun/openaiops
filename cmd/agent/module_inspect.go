@@ -722,9 +722,6 @@ func (b *inspectBuilder) collectDisk() {
 	st := "ok"
 	items := []inspectItem{}
 	alert := 0
-	type diskRow struct{ mount, size, used, avail, pct string }
-
-	var rows []diskRow
 	switch runtime.GOOS {
 	case "windows":
 		for _, r := range winCollectDiskRows() {
@@ -735,7 +732,6 @@ func (b *inspectBuilder) collectDisk() {
 			used := size - free
 			pct := float64(used) / float64(size) * 100
 			id := r.ID
-			rows = append(rows, diskRow{mount: id, size: humanBytes(size), used: humanBytes(used), avail: humanBytes(free), pct: fmt.Sprintf("%.0f%%", pct)})
 			ist := "ok"
 			if pct >= b.rep.Thresholds.DiskWarn+10 {
 				ist, st, alert = "crit", b.worst(st, "crit"), alert+1
@@ -784,7 +780,6 @@ func (b *inspectBuilder) collectDisk() {
 			items = append(items, inspectItem{
 				Label: mount, Value: fmt.Sprintf("%s 已用 / %s · 可用 %s (%s)", used, size, avail, usep), Status: ist,
 			})
-			_ = rows
 		}
 	}
 	b.rep.Metrics.DiskAlertCount = alert
@@ -1282,12 +1277,40 @@ func cmdOut(timeoutSec int, name string, args ...string) string {
 }
 
 // decodeCmdOut converts console bytes (e.g. GBK on Chinese Windows) to UTF-8
-// and strips NULs / control noise so JSON reports stay valid.
+// and strips NULs / CR / control noise so JSON reports stay valid, KEEPING the
+// line structure ("\n" and "\t"). It used to run sanitizeInspectField, which
+// folds newlines and tabs into spaces: every multi-line parser behind cmdOut
+// (df / ss / ps / vm_stat / dpkg-query / rpm / find / clamscan / iptables …)
+// then saw a single line — empty disk sections, zero TCP and process counts,
+// an empty package inventory (so the OSV CVE scan found nothing) and blind
+// SUID / ClamAV checks. Callers that store a single-line value TrimSpace it or
+// run sanitizeInspectField themselves.
 func decodeCmdOut(b []byte) string {
 	if len(b) == 0 {
 		return ""
 	}
-	return sanitizeInspectField(string(ensureUTF8(b)))
+	return cleanCmdText(string(ensureUTF8(b)))
+}
+
+// cleanCmdText drops NUL, CR, U+FFFD and C0 controls other than "\n" / "\t",
+// and trims surrounding whitespace.
+func cleanCmdText(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r == 0 || r == '�' || r == '\r' || r < 0x20:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // cmdOutRaw returns UTF-8 command output without whitespace collapsing (newlines kept).

@@ -294,11 +294,11 @@ func (ra *reassembler) feed(info l4Info) {
 
 // tryEmit 判断请求+响应是否都收全（或被 fin 强制），是则发射并回收连接。
 func (ra *reassembler) tryEmit(key connKey, s *httpStream, fin bool) bool {
-	rh, reqOK := parseReqComplete(s.req.buf)
+	rh, reqOK := parseReqCompleteT(s.req.buf, s.req.truncated, fin)
 	if !reqOK && !fin {
 		return false // 请求头都没齐，等
 	}
-	sh, respDone := parseRespComplete(s.resp.buf)
+	sh, respDone := parseRespCompleteT(s.resp.buf, s.resp.truncated, fin)
 	if !respDone && !fin {
 		return false // 响应还没收全，等（除非连接已结束）
 	}
@@ -379,6 +379,20 @@ func headerVal(lines []string, name string) string {
 
 // parseReqComplete 解析请求；仅当 body 按 Content-Length 收全（或无 body / 已达 cap 截断）才 ok。
 func parseReqComplete(buf []byte) (reqHead, bool) {
+	return parseReqCompleteT(buf, false, false)
+}
+
+// parseReqCompleteT is parseReqComplete aware of the reassembly state:
+//   - capped: the buffer hit the per-direction cap, so the rest of the body will
+//     never arrive. A message whose headers are complete is then complete with
+//     the body prefix it has (it used to wait for Content-Length bytes forever
+//     and lose method / host / path at FIN).
+//   - final: the connection ended; return whatever was parsed.
+//
+// While neither holds, the expensive work (de-chunking and cleaning the whole
+// buffer on every segment, O(n^2) per stream) is skipped until the message can
+// actually be complete.
+func parseReqCompleteT(buf []byte, capped, final bool) (reqHead, bool) {
 	if !looksLikeHTTPRequest(buf) {
 		return reqHead{}, false
 	}
@@ -395,12 +409,16 @@ func parseReqComplete(buf []byte) (reqHead, bool) {
 	ce := headerVal(lines[1:], "Content-Encoding")
 	te := strings.ToLower(headerVal(lines[1:], "Transfer-Encoding"))
 	if strings.Contains(te, "chunked") {
+		// A complete chunked body ends with "0\r\n" [trailers] "\r\n".
+		if !capped && !final && !bytes.HasSuffix(body, []byte("\r\n\r\n")) {
+			return h, false
+		}
 		dec, done := dechunk(body)
 		if done {
 			dec = decodeContentEncoding(dec, ce)
 		}
 		h.body = string(cleanUTF8(dec))
-		return h, done
+		return h, done || capped
 	}
 	cl, hasCL := parseContentLength(lines[1:])
 	if !hasCL {
@@ -408,6 +426,14 @@ func parseReqComplete(buf []byte) (reqHead, bool) {
 		return h, true
 	}
 	if len(body) < cl {
+		if capped {
+			h.body = string(cleanUTF8(body)) // 截断的前缀（压缩体半包解不出，不解压）
+			return h, true
+		}
+		if final {
+			h.body = string(cleanUTF8(body))
+			return h, false
+		}
 		return reqHead{}, false // body 未收全
 	}
 	h.body = string(cleanUTF8(decodeContentEncoding(body[:cl], ce)))
@@ -416,6 +442,12 @@ func parseReqComplete(buf []byte) (reqHead, bool) {
 
 // parseRespComplete 解析响应；按 Content-Length / chunked / SSE / 连接关闭 判定收全。
 func parseRespComplete(buf []byte) (respHead, bool) {
+	return parseRespCompleteT(buf, false, false)
+}
+
+// parseRespCompleteT is parseRespComplete with the capped / final semantics of
+// parseReqCompleteT.
+func parseRespCompleteT(buf []byte, capped, final bool) (respHead, bool) {
 	if len(buf) < 12 || !bytes.HasPrefix(buf, []byte("HTTP/")) {
 		return respHead{}, false
 	}
@@ -433,7 +465,7 @@ func parseRespComplete(buf []byte) (respHead, bool) {
 		if len(body) == 0 {
 			return respHead{}, false
 		}
-		return parseRespComplete(body) // skip 100 Continue / 103 Early Hints
+		return parseRespCompleteT(body, capped, final) // skip 100 Continue / 103 Early Hints
 	}
 	h.ctype = headerVal(lines[1:], "Content-Type")
 	if h.status == 101 || h.status == 204 || h.status == 304 {
@@ -443,15 +475,22 @@ func parseRespComplete(buf []byte) (respHead, bool) {
 	ce := headerVal(lines[1:], "Content-Encoding") // gzip/deflate：收全后需先解压再清洗
 
 	if strings.Contains(te, "chunked") {
+		if !capped && !final && !bytes.HasSuffix(body, []byte("\r\n\r\n")) {
+			return h, false // 终止块还没到，不必每个分段都整段解块
+		}
 		dec, done := dechunk(body)
 		if done { // 只有整块收全才解压（gzip 半包解不出）
 			dec = decodeContentEncoding(dec, ce)
 		}
 		h.body = string(cleanUTF8(dec))
-		return h, done // chunked：收到 0\r\n\r\n 才算全
+		return h, done || capped // chunked：收到 0\r\n\r\n 才算全；到上限按截断收尾
 	}
 	if cl, hasCL := parseContentLength(lines[1:]); hasCL {
 		if len(body) < cl {
+			if capped || final {
+				h.body = string(cleanUTF8(body))
+				return h, capped
+			}
 			return respHead{}, false
 		}
 		h.body = string(cleanUTF8(decodeContentEncoding(body[:cl], ce)))
@@ -459,11 +498,12 @@ func parseRespComplete(buf []byte) (respHead, bool) {
 	}
 	// SSE / 无长度：body 即已收部分；是否"收全"由调用方的 fin/idle 决定（这里返回 done=false，
 	// 让 tryEmit 在 fin/idle 时才落地）。但 SSE 见到 [DONE] 视为结束。
-	h.body = string(cleanUTF8(decodeContentEncoding(body, ce)))
-	if strings.Contains(strings.ToLower(h.ctype), "event-stream") && strings.Contains(string(body), "[DONE]") {
-		return h, true
+	sseDone := strings.Contains(strings.ToLower(h.ctype), "event-stream") && bytes.Contains(body, []byte("[DONE]"))
+	if !sseDone && !capped && !final {
+		return h, false
 	}
-	return h, false
+	h.body = string(cleanUTF8(decodeContentEncoding(body, ce)))
+	return h, sseDone || capped
 }
 
 func parseContentLength(lines []string) (int, bool) {
@@ -491,7 +531,9 @@ func dechunk(b []byte) ([]byte, bool) {
 			sizeLine = sizeLine[:semi]
 		}
 		sz, err := strconv.ParseInt(strings.TrimSpace(sizeLine), 16, 64)
-		if err != nil {
+		// ParseInt accepts "-1": a negative size used to reach b[:sz] and panic the
+		// capture goroutine (the TShark backend has no recover) on one crafted packet.
+		if err != nil || sz < 0 {
 			return out, false
 		}
 		b = b[i+2:]

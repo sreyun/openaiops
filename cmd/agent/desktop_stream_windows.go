@@ -620,7 +620,9 @@ func bltToImage(srcDC uintptr, srcX, srcY, w, h int) (image.Image, error) {
 }
 
 func tryBitBlt(memDC, srcDC uintptr, srcX, srcY, w, h int) error {
-	var lastCode uint32
+	// Keep both backends' error codes: the StretchBlt fallback used to overwrite
+	// BitBlt's code, so the log never showed why the primary path failed.
+	var bitBltCode, stretchCode uint32
 	for _, rop := range []uintptr{srcCopy | captureBLT, srcCopy} {
 		ret, _, callErr := procBitBlt.Call(memDC, 0, 0, uintptr(w), uintptr(h), srcDC,
 			uintptr(int32(srcX)), uintptr(int32(srcY)), rop)
@@ -628,9 +630,9 @@ func tryBitBlt(memDC, srcDC uintptr, srcX, srcY, w, h int) error {
 			return nil
 		}
 		if errno, ok := callErr.(syscall.Errno); ok {
-			lastCode = uint32(errno)
+			bitBltCode = uint32(errno)
 		} else {
-			lastCode = win32LastError()
+			bitBltCode = win32LastError()
 		}
 		// Some RDP/mirror display drivers reject BitBlt but implement the same
 		// SRCCOPY through StretchBlt. Use an equal-size stretch as a real second
@@ -644,12 +646,13 @@ func tryBitBlt(memDC, srcDC uintptr, srcX, srcY, w, h int) error {
 			return nil
 		}
 		if errno, ok := callErr.(syscall.Errno); ok {
-			lastCode = uint32(errno)
+			stretchCode = uint32(errno)
 		} else {
-			lastCode = win32LastError()
+			stretchCode = win32LastError()
 		}
 	}
-	return fmt.Errorf("BitBlt/StretchBlt failed at %dx%d@%d,%d: win32=%d", w, h, srcX, srcY, lastCode)
+	return fmt.Errorf("BitBlt/StretchBlt failed at %dx%d@%d,%d: bitblt win32=%d, stretchblt win32=%d",
+		w, h, srcX, srcY, bitBltCode, stretchCode)
 }
 
 type winRECT struct {

@@ -149,12 +149,12 @@ func (sc *sniCollector) runTShark(ctx context.Context, reporter func(shared.DNSM
 					sc.handleL4(rec.info)
 				}
 				if sc.cfg.ContentAudit && rec.info.proto == 6 && !directSNI {
-					ras.feed(rec.info)
+					runSafe("content-reasm", func() { ras.feed(rec.info) })
 				}
 			}
 		case <-sweep.C:
 			if sc.cfg.ContentAudit {
-				ras.sweepIdle(60)
+				runSafe("content-sweep", func() { ras.sweepIdle(60) })
 			}
 		case <-flush.C:
 			sc.flush(reporter)
