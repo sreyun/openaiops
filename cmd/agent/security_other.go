@@ -49,6 +49,10 @@ func getOSDist() OSDistInfo {
 	}
 }
 
+// initSecurityMaintenance is a no-op on non-Linux platforms (no switchable
+// security module, so there is never a restore plan to resume).
+func initSecurityMaintenance(string) {}
+
 // setKysecMode is a no-op on non-Linux platforms.
 func setKysecMode(mode string, _ time.Duration) error {
 	return fmt.Errorf("security mode switching is only supported on Linux")

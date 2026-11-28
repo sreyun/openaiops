@@ -226,8 +226,25 @@ func (t *serverTarget) refreshToken() {
 		return
 	}
 	if tok := strings.TrimSpace(string(b)); tok != "" {
+		t.regMu.Lock()
 		t.token = tok
+		t.regMu.Unlock()
 	}
+}
+
+// getToken / getLogKey read fields that register() and refreshToken() rewrite
+// while the report, terminal, desktop and log goroutines of the same target are
+// using them; both live under regMu.
+func (t *serverTarget) getToken() string {
+	t.regMu.Lock()
+	defer t.regMu.Unlock()
+	return t.token
+}
+
+func (t *serverTarget) getLogKey() []byte {
+	t.regMu.Lock()
+	defer t.regMu.Unlock()
+	return t.logKey
 }
 
 // httpErrSnipLen 是附在错误信息后面的响应体长度上限：够放下中继那段"回源失败/原因/
@@ -252,10 +269,11 @@ func statusErr(resp *http.Response) error {
 // Token is never logged in full — only the first 4 chars for debugging.
 func (t *serverTarget) register(base shared.Report) bool {
 	t.refreshToken()
+	token := t.getToken()
 	body, _ := json.Marshal(map[string]string{
 		"host_id":     base.HostID,
 		"hostname":    base.Hostname,
-		"token":       t.token,
+		"token":       token,
 		"fingerprint": base.Fingerprint,
 	})
 	resp, err := t.httpc.Post(t.server+"/api/v1/agent/register", "application/json", bytes.NewReader(body))
@@ -283,14 +301,18 @@ func (t *serverTarget) register(base shared.Report) bool {
 		LogKey string `json:"log_key"`
 		HostID string `json:"host_id"`
 	}
+	var logKey []byte
 	if json.NewDecoder(resp.Body).Decode(&rr) == nil {
 		if rr.LogKey != "" {
 			if k, err := base64.StdEncoding.DecodeString(rr.LogKey); err == nil && len(k) == 32 {
-				t.logKey = k
+				logKey = k
 			}
 		}
 	}
 	t.regMu.Lock()
+	if logKey != nil {
+		t.logKey = logKey
+	}
 	// Only overwrite on a real value — a body we failed to decode must not wipe
 	// the canonical id we are already reporting under.
 	if strings.TrimSpace(rr.HostID) != "" {
@@ -298,7 +320,7 @@ func (t *serverTarget) register(base shared.Report) bool {
 	}
 	t.registered = true
 	t.regMu.Unlock()
-	slog.Info("已向服务端注册", "server", t.server, "token_prefix", maskToken(t.token))
+	slog.Info("已向服务端注册", "server", t.server, "token_prefix", maskToken(token))
 	return true
 }
 
@@ -336,8 +358,12 @@ func (t *serverTarget) hostIDOr(fallback string) string {
 // should disable gzip and retry.
 var errBadPayload = errors.New("bad payload (server returned 400)")
 
+// errReportRejected is a 400 on an UNCOMPRESSED report: the server parsed the
+// request and refused its content, so resending the same payload cannot help.
+var errReportRejected = errors.New("服务端返回状态码 400（请求格式错误）")
+
 func (t *serverTarget) send(rep shared.Report) error {
-	rep.Token = t.token
+	rep.Token = t.getToken()
 	rep.HostID = t.hostIDOr(rep.HostID)
 	// Tell each panel the base URL this agent actually reaches IT by. The server
 	// stores it as Host.ServerURL and hands it back as the /dl download base for
@@ -399,7 +425,7 @@ func (t *serverTarget) send(rep shared.Report) error {
 			return errBadPayload
 		}
 		// 400 without gzip → genuine bad request, don't retry.
-		return fmt.Errorf("服务端返回状态码 400（请求格式错误）")
+		return errReportRejected
 	}
 	if resp.StatusCode >= 300 {
 		return statusErr(resp)
@@ -428,8 +454,9 @@ func (t *serverTarget) sendWithRetry(rep shared.Report) error {
 	const retryDelay = 1 * time.Second
 
 	var lastErr error
+	gzipJustDisabled := false
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if attempt > 0 {
+		if attempt > 0 && !gzipJustDisabled {
 			slog.Info("上报重试", "server", t.server, "attempt", attempt+1, "last_err", lastErr)
 			time.Sleep(retryDelay)
 		}
@@ -440,6 +467,21 @@ func (t *serverTarget) sendWithRetry(rep shared.Report) error {
 		}
 
 		lastErr = err
+
+		// The plain retry was rejected just like the gzip one: compression was not
+		// the cause (an oversized or otherwise unacceptable payload is), so do not
+		// leave this target on uncompressed reports forever.
+		if gzipJustDisabled && errors.Is(err, errReportRejected) {
+			t.gzipMu.Lock()
+			t.disableGzip = false
+			t.gzipMu.Unlock()
+			slog.Warn("去掉压缩后服务端仍返回400，问题不在 gzip，已恢复压缩", "server", t.server)
+			return err
+		}
+		gzipJustDisabled = false
+		if errors.Is(err, errReportRejected) {
+			return err // genuine bad request: retrying the same payload cannot help
+		}
 
 		// 403 → re-register once, then retry
 		if errors.Is(err, errForbidden) {
@@ -457,6 +499,7 @@ func (t *serverTarget) sendWithRetry(rep shared.Report) error {
 			t.gzipMu.Lock()
 			t.disableGzip = true
 			t.gzipMu.Unlock()
+			gzipJustDisabled = true
 			continue // retry immediately without gzip
 		}
 
@@ -501,10 +544,128 @@ type Agent struct {
 	// desktop channel per host to avoid double-registration on the server.
 	desktopDisabled bool
 
+	// idMu guards the identity fields that change while the agent runs —
+	// HostID (canonical-id adoption from the server / the state file, done by
+	// the terminal and desktop goroutines) and IP (refreshed every report cycle).
+	// Every whole-struct copy of identity must go through identitySnapshot.
+	idMu sync.RWMutex
+
 	mu            sync.Mutex
 	latestCustom  map[string]float64
 	pendingEvents []shared.Event
+	droppedEvents int             // events discarded by the queue cap since the last log line
 	latestBase    *shared.Metrics // from a core plugin, used when native unsupported
+}
+
+// identitySnapshot returns a consistent copy of the report identity template.
+func (a *Agent) identitySnapshot() shared.Report {
+	a.idMu.RLock()
+	defer a.idMu.RUnlock()
+	return a.identity
+}
+
+// currentHostID returns the agent-wide host id (targets may still know this
+// machine by their own canonical id, see serverTarget.hostIDOr).
+func (a *Agent) currentHostID() string {
+	a.idMu.RLock()
+	defer a.idMu.RUnlock()
+	return a.identity.HostID
+}
+
+func (a *Agent) setHostID(id string) {
+	a.idMu.Lock()
+	a.identity.HostID = id
+	a.idMu.Unlock()
+}
+
+// adoptHostIDFromState re-reads the identity file and switches to the host id
+// stored there when it differs (the service may have reconciled a canonical id
+// after this goroutine started). channel names the caller for the log line.
+func (a *Agent) adoptHostIDFromState(channel string) {
+	if a.stateFile == "" {
+		return
+	}
+	id := readHostIDFromState(a.stateFile)
+	if id == "" {
+		return
+	}
+	a.idMu.Lock()
+	old := a.identity.HostID
+	if id != old {
+		a.identity.HostID = id
+	}
+	a.idMu.Unlock()
+	if id != old {
+		slog.Info(channel+"刷新 HostID", "old", short(old), "new", short(id))
+	}
+}
+
+// Plugin-event queue bounds. Events are re-queued while every server is
+// unreachable; without a cap a chatty plugin grows memory for the whole outage,
+// and once the serialized backlog passes the server's 8 MiB report limit every
+// report is rejected with 400 and the host never reports again.
+const (
+	maxPendingEvents     = 1000    // newest kept when exceeded
+	maxEventsPerReport   = 200     // the rest waits for later cycles
+	maxEventMessageBytes = 4 << 10 // per-event message cap
+)
+
+// queueEventsLocked adds events to the pending queue (front=true re-queues an
+// unsent batch ahead of newer events) and enforces the queue caps. The caller
+// holds a.mu.
+func (a *Agent) queueEventsLocked(evs []shared.Event, front bool) {
+	if len(evs) == 0 {
+		return
+	}
+	for i := range evs {
+		if len(evs[i].Message) > maxEventMessageBytes {
+			evs[i].Message = truncateUTF8(evs[i].Message, maxEventMessageBytes) + "…(truncated)"
+		}
+	}
+	if front {
+		merged := make([]shared.Event, 0, len(evs)+len(a.pendingEvents))
+		merged = append(merged, evs...)
+		a.pendingEvents = append(merged, a.pendingEvents...)
+	} else {
+		a.pendingEvents = append(a.pendingEvents, evs...)
+	}
+	if n := len(a.pendingEvents); n > maxPendingEvents {
+		drop := n - maxPendingEvents
+		a.pendingEvents = append([]shared.Event(nil), a.pendingEvents[drop:]...)
+		a.droppedEvents += drop
+		slog.Warn("插件事件积压超过上限，已丢弃最旧的事件", "dropped", drop,
+			"dropped_total", a.droppedEvents, "kept", len(a.pendingEvents))
+	}
+}
+
+// takeReportEventsLocked removes up to maxEventsPerReport of the oldest pending
+// events for one report. The caller holds a.mu.
+func (a *Agent) takeReportEventsLocked() []shared.Event {
+	n := len(a.pendingEvents)
+	if n == 0 {
+		return nil
+	}
+	if n > maxEventsPerReport {
+		n = maxEventsPerReport
+	}
+	out := append([]shared.Event(nil), a.pendingEvents[:n]...)
+	if n == len(a.pendingEvents) {
+		a.pendingEvents = nil
+	} else {
+		a.pendingEvents = append([]shared.Event(nil), a.pendingEvents[n:]...)
+	}
+	return out
+}
+
+// truncateUTF8 cuts s to at most n bytes without splitting a UTF-8 sequence.
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && n < len(s) && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
 }
 
 func NewAgent(servers []ServerConfig, reportInterval, pluginInterval time.Duration,
@@ -592,17 +753,18 @@ func (a *Agent) reconcileIdentity() {
 		return
 	}
 	for _, t := range a.targets {
-		if !t.register(a.identity) {
+		if !t.register(a.identitySnapshot()) {
 			continue // 该服务端不可达/拒绝，换下一个
 		}
 		canonical := t.hostIDOr("")
-		if canonical == "" || canonical == a.identity.HostID {
+		old := a.currentHostID()
+		if canonical == "" || canonical == old {
 			return // 服务端认可当前身份（或是不认识 host_id 的旧版服务端）
 		}
 		slog.Warn("服务端按机器指纹认回了既有身份，改用之（Agent 重装会换新的随机 id，"+
 			"沿用新 id 会让这台机器的历史数据被劈成两半）",
-			"old", short(a.identity.HostID), "canonical", short(canonical))
-		a.identity.HostID = canonical
+			"old", short(old), "canonical", short(canonical))
+		a.setHostID(canonical)
 		persistHostID(a.stateFile, canonical, a.identity.Fingerprint)
 		return
 	}
@@ -619,12 +781,12 @@ func (a *Agent) RunDesktopOnly(ctx context.Context) {
 	// persisted, so deskWait's host param matches the server's host record.
 	if a.stateFile != "" {
 		if id := readHostIDFromState(a.stateFile); id != "" {
-			a.identity.HostID = id
+			a.setHostID(id)
 		}
 	}
 	slog.Info("桌面 worker 启动",
 		"host", a.identity.Hostname,
-		"id", short(a.identity.HostID),
+		"id", short(a.currentHostID()),
 		"servers", len(a.targets))
 	if a.identity.Fingerprint == "" {
 		slog.Error("桌面 worker 无机器指纹，无法通过服务端鉴权，退出")
@@ -651,10 +813,10 @@ func (a *Agent) Run(ctx context.Context) {
 		"host", a.identity.Hostname,
 		"os", a.identity.OS,
 		"collector", a.collector.Name(),
-		"id", short(a.identity.HostID),
+		"id", short(a.currentHostID()),
 		"servers", len(a.targets))
 	for i, t := range a.targets {
-		slog.Info("服务端", "index", i+1, "url", t.server, "token", maskToken(t.token))
+		slog.Info("服务端", "index", i+1, "url", t.server, "token", maskToken(t.getToken()))
 	}
 	if a.identity.Fingerprint != "" {
 		slog.Info("机器指纹", "fingerprint", short(a.identity.Fingerprint))
@@ -736,15 +898,19 @@ func (a *Agent) Run(ctx context.Context) {
 		}()
 	}
 
+	// Collectors copy the host id at construction; read it once, under the lock
+	// (the terminal/desktop goroutines started above may adopt a new id).
+	collectorHostID := a.currentHostID()
+
 	// Start hardware collectors
 	if len(a.redfishTargets) > 0 || len(a.oceanStorTargets) > 0 {
-		agg := newHardwareAggregator(a.identity.HostID, a.identity.Fingerprint, a.postHardwareReport)
+		agg := newHardwareAggregator(collectorHostID, a.identity.Fingerprint, a.postHardwareReport)
 		if len(a.redfishTargets) > 0 {
-			newRedfishCollector(a.redfishTargets, a.identity.HostID, a.identity.Fingerprint).run(agg.submit)
+			newRedfishCollector(a.redfishTargets, collectorHostID, a.identity.Fingerprint).run(agg.submit)
 			slog.Info("Redfish 硬件采集器已启动", "targets", len(a.redfishTargets))
 		}
 		if len(a.oceanStorTargets) > 0 {
-			newOceanStorCollector(a.oceanStorTargets, a.identity.HostID, a.identity.Fingerprint).run(agg.submit)
+			newOceanStorCollector(a.oceanStorTargets, collectorHostID, a.identity.Fingerprint).run(agg.submit)
 			slog.Info("OceanStor 存储采集器已启动", "targets", len(a.oceanStorTargets))
 		}
 	}
@@ -756,14 +922,14 @@ func (a *Agent) Run(ctx context.Context) {
 	// startup" bug. Not tracked in childWg: a best-effort UDP receiver has no critical
 	// state to drain, so it's fine to let the process exit abandon it (fast shutdown).
 	if a.netflowCfg != nil && a.netflowCfg.Listen != "" {
-		nr := newNetflowReceiver(*a.netflowCfg, a.identity.HostID, a.identity.Fingerprint)
+		nr := newNetflowReceiver(*a.netflowCfg, collectorHostID, a.identity.Fingerprint)
 		go nr.run(func(rep shared.NetFlowReport) { a.postNetFlowReport(rep) })
 		slog.Info("NetFlow 接收器已启动", "listen", a.netflowCfg.Listen)
 	}
 
 	// Start packet collector (also a blocking loop → own goroutine).
 	if a.packetCfg != nil && a.packetCfg.Enabled {
-		pc := newPacketCollector(*a.packetCfg, a.identity.HostID, a.identity.Fingerprint)
+		pc := newPacketCollector(*a.packetCfg, collectorHostID, a.identity.Fingerprint)
 		go pc.run(func(rep shared.NetFlowReport) { a.postNetFlowReport(rep) })
 		slog.Info("五元组包采集器已启动")
 	}
@@ -773,12 +939,12 @@ func (a *Agent) Run(ctx context.Context) {
 	// too must run in its own goroutine (same reason as NetFlow above).
 	if a.snmpCfg != nil {
 		if len(a.snmpCfg.Targets) > 0 {
-			sc := newSNMPCollector(*a.snmpCfg, a.identity.HostID, a.identity.Fingerprint)
+			sc := newSNMPCollector(*a.snmpCfg, collectorHostID, a.identity.Fingerprint)
 			sc.run(a.postSNMPReport)
 			slog.Info("SNMP 轮询采集器已启动", "targets", len(a.snmpCfg.Targets))
 		}
 		if a.snmpCfg.TrapEnabled {
-			tr := newSNMPTrapReceiver(*a.snmpCfg, a.identity.HostID, a.identity.Fingerprint)
+			tr := newSNMPTrapReceiver(*a.snmpCfg, collectorHostID, a.identity.Fingerprint)
 			go tr.run(a.postSNMPTrapReport)
 			slog.Info("SNMP Trap 接收器已启动", "listen", a.snmpCfg.TrapListen)
 		}
@@ -788,7 +954,7 @@ func (a *Agent) Run(ctx context.Context) {
 	// use TShark over Npcap/libpcap/BPF. Context cancellation also terminates the
 	// external capture process, avoiding orphan tshark children after Agent stop.
 	if a.sniCfg != nil && a.sniCfg.Enabled {
-		sc := newSNICollector(*a.sniCfg, a.identity.HostID, a.identity.Fingerprint)
+		sc := newSNICollector(*a.sniCfg, collectorHostID, a.identity.Fingerprint)
 		go sc.run(ctx, a.postDNSMapReport, a.postContentAuditReport)
 		slog.Info("SNI/DNS 抓取器已启动",
 			"backend", effectiveCaptureBackend(a.sniCfg.CaptureBackend),
@@ -905,7 +1071,7 @@ func (a *Agent) reportOnceSafe() {
 func (a *Agent) registerTarget(t *serverTarget) {
 	const maxAttempts = 12
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if t.register(a.identity) {
+		if t.register(a.identitySnapshot()) {
 			return
 		}
 		if attempt < maxAttempts-1 {
@@ -952,7 +1118,7 @@ func (a *Agent) runPlugins() {
 		a.latestBase = res.base
 	}
 	if len(res.events) > 0 {
-		a.pendingEvents = append(a.pendingEvents, res.events...)
+		a.queueEventsLocked(res.events, false)
 		slog.Info("插件产生事件", "count", len(res.events))
 	}
 	a.mu.Unlock()
@@ -987,18 +1153,19 @@ func (a *Agent) reportOnce() {
 	for k, v := range a.latestCustom {
 		custom[k] = v
 	}
-	events := a.pendingEvents
-	a.pendingEvents = nil
+	events := a.takeReportEventsLocked()
 	a.mu.Unlock()
 
 	// Refresh primary IP each cycle — NICs/APIPA can change after start,
 	// and Windows Hyper-V hosts often expose 169.254 before a real LAN IP.
 	if ip := primaryIP(); ip != "" {
+		a.idMu.Lock()
 		a.identity.IP = ip
+		a.idMu.Unlock()
 	}
 
 	// Build the base report (Token is set per-target inside send()).
-	rep := a.identity
+	rep := a.identitySnapshot()
 	rep.Metrics = base
 	if len(custom) > 0 {
 		rep.Custom = custom
@@ -1014,7 +1181,8 @@ func (a *Agent) reportOnce() {
 	// Broadcast to all targets concurrently — each gets its own goroutine so
 	// a slow/unreachable server can't block the others (30s timeout isolation).
 	var wg sync.WaitGroup
-	results := make([]bool, len(a.targets)) // results[i] = true if target i succeeded
+	results := make([]bool, len(a.targets))  // results[i] = true if target i succeeded
+	rejected := make([]bool, len(a.targets)) // target i refused the payload itself (400)
 
 	for i, t := range a.targets {
 		// Circuit breaker check: skip targets whose breaker is open.
@@ -1063,6 +1231,7 @@ func (a *Agent) reportOnce() {
 			// and 403 re-registration — all within a single report cycle.
 			err := tgt.sendWithRetry(rep)
 			if err != nil {
+				rejected[idx] = errors.Is(err, errReportRejected)
 				slog.Error("上报失败", "server", tgt.server, "err", err)
 				tgt.spoolBackfill(thisSample)
 				tgt.cb.failure()
@@ -1101,8 +1270,24 @@ func (a *Agent) reportOnce() {
 		}
 	}
 	if allFailed && len(events) > 0 {
+		// A payload every reachable server refused as malformed (400) would be
+		// refused again forever — and would drag the metrics in each report down
+		// with it. Re-queue only when at least one failure was transient.
+		// (Breaker-open targets were not even tried: that counts as transient.)
+		anyRejected, anyTransient := false, false
+		for i := range results {
+			if rejected[i] {
+				anyRejected = true
+			} else {
+				anyTransient = true
+			}
+		}
+		if anyRejected && !anyTransient {
+			slog.Warn("服务端拒收了携带插件事件的上报(400)，丢弃这批事件以免反复失败", "events", len(events))
+			return
+		}
 		a.mu.Lock()
-		a.pendingEvents = append(events, a.pendingEvents...)
+		a.queueEventsLocked(events, true)
 		a.mu.Unlock()
 	}
 }
@@ -1129,7 +1314,7 @@ func (a *Agent) runBackfillDrainerFor(ctx context.Context, t *serverTarget) {
 	// 于是几百台机器会在同一个 20 秒窗里齐刷刷发补传——正好砸在服务端刚起来、最脆弱的
 	// 时刻。用 host_id 派生一个稳定偏移把它们摊开；确定性的（不是随机数），所以同一台机器
 	// 每次启动的相位一致，便于复现问题。
-	if d := backfillDrainPhase(a.identity.HostID + "|" + t.server); d > 0 {
+	if d := backfillDrainPhase(a.currentHostID() + "|" + t.server); d > 0 {
 		select {
 		case <-ctx.Done():
 			return
@@ -1182,7 +1367,7 @@ func backfillDrainPhase(seed string) time.Duration {
 // postBackfill 把一批补传采样送到服务端（指纹鉴权，与 hardware/netflow 同构）。
 func (a *Agent) postBackfill(t *serverTarget, batch []shared.BackfillSample) error {
 	rep := shared.BackfillReport{
-		HostID:     t.hostIDOr(a.identity.HostID),
+		HostID:     t.hostIDOr(a.currentHostID()),
 		Hostname:   a.identity.Hostname,
 		ReportedAt: time.Now().Unix(),
 		Samples:    batch,

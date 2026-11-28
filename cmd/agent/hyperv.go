@@ -256,7 +256,7 @@ func (a *Agent) runHyperVCollector(ctx context.Context) {
 		}()
 		guests, hstats, err := hypervCollect()
 		rep := shared.HyperVReport{
-			HostID:         a.identity.HostID,
+			HostID:         a.currentHostID(),
 			Fingerprint:    a.identity.Fingerprint,
 			Timestamp:      time.Now().Unix(),
 			HostName:       a.identity.Hostname,

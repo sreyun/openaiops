@@ -33,6 +33,31 @@ func resolveConfigRelativePaths(cfg *config, cfgPath string) {
 	}
 	cfg.StateFile = anchorPath(base, cfg.StateFile)
 	cfg.PluginsDir = anchorPath(base, cfg.PluginsDir)
+	// Files the operator drops next to config.yaml (`ca_cert: ca.pem`) must also
+	// resolve under a service manager, or buildServerTLS silently falls back to
+	// the system trust store and TLS to a self-signed server fails. Unlike the
+	// paths above these are inputs that may already work relative to the CWD
+	// (a manual `--ca-cert ./ca.pem`), so an existing CWD-relative file wins.
+	cfg.CACert = anchorExistingInputPath(base, cfg.CACert)
+	if cfg.SNI != nil {
+		// A bare name ("tshark") is a PATH lookup, not a file path.
+		if p := strings.TrimSpace(cfg.SNI.TSharkPath); strings.ContainsAny(p, `/\`) {
+			cfg.SNI.TSharkPath = anchorExistingInputPath(base, p)
+		}
+	}
+}
+
+// anchorExistingInputPath anchors a relative input file to base unless the path
+// already names an existing file relative to the working directory.
+func anchorExistingInputPath(base, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		return p
+	}
+	return anchorPath(base, p)
 }
 
 // agentConfigCandidates 是配置文件的查找顺序：先按**工作目录**找，再按**可执行文件

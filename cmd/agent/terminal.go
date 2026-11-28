@@ -217,12 +217,7 @@ func (a *Agent) runTerminalChannelFor(t *serverTarget) {
 	for {
 		// Keep HostID in sync with the service (desktop worker pattern): after
 		// fingerprint rejoin the canonical id may change while this loop runs.
-		if a.stateFile != "" {
-			if id := readHostIDFromState(a.stateFile); id != "" && id != a.identity.HostID {
-				slog.Info("终端通道刷新 HostID", "old", short(a.identity.HostID), "new", short(id))
-				a.identity.HostID = id
-			}
-		}
+		a.adoptHostIDFromState("终端通道")
 		sid, mode, command, lang, ok := a.termWait(t)
 		if !ok {
 			d := backoff.next()
@@ -250,7 +245,7 @@ func (a *Agent) termWait(t *serverTarget) (sessionID, mode, command, lang string
 	// Per-target id: panels can know this machine by different host_ids (see
 	// serverTarget.hostIDOr) — waiting on the wrong one means the panel's
 	// terminal call is never picked up by this agent.
-	hostID := t.hostIDOr(a.identity.HostID)
+	hostID := t.hostIDOr(a.currentHostID())
 	q := url.Values{"host": {hostID}}
 	resp, err := agentGet(termWaitHTTP, server+"/api/v1/agent/terminal/wait?"+q.Encode(), a.identity.Fingerprint)
 	if err != nil {

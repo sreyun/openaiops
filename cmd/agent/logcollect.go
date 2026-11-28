@@ -38,7 +38,7 @@ func (a *Agent) runLogCollectorFor(t *serverTarget) {
 	if len(a.logPaths) == 0 || a.identity.Fingerprint == "" {
 		return
 	}
-	slog.Info("日志采集已启用", "server", t.server, "配置路径数", len(a.logPaths), "加密", a.logEncrypt && len(t.logKey) == 32)
+	slog.Info("日志采集已启用", "server", t.server, "配置路径数", len(a.logPaths), "加密", a.logEncrypt && len(t.getLogKey()) == 32)
 	offsets := make(map[string]int64)
 	ensure := func() []string { // 展开目标文件；新文件定位到当前末尾（只采后续新行）
 		targets := expandLogTargets(a.logPaths)
@@ -206,10 +206,10 @@ func sealLogAgent(key, plaintext []byte) ([]byte, error) {
 }
 
 func (a *Agent) sendLogBatch(t *serverTarget, lines []shared.LogLine) {
-	body, _ := json.Marshal(shared.LogBatch{HostID: t.hostIDOr(a.identity.HostID), Lines: lines})
+	body, _ := json.Marshal(shared.LogBatch{HostID: t.hostIDOr(a.currentHostID()), Lines: lines})
 	enc := ""
-	if a.logEncrypt && len(t.logKey) == 32 { // 默认加密上报（服务端下发密钥时）
-		if sealed, err := sealLogAgent(t.logKey, body); err == nil {
+	if key := t.getLogKey(); a.logEncrypt && len(key) == 32 { // 默认加密上报（服务端下发密钥时）
+		if sealed, err := sealLogAgent(key, body); err == nil {
 			body, enc = sealed, "aesgcm-gzip"
 		}
 	}

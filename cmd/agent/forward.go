@@ -77,7 +77,7 @@ func (a *Agent) runForwardChannelFor(t *serverTarget) {
 // forwardWait long-polls the server for a pending forward session.
 func (a *Agent) forwardWait(t *serverTarget) (sessionID string, targetPort int, mode string, remoteTarget string, ok bool) {
 	server := t.server
-	q := url.Values{"host": {t.hostIDOr(a.identity.HostID)}}
+	q := url.Values{"host": {t.hostIDOr(a.currentHostID())}}
 	resp, err := agentGet(forwardWaitHTTP, server+"/api/v1/agent/forward/wait?"+q.Encode(), a.identity.Fingerprint)
 	if err != nil {
 		return "", 0, "", "", false

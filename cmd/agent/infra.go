@@ -37,7 +37,10 @@ func putBytesBuf(b *bytes.Buffer) { bytesBufPool.Put(b) }
 // Prevents thundering-herd and respects server overload. Used by all retry
 // loops (registration, reporting, terminal/forward channel reconnect).
 
+// backoff is shared between a target's registration retry loop and the report
+// goroutine that resets it on success, so its state is mutex-guarded.
 type backoff struct {
+	mu      sync.Mutex
 	initial time.Duration
 	max     time.Duration
 	current time.Duration
@@ -56,6 +59,8 @@ func newBackoff(initial, max time.Duration) *backoff {
 // next returns the next backoff duration (with ±25% jitter), then doubles
 // the base for next call, capped at max.
 func (b *backoff) next() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	d := b.current
 	// Apply ±25% jitter to avoid synchronized retry storms.
 	jitter := time.Duration(float64(d) * (0.75 + b.rng.Float64()*0.5))
@@ -65,7 +70,9 @@ func (b *backoff) next() time.Duration {
 
 // reset brings the backoff back to its initial value (call after success).
 func (b *backoff) reset() {
+	b.mu.Lock()
 	b.current = b.initial
+	b.mu.Unlock()
 }
 
 // ---- Sliding-Window Circuit Breaker ----

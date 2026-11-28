@@ -12,6 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -108,6 +111,16 @@ func selfTestTarget(out io.Writer, sc ServerConfig, id selfTestIdentity, cfgPath
 		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
 	}
 
+	// Registration below goes through reportTransport, which honours
+	// HTTP(S)_PROXY / NO_PROXY. On networks where egress is only possible via
+	// that proxy (and often only the proxy resolves external names) the direct
+	// DNS lookup and TCP dial would fail even though the agent registers fine,
+	// so let the register handshake decide pass/fail instead.
+	if proxy := selfTestProxyFor(server + "/api/v1/agent/register"); proxy != "" {
+		fmt.Fprintf(out, "[selftest] INFO 将经 HTTP 代理 %s 访问服务端，跳过本机直连 DNS/TCP 检查，以注册握手结果为准\n", proxy)
+		return selfTestRegister(out, server, sc, id, cfgPath)
+	}
+
 	// DNS. Reported separately because "name does not resolve" and "packets are
 	// dropped" need completely different people to fix them.
 	if net.ParseIP(host) == nil {
@@ -137,7 +150,29 @@ func selfTestTarget(out io.Writer, sc ServerConfig, id selfTestIdentity, cfgPath
 	_ = conn.Close()
 	fmt.Fprintf(out, "[selftest] OK   TCP 连接 %s:%s (%dms)\n", host, port, time.Since(start).Milliseconds())
 
-	// Register.
+	return selfTestRegister(out, server, sc, id, cfgPath)
+}
+
+// selfTestProxyFor returns the (credential-redacted) proxy the agent's report
+// transport would use for rawURL, or "" for a direct connection.
+func selfTestProxyFor(rawURL string) string {
+	proxyFn := reportTransport.Proxy
+	if proxyFn == nil {
+		return ""
+	}
+	req, err := http.NewRequest(http.MethodPost, rawURL, nil)
+	if err != nil {
+		return ""
+	}
+	pu, err := proxyFn(req)
+	if err != nil || pu == nil {
+		return ""
+	}
+	return pu.Redacted()
+}
+
+// selfTestRegister performs the register handshake — the real pass/fail verdict.
+func selfTestRegister(out io.Writer, server string, sc ServerConfig, id selfTestIdentity, cfgPath string) (canonical string, err error) {
 	body, _ := json.Marshal(map[string]string{
 		"host_id":     id.HostID,
 		"hostname":    id.Hostname,
@@ -231,29 +266,101 @@ func upgradeConfigServerURL(cfgPath, from, to string, out io.Writer) {
 	if err != nil || !bytes.Contains(b, []byte(from)) {
 		return
 	}
-	nb := bytes.ReplaceAll(b, []byte(from), []byte(to))
+	nb := replaceConfigURLToken(b, from, to)
 	if bytes.Equal(b, nb) {
 		return
 	}
 	// Atomic replace: os.WriteFile opens O_TRUNC then writes — a crash/SIGKILL
 	// between those steps leaves an empty config.yaml. The next start then
 	// falls back to localhost:8529 while the service looks healthy, and the
-	// host stays offline forever. Same pattern as persistHostID.
-	tmp := cfgPath + ".tmp"
-	if err := os.WriteFile(tmp, nb, 0o644); err != nil {
+	// host stays offline forever.
+	//
+	// The replacement must keep the original file mode (and owner): config.yaml
+	// holds the install token, relay_secret and BMC/SNMP credentials, and the
+	// installer deliberately leaves it 0600. A fresh 0644 temp file renamed over
+	// it would hand all of that to every local user.
+	if err := replaceFilePreservingMode(cfgPath, nb); err != nil {
 		fmt.Fprintf(out, "[selftest] WARN 未能自动把 config 中的 server 改成 %s: %v\n", to, err)
 		return
 	}
-	if err := os.Rename(tmp, cfgPath); err != nil {
-		_ = os.Remove(tmp)
-		// Windows cannot always rename over an existing target; fall back but
-		// never truncate-first into the live path on the primary attempt.
-		if err2 := os.WriteFile(cfgPath, nb, 0o644); err2 != nil {
-			fmt.Fprintf(out, "[selftest] WARN 未能自动把 config 中的 server 改成 %s: %v\n", to, err2)
-			return
-		}
-	}
 	fmt.Fprintf(out, "[selftest] INFO 已将 config 中的 server 更新为 %s（避免每次 http→https 跳转）\n", to)
+}
+
+// replaceConfigURLToken replaces `from` only where it is a whole URL value:
+// preceded by start of text, a quote, whitespace or a YAML/JSON separator, and
+// followed (after an optional trailing "/") by a quote, whitespace, a separator
+// or end of text. A plain substring replace would also turn
+// "http://mon-dr:8529" into "https://mon-dr:8529" when upgrading "http://mon",
+// silently breaking a second panel or a plaintext BMC endpoint.
+func replaceConfigURLToken(b []byte, from, to string) []byte {
+	if from == "" {
+		return b
+	}
+	re := regexp.MustCompile(`(?m)(^|["'\s\[,{:=])` + regexp.QuoteMeta(from) + `(/?)(["'\s,\]}]|$)`)
+	repl := []byte("${1}" + strings.ReplaceAll(to, "$", "$$") + "${2}${3}")
+	out := b
+	// Adjacent values separated by a single delimiter share that byte between two
+	// matches; a couple of passes pick up the second one. `to` never contains
+	// `from` as a whole token (http:// vs https://), so this terminates.
+	for i := 0; i < 4; i++ {
+		next := re.ReplaceAll(out, repl)
+		if bytes.Equal(next, out) {
+			break
+		}
+		out = next
+	}
+	return out
+}
+
+// replaceFilePreservingMode atomically replaces path with data while keeping the
+// existing file's permission bits and (on Unix) owner. A file that does not yet
+// exist is created 0600. The temp file is unique (O_EXCL via os.CreateTemp) so a
+// pre-planted "<path>.tmp" symlink cannot redirect the write.
+func replaceFilePreservingMode(path string, data []byte) error {
+	mode := os.FileMode(0o600)
+	fi, statErr := os.Stat(path)
+	if statErr == nil {
+		mode = fi.Mode().Perm()
+	}
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		// Directory not writable (but the file may be): an in-place write keeps the
+		// original inode, so its mode and owner are preserved by construction.
+		return os.WriteFile(path, data, mode)
+	}
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(mode); err != nil && runtime.GOOS != "windows" {
+		return err
+	}
+	if statErr == nil {
+		copyFileOwner(f, fi)
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		// Windows cannot rename over a target another process holds open; fall
+		// back to an in-place write rather than failing the update outright.
+		_ = os.Remove(tmp)
+		committed = true
+		return os.WriteFile(path, data, mode)
+	}
+	committed = true
+	return nil
 }
 
 func isTimeout(err error) bool {

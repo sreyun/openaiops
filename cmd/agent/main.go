@@ -129,6 +129,40 @@ func argsRequestVersion(args []string) bool {
 	return false
 }
 
+// argsConfigPath extracts the config path from argv BEFORE flag.Parse (the file
+// has to be loaded first so flags can override it). It accepts every spelling
+// the flag package accepts — `-config X`, `--config X`, `-config=X`,
+// `--config=X` — skips the values of other value-taking flags, stops at `--` or
+// the first non-flag argument, and lets the last occurrence win, exactly like
+// flag.Parse. Recognising only `--config X` used to make the other spellings
+// silently load the auto-detected config (or localhost defaults), and
+// `--install-service --config=/abs/cfg.yaml` registered a service pointing at
+// the wrong file.
+func argsConfigPath(args []string) (string, bool) {
+	path, found := "", false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || a == "" || a[0] != '-' || a == "-" {
+			break
+		}
+		name, val, hasVal := strings.Cut(a, "=")
+		norm := "-" + strings.TrimLeft(name, "-")
+		if norm == "-config" {
+			if hasVal {
+				path, found = val, true
+			} else if i+1 < len(args) {
+				path, found = args[i+1], true
+				i++
+			}
+			continue
+		}
+		if !hasVal && valueTakingAgentFlags[norm] {
+			i++ // skip the separate value token
+		}
+	}
+	return path, found
+}
+
 func main() {
 	// --version must stay a pure, silent, side-effect-free probe: the self-update
 	// helpers run `<staged binary> --version` BEFORE swapping the live agent to
@@ -160,10 +194,8 @@ func main() {
 	// 优先级最高，故新旧安装并存时（迁移期）以 YAML 为准。--config 显式指定则优先，
 	// 且按其扩展名决定 JSON/YAML 解析。
 	cfgPath := shared.ResolveConfigPath(agentConfigCandidates()...)
-	for i, a := range os.Args {
-		if a == "--config" && i+1 < len(os.Args) {
-			cfgPath = os.Args[i+1]
-		}
+	if p, ok := argsConfigPath(os.Args[1:]); ok {
+		cfgPath = p
 	}
 	// 显式给了 --config 却指到一个不存在的文件时，退回二进制旁边那份配置。
 	//
@@ -418,8 +450,12 @@ func main() {
 		// 只能有人登上去看。它出网正常（这是中继模式的前提），直连上游上报没有额外
 		// 成本；上报走 cfg.Server，不绕自己一圈。
 		// 回源地址要和上报地址走同一次 http→https 升级，见 resolveRelayUpstream。
-		// 放进 goroutine 是为了不让探测（最坏 ~15s）挡住启动的其余部分。
-		go runRelay(listen, resolveRelayUpstream(cfg.Server), cfg.RelaySecret, cfg.Token)
+		// 探测必须在 goroutine **里面**调用：`go f(g())` 的实参 g() 是在调用方协程里
+		// 求值的，写成那样探测仍会挡住 main。参数先按值取走，后面 main 还会改写 cfg.Server。
+		relayServer, relaySecret, relayToken := cfg.Server, cfg.RelaySecret, cfg.Token
+		go func() {
+			runRelay(listen, resolveRelayUpstream(relayServer), relaySecret, relayToken)
+		}()
 		if strings.TrimSpace(cfg.Token) == "" {
 			// 老网关（本改动之前装的）配置里没有 token。服务端开了安装 Token 校验时
 			// 注册会被拒，症状是"中继照常工作、主机列表里就是没有它"——说清楚比让人
@@ -454,6 +490,13 @@ func main() {
 		slog.Info("检测到操作系统", "distro", osDist.PrettyName, "id", osDist.ID, "version", osDist.Version)
 	} else if osDist.Name != "" {
 		slog.Info("检测到操作系统", "name", osDist.Name, "id", osDist.ID, "version", osDist.Version)
+	}
+
+	// Resume (or finish) a --security-mode=permissive window left by a previous
+	// run before anything else touches security modules. Desktop workers never
+	// own it: the service process does.
+	if !desktopWorker && strings.TrimSpace(cfg.StateFile) != "" {
+		initSecurityMaintenance(filepath.Join(filepath.Dir(cfg.StateFile), "security_restore.json"))
 	}
 
 	if secModules, isKylin := detectSecurityEnv(); isKylin || len(secModules) > 0 {
