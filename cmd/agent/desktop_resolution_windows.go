@@ -24,7 +24,6 @@ const (
 	dmPelsWidth                 = 0x00080000
 	dmPelsHeight                = 0x00100000
 	dmDisplayFrequency          = 0x00400000
-	cdsUpdateRegistry           = 0x00000001
 	cdsTest                     = 0x00000002
 	dispChangeSuccessful        = 0
 	dispChangeRestart           = 1
@@ -127,7 +126,11 @@ func (c *winCapture) SetMode(w, h int) error {
 	if r, _, _ := procChangeDisplaySettingsEx.Call(0, uintptr(unsafe.Pointer(&dm)), 0, uintptr(cdsTest), 0); int32(r) != dispChangeSuccessful {
 		return fmt.Errorf("显示驱动不接受 %d×%d（%s）", w, h, displayChangeError(int32(r)))
 	}
-	r, _, _ := procChangeDisplaySettingsEx.Call(0, uintptr(unsafe.Pointer(&dm)), 0, uintptr(cdsUpdateRegistry), 0)
+	// Dynamic change only (dwFlags 0): nothing is written to the registry, so if
+	// the worker is killed or crashes before Restore the registry mode comes
+	// back at the next logoff / reboot instead of the host keeping the remote
+	// session's resolution forever.
+	r, _, _ := procChangeDisplaySettingsEx.Call(0, uintptr(unsafe.Pointer(&dm)), 0, 0, 0)
 	if int32(r) != dispChangeSuccessful {
 		return fmt.Errorf("切换到 %d×%d 失败（%s）", w, h, displayChangeError(int32(r)))
 	}
@@ -144,8 +147,12 @@ func (c *winCapture) Restore() error {
 	c.origMode = nil
 	dm.Fields = dmPelsWidth | dmPelsHeight | dmDisplayFrequency
 	dm.Size = uint16(unsafe.Sizeof(dm))
-	r, _, _ := procChangeDisplaySettingsEx.Call(0, uintptr(unsafe.Pointer(&dm)), 0, uintptr(cdsUpdateRegistry), 0)
+	r, _, _ := procChangeDisplaySettingsEx.Call(0, uintptr(unsafe.Pointer(&dm)), 0, 0, 0)
 	if int32(r) != dispChangeSuccessful {
+		// Fall back to the registry mode (what a logoff would restore).
+		if r2, _, _ := procChangeDisplaySettingsEx.Call(0, 0, 0, 0, 0); int32(r2) == dispChangeSuccessful {
+			return nil
+		}
 		return fmt.Errorf("恢复原分辨率失败（%s）", displayChangeError(int32(r)))
 	}
 	slog.Info("远程桌面已恢复原分辨率", "w", dm.PelsWidth, "h", dm.PelsHeight)

@@ -569,10 +569,21 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 						h264Qual, h264Codec = cq.Quality, codec
 						h264Mu.Unlock()
 						go func(pipe *h264Pipe) {
+							// This reader only ever touches its own pipe. It used to call
+							// stopH264() on error, which closes whatever pipe is current —
+							// after a restart that was the freshly started replacement.
+							current := func() bool {
+								h264Mu.Lock()
+								defer h264Mu.Unlock()
+								return h264 == pipe
+							}
 							rbuf := make([]byte, 64*1024)
 							for !stop.Load() {
 								n, err := pipe.Read(rbuf)
 								if n > 0 {
+									if !current() {
+										return // superseded: drop its trailing chunks
+									}
 									chunk := make([]byte, n)
 									copy(chunk, rbuf[:n])
 									if writeTx(deskTxFrame('H', chunk)) != nil {
@@ -580,7 +591,13 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 									}
 								}
 								if err != nil {
-									stopH264()
+									h264Mu.Lock()
+									if h264 == pipe {
+										_ = h264.Close()
+										h264 = nil
+										h264Scale, h264FPS, h264MonID, h264Qual, h264Codec = 0, 0, 0, 0, ""
+									}
+									h264Mu.Unlock()
 									return
 								}
 							}
@@ -921,7 +938,16 @@ func (a *Agent) runDesktopSession(server, sid, lang string) {
 		}
 		defer resp.Body.Close()
 		dr := newDeadlineReader(resp.Body, 90*time.Second)
-		readDeskFrames(dr, cap, inp, lang, &q, &qMu, touch, fileTxChan, &sw, &sh, applyMonitor)
+		readDeskFrames(dr, cap, inp, lang, &q, &qMu, touch, fileTxChan, &sw, &sh, applyMonitor, func(id int) {
+			// Quality updates repeat the current monitor (the browser sends one on
+			// every resize); only an actual change may restart the encoder.
+			monMu.Lock()
+			same := currentMon.ID == id
+			monMu.Unlock()
+			if !same {
+				applyMonitor(id)
+			}
+		})
 	}()
 
 	<-reqDone
@@ -1202,7 +1228,7 @@ func derefInt(p *int, fallback int) int {
 	return *p
 }
 
-func readDeskFrames(r io.Reader, cap deskCapture, inp deskInput, lang string, q *deskQuality, qMu *sync.Mutex, touch func(), fileTxChan chan<- []byte, screenW, screenH *int, applyMonitor func(int)) {
+func readDeskFrames(r io.Reader, cap deskCapture, inp deskInput, lang string, q *deskQuality, qMu *sync.Mutex, touch func(), fileTxChan chan<- []byte, screenW, screenH *int, applyMonitor, applyMonitorIfChanged func(int)) {
 	var hdr [3]byte
 	type fileUploadState struct {
 		file     *os.File
@@ -1297,8 +1323,8 @@ func readDeskFrames(r io.Reader, cap deskCapture, inp deskInput, lang string, q 
 				eff := applied.encodeScale(derefInt(screenW, 1920), derefInt(screenH, 1080))
 				mon := nq.Monitor
 				qMu.Unlock()
-				if mon > 0 && applyMonitor != nil {
-					applyMonitor(mon)
+				if mon > 0 && applyMonitorIfChanged != nil {
+					applyMonitorIfChanged(mon)
 				}
 				ack, _ := json.Marshal(map[string]any{
 					"quality_ack":  true,

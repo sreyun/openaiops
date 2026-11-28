@@ -245,6 +245,14 @@ func ensureUTF8Hold(data []byte) (out, hold []byte) {
 	if utf8.Valid(data) {
 		return data, nil
 	}
+	// ConPTY output is always UTF-8, and a 32 KB read regularly ends inside a
+	// multi-byte character. Valid UTF-8 apart from an incomplete trailing
+	// sequence must be held back, not re-decoded as the ANSI code page — that
+	// turned whole chunks of Chinese output and box-drawing characters into
+	// mojibake.
+	if k := utf8IncompleteTail(data); k > 0 && utf8.Valid(data[:len(data)-k]) {
+		return data[:len(data)-k], append([]byte{}, data[len(data)-k:]...)
+	}
 	// Peel 0..3 trailing bytes that may be an incomplete ACP sequence.
 	const mbErrInvalidChars = 8
 	for peel := 0; peel <= 3 && peel < len(data); peel++ {

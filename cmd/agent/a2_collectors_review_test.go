@@ -257,3 +257,10 @@ func TestSNIMultiSegmentClientHello(t *testing.T) {
 		t.Fatal("reassembly buffer not released")
 	}
 }
+
+func TestUTF8IncompleteTail(t *testing.T) {
+	s := []byte("目") // e7 9b ae
+	if utf8IncompleteTail(s) != 0 || utf8IncompleteTail(s[:2]) != 2 || utf8IncompleteTail(s[:1]) != 1 || utf8IncompleteTail([]byte("ab")) != 0 {
+		t.Fatal("incomplete tail detection wrong")
+	}
+}

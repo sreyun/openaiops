@@ -455,12 +455,17 @@ func (i *linuxInput) MouseWheel(delta int) error {
 			}
 		}
 	case "ydotool":
-		dy := -40
+		// ydotool >= 1.0 scrolls with "mousemove --wheel"; a plain relative
+		// mousemove only moved the pointer. Older builds reject the flag and the
+		// wheel event is dropped instead of yanking the cursor.
+		dy := 1
 		if delta < 0 {
-			dy = 40
+			dy = -1
 		}
 		for k := 0; k < n; k++ {
-			_ = exec.Command("ydotool", "mousemove", "-x", "0", "-y", strconv.Itoa(dy)).Run()
+			if err := exec.Command("ydotool", "mousemove", "--wheel", "-x", "0", "-y", strconv.Itoa(dy)).Run(); err != nil {
+				break
+			}
 		}
 	}
 	return nil
@@ -497,7 +502,7 @@ func (i *linuxInput) Key(vk int, down bool) error {
 			return nil
 		}
 		if len(name) == 1 {
-			return exec.Command("ydotool", "type", name).Run()
+			return exec.Command("ydotool", "type", "--", name).Run()
 		}
 		return nil
 	}
@@ -516,7 +521,7 @@ func (i *linuxInput) TypeText(text string) error {
 	case "wtype":
 		return exec.Command("wtype", "--", text).Run()
 	case "ydotool":
-		return exec.Command("ydotool", "type", text).Run()
+		return exec.Command("ydotool", "type", "--", text).Run()
 	default:
 		return deskTypeTextViaKeys(i, text)
 	}

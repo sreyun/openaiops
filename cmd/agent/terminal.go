@@ -291,7 +291,14 @@ func (a *Agent) runExecSession(server, sid, command string) {
 	// CommandContext kills the local process. No kill scripts are pushed to the host.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	go a.watchExecSessionCancel(ctx, server, sid, cancel)
+	// The tx POST has its own context: binding it to the 10-minute command
+	// budget cancelled the upload exactly when a timed-out command finished, so
+	// its output and exit marker never reached the server, which then treated
+	// the step as abnormal and retried it. The request is cancelled only when
+	// the server removed the session, or after a bounded grace period below.
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+	go a.watchExecSessionCancel(ctx, server, sid, func() { cancel(); reqCancel() })
 
 	// 关键：先开 tx POST（用管道作为请求体），让请求头立刻到达服务端，从而服务端 tx 处理器的
 	// markAgentUp 立即触发（标记「已接单」）。此前本函数是「跑完命令才 POST」，服务端 Phase1
@@ -301,7 +308,7 @@ func (a *Agent) runExecSession(server, sid, command string) {
 	posted := make(chan struct{})
 	go func() {
 		defer close(posted)
-		req, err := http.NewRequestWithContext(ctx, "POST", server+"/api/v1/agent/terminal/tx?session="+sid, pr)
+		req, err := http.NewRequestWithContext(reqCtx, "POST", server+"/api/v1/agent/terminal/tx?session="+sid, pr)
 		if err != nil {
 			_ = pr.Close()
 			return
@@ -332,23 +339,27 @@ func (a *Agent) runExecSession(server, sid, command string) {
 	out = ensureUTF8(out)
 	// 命令完成：写入全部输出 + 退出码标记，再关闭管道（tx body 结束 → 服务端判定命令完成）。
 	body := append(out, []byte(fmt.Sprintf("\n[AIOPS_EXIT]%d\n", exit))...)
+	// termHTTP has no client Timeout (interactive streams are long-lived). Bound
+	// the upload of the finished command's output: a half-open proxy / dead peer
+	// must not pin this goroutine (blocked in pw.Write) — and its alive-poll
+	// sibling — forever. Closing the pipe's read side unblocks the writer.
+	grace := time.AfterFunc(execTxGrace, func() {
+		reqCancel()
+		_ = pr.CloseWithError(context.Canceled)
+	})
+	defer grace.Stop()
 	_, _ = pw.Write(body)
 	_ = pw.Close()
-	// termHTTP has no client Timeout (interactive streams are long-lived). Bound
-	// the wait on the exec tx POST so a half-open proxy / dead peer cannot pin
-	// this goroutine — and its alive-poll sibling — forever after the command
-	// already finished.
 	select {
 	case <-posted:
-	case <-ctx.Done():
-		_ = pr.CloseWithError(ctx.Err())
-		select {
-		case <-posted:
-		case <-time.After(5 * time.Second):
-			slog.Warn("剧本命令 tx 上报在取消后仍未结束，放弃等待", "session", sid)
-		}
+	case <-time.After(execTxGrace + 5*time.Second):
+		slog.Warn("剧本命令 tx 上报在取消后仍未结束，放弃等待", "session", sid)
 	}
 }
+
+// execTxGrace bounds how long a finished exec step may take to upload its
+// output and exit marker.
+const execTxGrace = 60 * time.Second
 
 // watchExecSessionCancel polls session liveness; when the server cancelled/removed
 // the session, cancel the local command context so the process stops promptly.

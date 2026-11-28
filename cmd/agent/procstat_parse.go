@@ -59,6 +59,33 @@ func parseDiskstatsLine(line string) (diskstatsRow, bool) {
 	}, true
 }
 
+// utf8IncompleteTail returns the length (1-3) of a trailing byte sequence that
+// is a valid but incomplete UTF-8 character, or 0.
+func utf8IncompleteTail(b []byte) int {
+	for k := 1; k <= 3 && k <= len(b); k++ {
+		lead := b[len(b)-k]
+		if lead&0xC0 == 0x80 { // continuation byte: keep looking for the lead
+			continue
+		}
+		need := 0
+		switch {
+		case lead&0xE0 == 0xC0:
+			need = 2
+		case lead&0xF0 == 0xE0:
+			need = 3
+		case lead&0xF8 == 0xF0:
+			need = 4
+		default:
+			return 0 // ASCII or invalid lead: nothing incomplete at the end
+		}
+		if k < need {
+			return k
+		}
+		return 0
+	}
+	return 0
+}
+
 // ifCounterRow is the part of a Windows MIB_IF_ROW2 that network totals need.
 type ifCounterRow struct {
 	ifType    uint32
