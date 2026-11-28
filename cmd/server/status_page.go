@@ -1,10 +1,15 @@
 package main
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,6 +61,82 @@ type statusPagePayload struct {
 	Components  []statusComponent `json:"components"`
 	Incidents   []statusIncident  `json:"incidents"`
 	SLOBreaches int               `json:"slo_breaches"`
+}
+
+// statusPageCacheTTL bounds how often an anonymous /status hit can trigger a full
+// evaluation (active alerts, open incidents, every SLO — whose metric sources read
+// 30 days of history from PostgreSQL / VictoriaMetrics).
+const statusPageCacheTTL = 20 * time.Second
+
+// Package-level cache (not Server fields, see pushSnapLast): the computed part of
+// the payload; title / subtitle are applied per request so config edits show at once.
+var (
+	statusPageCacheMu    sync.Mutex
+	statusPageCached     *statusPagePayload
+	statusPageCacheAt    time.Time
+	statusPageCacheOwner *Server
+)
+
+// statusPagePayloadCached serves the payload from a short-lived cache; concurrent
+// misses wait on the mutex, so a burst of anonymous requests costs one evaluation.
+func (s *Server) statusPagePayloadCached() statusPagePayload {
+	statusPageCacheMu.Lock()
+	defer statusPageCacheMu.Unlock()
+	if statusPageCached == nil || statusPageCacheOwner != s || time.Since(statusPageCacheAt) >= statusPageCacheTTL {
+		p := s.buildStatusPagePayload()
+		statusPageCached = &p
+		statusPageCacheAt = time.Now()
+		statusPageCacheOwner = s
+	}
+	out := *statusPageCached
+	cfg := s.cfg.StatusPage()
+	out.Title, out.Subtitle = cfg.Title, cfg.Subtitle
+	return out
+}
+
+// statusPageTokenOK enforces the optional public_token on BOTH the JSON API and
+// the HTML page (the HTML page used to ignore it and served the same overall state
+// and open-incident titles to anyone). Accepted: "Authorization: Bearer <token>",
+// ?token=<token>, or the cookie the HTML page sets after a valid ?token=.
+// Comparison is constant-time over SHA-256 digests (length-independent).
+func statusPageTokenOK(r *http.Request, want string) bool {
+	want = strings.TrimSpace(want)
+	if want == "" {
+		return true
+	}
+	wantSum := sha256.Sum256([]byte(want))
+	match := func(got string) bool {
+		got = strings.TrimSpace(got)
+		if got == "" {
+			return false
+		}
+		sum := sha256.Sum256([]byte(got))
+		return subtle.ConstantTimeCompare(sum[:], wantSum[:]) == 1
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") && match(strings.TrimPrefix(h, "Bearer ")) {
+		return true
+	}
+	if match(r.URL.Query().Get("token")) {
+		return true
+	}
+	if c, err := r.Cookie(statusPageCookie); err == nil && c.Value != "" {
+		wantCookie := statusPageCookieValue(want)
+		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(wantCookie)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// statusPageCookie remembers a valid ?token= for the HTML page, so the token does
+// not have to stay in the address bar (or in shared links) after the first visit.
+// It holds a digest of the token (cookie-safe, and not the token itself); rotating
+// the token invalidates it.
+const statusPageCookie = "aiops_status_token"
+
+func statusPageCookieValue(token string) string {
+	sum := sha256.Sum256([]byte("aiops-status-page:" + strings.TrimSpace(token)))
+	return hex.EncodeToString(sum[:])
 }
 
 func (s *Server) buildStatusPagePayload() statusPagePayload {
@@ -142,17 +223,11 @@ func (s *Server) handlePublicStatusJSON(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "status page disabled"})
 		return
 	}
-	if tok := strings.TrimSpace(cfg.PublicToken); tok != "" {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if got == "" {
-			got = r.URL.Query().Get("token")
-		}
-		if got != tok {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
-			return
-		}
+	if !statusPageTokenOK(r, cfg.PublicToken) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
+		return
 	}
-	writeJSON(w, http.StatusOK, s.buildStatusPagePayload())
+	writeJSON(w, http.StatusOK, s.statusPagePayloadCached())
 }
 
 func (s *Server) handlePublicStatusHTML(w http.ResponseWriter, r *http.Request) {
@@ -161,7 +236,21 @@ func (s *Server) handlePublicStatusHTML(w http.ResponseWriter, r *http.Request) 
 		http.NotFound(w, r)
 		return
 	}
-	p := s.buildStatusPagePayload()
+	if !statusPageTokenOK(r, cfg.PublicToken) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("status page: access token required (?token=...)\n"))
+		return
+	}
+	if tok := strings.TrimSpace(cfg.PublicToken); tok != "" && strings.TrimSpace(r.URL.Query().Get("token")) != "" {
+		http.SetCookie(w, &http.Cookie{
+			Name: statusPageCookie, Value: statusPageCookieValue(tok), Path: "/status",
+			MaxAge: 30 * 24 * 3600, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+			Secure: s.isHTTPS(r),
+		})
+	}
+	p := s.statusPagePayloadCached()
 	color := map[string]string{
 		"operational": "#16a34a", "degraded": "#ca8a04", "major_outage": "#dc2626", "maintenance": "#2563eb",
 	}
@@ -201,12 +290,10 @@ func (s *Server) handlePublicStatusHTML(w http.ResponseWriter, r *http.Request) 
 	_, _ = w.Write([]byte(b.String()))
 }
 
+// htmlEsc escapes text for the HTML status page. (It used JSON string escaping,
+// which is XSS-safe but displayed "CPU > 90%" as "CPU > 90%" and quotes as \".)
 func htmlEsc(s string) string {
-	b, _ := json.Marshal(s)
-	if len(b) >= 2 {
-		return string(b[1 : len(b)-1])
-	}
-	return s
+	return html.EscapeString(s)
 }
 
 func (s *Server) handleGetStatusPageConfig(w http.ResponseWriter, r *http.Request) {

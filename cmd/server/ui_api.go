@@ -332,19 +332,8 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 			online++
 		}
 	}
-	crit, warn := 0, 0
-	summ := append(append(Evaluate(hosts, th), s.checks.DownAlerts()...), EvaluateForward(s.forward.Snapshot(), th)...)
-	summ = append(summ, EvaluateHyperV(s.hv)...)
-	summ = append(summ, EvaluateSNMP(s.snmp, th)...)
-	summ = append(summ, EvaluateNetFlow(s.nf, th)...)
-	summ = s.filterAlertsForUser(r, summ)
-	for _, a := range summ {
-		if a.Level == "critical" {
-			crit++
-		} else {
-			warn++
-		}
-	}
+	// Same population as the WebSocket "summary" frame (summaryAlertSet).
+	crit, warn := countAlertLevels(s.filterAlertsForUser(r, s.summaryAlertSet(hosts, th)))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"total_hosts":      len(hosts),
 		"online_hosts":     online,

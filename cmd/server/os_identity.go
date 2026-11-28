@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"unicode"
 )
 
 // hostDistroProfile is derived from Host.OS (GOOS) + Host.Platform (pretty name)
@@ -13,6 +14,10 @@ type hostDistroProfile struct {
 	Family   string // rhel|debian|kylin|uos|linux|windows|darwin|…
 	Version  string // major / year: 9|10|11|22|24|2019|2022|2025|…
 	Platform string // original pretty string
+	// FullVersion is the dotted version the selector matcher compares against:
+	// "9.4", "22.03", "2.0", "22.04.3"; equals Version where only a major exists
+	// (Windows year / 10 / 11, Kylin V10).
+	FullVersion string
 }
 
 func hostDistro(h *Host) hostDistroProfile {
@@ -56,7 +61,97 @@ func hostDistro(h *Host) hostDistroProfile {
 			p.Version = normalizeHostDistroMajor(p.Platform)
 		}
 	}
+	p.FullVersion = p.Version
+	if p.GOOS != "windows" && p.Version != "" {
+		// Kylin "V10" style platforms carry only a major (normalizeHostDistroMajor
+		// special-cases them); everything else may have a dotted version.
+		lower := strings.ToLower(p.Platform)
+		if !(strings.Contains(lower, "kylin") || strings.HasPrefix(strings.TrimLeft(lower, " \t"), "v")) {
+			if full := parseDottedVersion(p.Platform); full != "" && versionComponentEqual(strings.SplitN(full, ".", 2)[0], p.Version) {
+				p.FullVersion = full
+			}
+		}
+	}
 	return p
+}
+
+// parseDottedVersion returns the first token of raw that starts with a digit,
+// cut to its leading "\d+(\.\d+)*" part: "Rocky Linux 9.4 (Blue Onyx)" → "9.4",
+// "Ubuntu 22.04.3 LTS" → "22.04.3", "EulerOS 2.0 (SP10)" → "2.0".
+func parseDottedVersion(raw string) string {
+	for _, tok := range strings.Fields(strings.ToLower(raw)) {
+		tok = strings.TrimLeft(tok, "v(")
+		if tok == "" || tok[0] < '0' || tok[0] > '9' {
+			continue
+		}
+		end := 0
+		for end < len(tok) && (tok[end] >= '0' && tok[end] <= '9' || tok[end] == '.') {
+			end++
+		}
+		if v := strings.Trim(tok[:end], "."); v != "" {
+			// Collapse accidental empty components ("9..4").
+			parts := strings.Split(v, ".")
+			kept := parts[:0]
+			for _, p := range parts {
+				if p != "" {
+					kept = append(kept, p)
+				}
+			}
+			return strings.Join(kept, ".")
+		}
+	}
+	return ""
+}
+
+// versionComponentEqual compares one version component, numerically when both
+// sides are digits ("03" == "3"), case-insensitively otherwise.
+func versionComponentEqual(a, b string) bool {
+	if isDigits(a) && isDigits(b) {
+		a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+		return a == b
+	}
+	return strings.EqualFold(a, b)
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isDottedNumeric reports whether s is "\d+(\.\d+)*".
+func isDottedNumeric(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, p := range strings.Split(s, ".") {
+		if !isDigits(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// versionPrefixMatches reports whether the selector's components are a prefix of
+// the host's: "9" matches 9.x, "9.2" matches 9.2 / 9.2.x but not 9.4 or 9.
+func versionPrefixMatches(want, have string) bool {
+	w := strings.Split(want, ".")
+	h := strings.Split(have, ".")
+	if len(w) > len(h) {
+		return false
+	}
+	for i := range w {
+		if !versionComponentEqual(w[i], h[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func classifyHostDistro(blob string) (id, family string) {
@@ -159,25 +254,39 @@ func normalizeWindowsVersion(platform string) string {
 	return normalizeHostDistroMajor(platform)
 }
 
-// distroVersionMatches reports whether want (selector side) matches have (host).
-// "22" matches "22" / "22.03"; "2.5" matches "2.5"; empty want always matches.
+// distroVersionMatches reports whether want (selector side) matches have (the
+// host's full dotted version). Numeric selectors match component-wise as a prefix:
+// "22" matches "22" / "22.03"; "9.2" matches "9.2" / "9.2.1" but NOT "9.4" or a
+// bare "9" (the old `want has prefix have+"."` rule made system:rocky:9.2 run on
+// every Rocky 9.x). A leading "v" is ignored ("v10"). Empty want always matches.
 func distroVersionMatches(want, have string) bool {
-	want = strings.TrimSpace(strings.ToLower(want))
-	have = strings.TrimSpace(strings.ToLower(have))
+	want = strings.TrimPrefix(strings.TrimSpace(strings.ToLower(want)), "v")
+	have = strings.TrimPrefix(strings.TrimSpace(strings.ToLower(have)), "v")
 	if want == "" {
 		return true
 	}
 	if have == "" {
 		return false
 	}
-	if want == have {
-		return true
+	if isDottedNumeric(want) && isDottedNumeric(have) {
+		return versionPrefixMatches(want, have)
 	}
-	if normalizeHostDistroMajor(have) == want || have == want {
-		return true
+	return want == have
+}
+
+// platformHasWord reports whether word is one whole alphanumeric token of the
+// platform string ("bookworm" in "Debian GNU/Linux 12 (bookworm)").
+func platformHasWord(platform, word string) bool {
+	word = strings.ToLower(strings.TrimSpace(word))
+	if word == "" {
+		return false
 	}
-	if strings.HasPrefix(have, want+".") || strings.HasPrefix(want, have+".") {
-		return true
+	for _, tok := range strings.FieldsFunc(strings.ToLower(platform), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		if tok == word {
+			return true
+		}
 	}
 	return false
 }
@@ -247,11 +356,15 @@ func matchHostSystemSelector(h *Host, sys string) bool {
 	if wantVer == "" {
 		return true
 	}
-	if distroVersionMatches(wantVer, p.Version) {
-		return true
+	if isDottedNumeric(strings.TrimPrefix(wantVer, "v")) {
+		// Numeric selectors compare against the parsed dotted version only. The old
+		// fallback strings.Contains(platform, wantVer) let system:rocky:4 match
+		// "Rocky Linux 9.4" and system:ubuntu:4 match "Ubuntu 22.04".
+		return distroVersionMatches(wantVer, p.FullVersion)
 	}
-	// Allow matching against full platform string (e.g. openEuler 22.03, EulerOS 2.5).
-	return strings.Contains(strings.ToLower(p.Platform), wantVer)
+	// Codename / label selectors (system:debian:bookworm) match a whole word of the
+	// platform string.
+	return distroVersionMatches(wantVer, p.FullVersion) || platformHasWord(p.Platform, wantVer)
 }
 
 // knownPlaybookSystemBase lists accepted system: selector bases (version suffix optional).

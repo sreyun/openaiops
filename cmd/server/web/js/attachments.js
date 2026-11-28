@@ -4,6 +4,8 @@
 const ATTACH_FILE_ACCEPT = "image/*,.txt,.log,.conf,.cfg,.ini,.yaml,.yml,.json,.md,.sh,.py,.go,.js,.ts,.sql,.xml,.csv,.toml,.properties,.env,.docx,.xlsx,.pdf";
 const ATTACH_TEXT_EXTS = /\.(txt|log|conf|cfg|ini|yaml|yml|json|md|sh|py|go|js|ts|sql|xml|csv|toml|properties|env)$/i;
 const ATTACH_PARSE_EXTS = /\.(docx|xlsx|pdf)$/i;
+// 与服务端 maxAttachImageBytes（base64 2MB）对应的原图字节上限：base64 长度 = 4·⌈n/3⌉。
+const ATTACH_MAX_IMAGE_RAW_BYTES = Math.floor(2 * 1024 * 1024 / 4) * 3;
 
 function attachChipsHTML(atts, opts){
   opts = opts || {};
@@ -63,6 +65,11 @@ async function ingestFilesIntoAttachments(fileList, targetArr, opts){
     if (f.type && f.type.startsWith("image/")){
       if (targetArr.filter(a=>a.kind==="image").length >= maxImg){
         if (typeof toast==="function") toast(I18N.t("sre.max_4_images","最多 4 张图片"),"err");
+        continue;
+      }
+      // 服务端单张图片 base64 上限 2MB（≈ 原图 1.5MB），超限的会被拒绝——在这里先拦下并提示。
+      if (f.size > ATTACH_MAX_IMAGE_RAW_BYTES){
+        if (typeof toast==="function") toast(`${I18N.t("sre.image_too_large","图片过大（单张不超过 1.5MB），请压缩后重试")}：${f.name}`,"err");
         continue;
       }
       await new Promise((resolve,reject)=>{

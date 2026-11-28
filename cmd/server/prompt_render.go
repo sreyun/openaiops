@@ -33,19 +33,26 @@ func (ps *promptStore) SetOverrideDir(dir string) {
 
 // loadTemplate 返回 (模板内容, 版本指纹, error)。优先部署目录，其次内嵌。
 func (ps *promptStore) loadTemplate(name string) (string, string, error) {
+	tpl, ver, _, err := ps.loadTemplateSource(name)
+	return tpl, ver, err
+}
+
+// loadTemplateSource 同 loadTemplate，并返回实际来源："override"（读自部署目录）或
+// "embedded"。排障接口据此如实标注——配置了覆盖目录但其中没有同名文件时仍是内嵌版。
+func (ps *promptStore) loadTemplateSource(name string) (tpl, ver, source string, err error) {
 	ps.mu.RLock()
 	defer ps.mu.RUnlock()
 	if ps.dir != "" {
 		p := filepath.Join(ps.dir, name+".md")
-		if b, err := os.ReadFile(p); err == nil {
-			return string(b), hashVersion(string(b)), nil
+		if b, rerr := os.ReadFile(p); rerr == nil {
+			return string(b), hashVersion(string(b)), "override", nil
 		}
 	}
 	b, err := embeddedPromptsFS.ReadFile("prompts/" + name + ".md")
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return string(b), hashVersion(string(b)), nil
+	return string(b), hashVersion(string(b)), "embedded", nil
 }
 
 // render 渲染一个命名模板：替换 {{key}} 占位符，返回渲染文本与版本指纹。

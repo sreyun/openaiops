@@ -8,13 +8,43 @@ import (
 // collectAlerts gathers all alerts (active + resolved history) with RBAC filtering.
 // This is extracted from handleAlerts for reuse by handleAlertsSummary.
 func (s *Server) collectAlerts(r *http.Request) []Alert {
-	hosts := s.filterHostsForUser(r, s.store.ListHosts())
-	alerts := Evaluate(hosts, s.cfg.Thresholds())
+	if r == nil {
+		return s.collectAlertsWith(nil, false)
+	}
+	return s.collectAlertsWith(s.listHostAccess(r), r.URL.Query().Get("history") == "true")
+}
+
+// collectAlertsWith is the body of GET /api/v1/alerts for a host predicate
+// (nil = unrestricted caller). The WebSocket push builds its "alerts" frame from the
+// same function, so both channels show the same list: ack/silence status, firing
+// since, synthetic-check down alerts and recently resolved history included. They
+// used to differ, and every 3-second push re-rendered acknowledged alerts as
+// un-acked and dropped resolved / check-down rows until the next REST poll.
+//
+// Every host-derived alert carries its HostID, so evaluating all hosts and then
+// filtering by can is the same as evaluating only the caller's hosts.
+func (s *Server) collectAlertsWith(can func(string) bool, showHistory bool) []Alert {
+	return s.collectAlertsFrom(s.store.ListHosts(), can, showHistory)
+}
+
+// collectAlertsFrom is collectAlertsWith over an already-listed host slice (all
+// hosts; can narrows the result).
+func (s *Server) collectAlertsFrom(hosts []*Host, can func(string) bool, showHistory bool) []Alert {
+	th := s.cfg.Thresholds()
+	alerts := Evaluate(hosts, th)
+	// Forward (port-forwarding subsystem) alerts are counted by /summary and fired by
+	// the notifier; listing them here keeps the list consistent with those counts.
+	if s.forward != nil {
+		alerts = append(alerts, EvaluateForward(s.forward.Snapshot(), th)...)
+	}
 	alerts = append(alerts, EvaluateHyperV(s.hv)...)
-	alerts = append(alerts, EvaluateSNMP(s.snmp, s.cfg.Thresholds())...)
-	alerts = append(alerts, EvaluateNetFlow(s.nf, s.cfg.Thresholds())...)
+	alerts = append(alerts, EvaluateSNMP(s.snmp, th)...)
+	alerts = append(alerts, EvaluateNetFlow(s.nf, th)...)
 	alerts = s.cfg.decorateAlertGroups(alerts) // same group chip as the list / notifications
-	since := s.notifier.ActiveSince()
+	var since map[string]int64
+	if s.notifier != nil {
+		since = s.notifier.ActiveSince()
+	}
 	states := s.store.AlertStates()
 	for i := range alerts {
 		if t, ok := since[alertKey(alerts[i])]; ok {
@@ -22,7 +52,9 @@ func (s *Server) collectAlerts(r *http.Request) []Alert {
 		}
 		alerts[i].Status = states[alertKey(alerts[i])]
 	}
-	alerts = append(alerts, s.checks.DownAlerts()...)
+	if s.checks != nil {
+		alerts = append(alerts, s.checks.DownAlerts()...)
+	}
 	for i := range alerts {
 		if alerts[i].Status == "" {
 			if st, ok := states[alertKey(alerts[i])]; ok {
@@ -30,17 +62,9 @@ func (s *Server) collectAlerts(r *http.Request) []Alert {
 			}
 		}
 	}
-	if alerts == nil {
-		alerts = []Alert{}
-	}
 	// Append resolved alerts from persistent history
-	showHistory := false
-	if r != nil {
-		showHistory = r.URL.Query().Get("history") == "true"
-	}
 	sevenDaysAgo := time.Now().Unix() - 7*86400
-	history := s.filterAlertRecordsForUser(r, s.store.AlertHistory(200, false))
-	for _, rec := range history {
+	for _, rec := range s.store.AlertHistory(200, false) {
 		if rec.ResolvedAt == 0 {
 			continue
 		}
@@ -61,8 +85,56 @@ func (s *Server) collectAlerts(r *http.Request) []Alert {
 			Status:    "resolved",
 		})
 	}
-	alerts = s.filterAlertsForUser(r, alerts)
+	alerts = filterAlertsByHost(alerts, can)
+	if alerts == nil {
+		alerts = []Alert{}
+	}
 	return alerts
+}
+
+// filterAlertsByHost keeps host-less (platform) alerts and those whose host can
+// accepts; a nil predicate keeps everything. Same rule as filterAlertsForUser.
+func filterAlertsByHost(alerts []Alert, can func(string) bool) []Alert {
+	if can == nil {
+		return alerts
+	}
+	out := make([]Alert, 0, len(alerts))
+	for _, a := range alerts {
+		if a.HostID == "" || can(a.HostID) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// summaryAlertSet is the alert population GET /api/v1/summary counts (and the
+// push "summary" frame mirrors): live evaluation of hosts plus synthetic checks,
+// port forwarding, Hyper-V, SNMP and NetFlow — no ack status, no history.
+func (s *Server) summaryAlertSet(hosts []*Host, th Thresholds) []Alert {
+	out := Evaluate(hosts, th)
+	if s.checks != nil {
+		out = append(out, s.checks.DownAlerts()...)
+	}
+	if s.forward != nil {
+		out = append(out, EvaluateForward(s.forward.Snapshot(), th)...)
+	}
+	out = append(out, EvaluateHyperV(s.hv)...)
+	out = append(out, EvaluateSNMP(s.snmp, th)...)
+	out = append(out, EvaluateNetFlow(s.nf, th)...)
+	return out
+}
+
+// countAlertLevels splits alerts into critical vs everything else (warning), the
+// way the overview cards count them.
+func countAlertLevels(alerts []Alert) (crit, warn int) {
+	for _, a := range alerts {
+		if a.Level == "critical" {
+			crit++
+		} else {
+			warn++
+		}
+	}
+	return crit, warn
 }
 
 // licenseStatus returns the current license status.

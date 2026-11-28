@@ -280,14 +280,32 @@ func (m *changeManager) findLocked(id int64) *ChangeRecord {
 }
 
 func (m *changeManager) Upsert(in ChangeRecord, actor string) (ChangeRecord, error) {
-	return m.upsert(in, actor, nil)
+	return m.upsert(in, actor, nil, false)
+}
+
+// keepHostLinks drops host-typed links whose target is not in want.
+func keepHostLinks(links []OpsLink, want map[string]bool) []OpsLink {
+	out := make([]OpsLink, 0, len(links))
+	for _, l := range links {
+		if strings.EqualFold(strings.TrimSpace(l.Type), "host") && !want[strings.TrimSpace(l.ID)] {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 // upsert is the shared create/update body. guard, when set, runs under m.mu with
 // the stored record (nil on create) after normalization and may adjust `in` or
 // reject the write — so read-check-write of workflow fields is atomic with respect
 // to concurrent TransitionSoD calls.
-func (m *changeManager) upsert(in ChangeRecord, actor string, guard func(prev *ChangeRecord, in *ChangeRecord) error) (ChangeRecord, error) {
+//
+// hostsSet means in.HostIDs is the complete host binding (the request carried
+// host_ids): host links to anything outside it are dropped instead of being merged
+// back from the stored record. Without it a host could never be unbound — the stored
+// "host:<id>" links were re-merged on every save and syncChangeLinkIndexes turned them
+// back into HostIDs, so a removed host kept driving freeze checks and the remote gate.
+func (m *changeManager) upsert(in ChangeRecord, actor string, guard func(prev *ChangeRecord, in *ChangeRecord) error, hostsSet bool) (ChangeRecord, error) {
 	in.Title = strings.TrimSpace(in.Title)
 	if in.Title == "" {
 		return ChangeRecord{}, fmt.Errorf("变更标题不能为空")
@@ -304,6 +322,19 @@ func (m *changeManager) upsert(in ChangeRecord, actor string, guard func(prev *C
 		in.Risk = "medium"
 	}
 	in.Links = mergeOpsLinks(nil, in.Links...)
+	var wantHosts map[string]bool
+	if hostsSet {
+		wantHosts = make(map[string]bool, len(in.HostIDs))
+		hosts := make([]string, 0, len(in.HostIDs))
+		for _, h := range in.HostIDs {
+			if h = strings.TrimSpace(h); h != "" && !wantHosts[h] {
+				wantHosts[h] = true
+				hosts = append(hosts, h)
+			}
+		}
+		in.HostIDs = hosts
+		in.Links = keepHostLinks(in.Links, wantHosts)
+	}
 	syncChangeLinkIndexes(&in)
 	now := time.Now().Unix()
 	m.mu.Lock()
@@ -357,6 +388,9 @@ func (m *changeManager) upsert(in ChangeRecord, actor string, guard func(prev *C
 			} else {
 				in.Links = mergeOpsLinks(prev.Links, in.Links...)
 			}
+			if hostsSet {
+				in.Links = keepHostLinks(in.Links, wantHosts)
+			}
 			if len(in.SQLChangeIDs) == 0 {
 				in.SQLChangeIDs = prev.SQLChangeIDs
 			}
@@ -379,6 +413,30 @@ func (m *changeManager) upsert(in ChangeRecord, actor string, guard func(prev *C
 // set a workflow status directly.
 var errChangeStatusViaWorkflow = fmt.Errorf("变更状态须通过工作流动作流转（submit/approve/schedule/start/complete/rollback/cancel），不能直接编辑")
 
+// errChangeLiveHostAdd is returned when a client tries to bind an extra host to a
+// change that is already approved / scheduled / in progress.
+var errChangeLiveHostAdd = fmt.Errorf("已审批（已排期/执行中）的变更不能追加主机：审批只覆盖原有主机，请另建变更并重新审批")
+
+// liveChangeHostAdded reports whether next binds a host that prev did not while prev
+// is approved / scheduled / in progress. remoteGateCheck treats such a change as the
+// unlock for freeze-window and high-risk remote operations on every bound host, so
+// adding a host after approval would extend the approval to a host nobody approved.
+func liveChangeHostAdded(prev, next ChangeRecord) bool {
+	if !changeStatusLive(prev.Status) {
+		return false
+	}
+	have := map[string]bool{}
+	for _, h := range changeRecordHostIDs(prev) {
+		have[h] = true
+	}
+	for _, h := range changeRecordHostIDs(next) {
+		if !have[h] {
+			return true
+		}
+	}
+	return false
+}
+
 // UpsertByUser is the create/edit entry point for client input (POST /api/v1/changes).
 //
 // Workflow fields are server-owned: status only moves through TransitionSoD (which
@@ -396,6 +454,14 @@ var errChangeStatusViaWorkflow = fmt.Errorf("变更状态须通过工作流动�
 //
 // Upsert remains the trusted internal path (seeding, SQL change bridge, tests).
 func (m *changeManager) UpsertByUser(in ChangeRecord, actor string) (ChangeRecord, error) {
+	return m.UpsertByUserHosts(in, actor, false)
+}
+
+// UpsertByUserHosts is UpsertByUser with hostsSet: true when the request carried
+// host_ids, which then replace the stored host binding (hosts can be removed) instead
+// of being merged into it. Adding a host to an approved / scheduled / in-progress
+// change is rejected either way (see liveChangeHostAdded).
+func (m *changeManager) UpsertByUserHosts(in ChangeRecord, actor string, hostsSet bool) (ChangeRecord, error) {
 	reqStatus := strings.TrimSpace(in.Status)
 	return m.upsert(in, actor, func(prev *ChangeRecord, in *ChangeRecord) error {
 		if prev == nil {
@@ -413,12 +479,17 @@ func (m *changeManager) UpsertByUser(in ChangeRecord, actor string) (ChangeRecor
 		if reqStatus != "" && normalizeChangeStatus(reqStatus) != prevStatus {
 			return errChangeStatusViaWorkflow
 		}
+		// `in` already carries every host it will end up with except the stored
+		// ones re-merged below, so comparing it against prev catches any addition.
+		if liveChangeHostAdded(*prev, *in) {
+			return errChangeLiveHostAdd
+		}
 		in.Status = prevStatus
 		in.Author = prev.Author
 		in.Approver = prev.Approver
 		in.ApprovedAt, in.ExecutedAt, in.EndedAt = prev.ApprovedAt, prev.ExecutedAt, prev.EndedAt
 		return nil
-	})
+	}, hostsSet)
 }
 
 // Transition applies a workflow action: submit|approve|reject|start|complete|rollback|cancel|schedule.
@@ -505,14 +576,32 @@ func (m *changeManager) TransitionSoD(id int64, action, actor string, freezeActi
 }
 
 func (m *changeManager) Link(id int64, add []OpsLink, removeType, removeID, removeRole string) (ChangeRecord, error) {
+	return m.link(id, add, removeType, removeID, removeRole, false)
+}
+
+// LinkByUser is Link for client input (POST /changes/{id}/link): binding an extra
+// host to an approved / scheduled / in-progress change is rejected, like on edit.
+func (m *changeManager) LinkByUser(id int64, add []OpsLink, removeType, removeID, removeRole string) (ChangeRecord, error) {
+	return m.link(id, add, removeType, removeID, removeRole, true)
+}
+
+func (m *changeManager) link(id int64, add []OpsLink, removeType, removeID, removeRole string, byUser bool) (ChangeRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.findLocked(id)
 	if r == nil {
 		return ChangeRecord{}, fmt.Errorf("变更不存在")
 	}
+	if byUser && len(add) > 0 {
+		next := *r
+		next.Links = mergeOpsLinks(append([]OpsLink(nil), r.Links...), add...)
+		if liveChangeHostAdded(*r, next) {
+			return ChangeRecord{}, errChangeLiveHostAdd
+		}
+	}
 	if removeType != "" && removeID != "" {
 		r.Links = removeOpsLink(r.Links, removeType, removeID, removeRole)
+		dropUnlinkedChangeIndex(r, removeType, removeID)
 	}
 	if len(add) > 0 {
 		r.Links = mergeOpsLinks(r.Links, add...)
@@ -520,6 +609,49 @@ func (m *changeManager) Link(id int64, add []OpsLink, removeType, removeID, remo
 	syncChangeLinkIndexes(r)
 	r.UpdatedAt = time.Now().Unix()
 	return *r, nil
+}
+
+// dropUnlinkedChangeIndex removes id from the index slice mirroring links of typ
+// once no link of that type/id is left. syncChangeLinkIndexes rebuilds links FROM
+// those slices (HostIDs → host:<id> "affects", TicketIDs → ticket:<id> …), so removing
+// only the link was undone by the very next sync and the unlink never stuck.
+func dropUnlinkedChangeIndex(r *ChangeRecord, typ, id string) {
+	typ = strings.ToLower(strings.TrimSpace(typ))
+	id = strings.TrimSpace(id)
+	for _, l := range r.Links {
+		if strings.EqualFold(l.Type, typ) && strings.TrimSpace(l.ID) == id {
+			return // another role still links it
+		}
+	}
+	dropStr := func(in []string) []string {
+		out := in[:0:0]
+		for _, v := range in {
+			if strings.TrimSpace(v) != id {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	dropInt := func(in []int64) []int64 {
+		n := parseOpsLinkInt(id)
+		out := in[:0:0]
+		for _, v := range in {
+			if v != n {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	switch typ {
+	case "host":
+		r.HostIDs = dropStr(r.HostIDs)
+	case "sql_change":
+		r.SQLChangeIDs = dropStr(r.SQLChangeIDs)
+	case "ticket":
+		r.TicketIDs = dropInt(r.TicketIDs)
+	case "incident":
+		r.LinkedIncidentIDs = dropInt(r.LinkedIncidentIDs)
+	}
 }
 
 func (m *changeManager) LinkIncident(changeID, incidentID int64) (ChangeRecord, error) {

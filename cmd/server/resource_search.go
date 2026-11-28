@@ -73,14 +73,10 @@ func (s *Server) searchResources(r *http.Request, query string, limit int) []Res
 		limit = 100
 	}
 
-	scopedUser, hasUser := s.currentUser(r)
-	scoped := hasUser && scopedUser.hostScopeRestricted() && roleRank(scopedUser.Role) < roleRank(RoleAdmin)
-	allowHost := func(hostID string) bool {
-		if !scoped {
-			return true
-		}
-		return s.userCanAccessHost(scopedUser, hostID)
-	}
+	// The scope predicate is built ONCE per request (nil = unrestricted) and memoised
+	// per host: VMs / containers / hardware repeat their host, and building it per
+	// candidate re-expanded the caller's folder subtree for every row on every keystroke.
+	can := s.listHostAccess(r)
 
 	matches := make([]scoredResourceResult, 0, limit)
 	seen := map[string]bool{}
@@ -88,15 +84,18 @@ func (s *Server) searchResources(r *http.Request, query string, limit int) []Res
 		if seen[result.Ref] {
 			return
 		}
-		// 主机维度的资源（主机 / 虚拟机 / 容器 / 硬件）都带 HostID，越权的直接不进候选集；
-		// 集群、业务服务、数据源是平台级配置，不按主机授权切分。
-		if result.HostID != "" && !allowHost(result.HostID) {
+		// Score first: it is pure string work, and most candidates do not match.
+		score := resourceMatchScore(query, fields...)
+		if score <= 0 {
 			return
 		}
-		if score := resourceMatchScore(query, fields...); score > 0 {
-			seen[result.Ref] = true
-			matches = append(matches, scoredResourceResult{ResourceSearchResult: result, score: score})
+		// 主机维度的资源（主机 / 虚拟机 / 容器 / 硬件）都带 HostID，越权的直接不进候选集；
+		// 集群、业务服务、数据源是平台级配置，不按主机授权切分。
+		if result.HostID != "" && can != nil && !can(result.HostID) {
+			return
 		}
+		seen[result.Ref] = true
+		matches = append(matches, scoredResourceResult{ResourceSearchResult: result, score: score})
 	}
 
 	hostNames := map[string]string{}
@@ -215,6 +214,11 @@ func (s *Server) searchResources(r *http.Request, query string, limit int) []Res
 			}, cluster.Name, cluster.ID, cluster.APIServer, cluster.DefaultNS)
 		}
 		for _, svc := range s.cfg.BusinessServices() {
+			// Same visibility as GET /services: a service bound to an out-of-scope
+			// host (it is matched by host ID too) is not shown to a scoped caller.
+			if !serviceVisibleTo(can, svc) {
+				continue
+			}
 			add(ResourceSearchResult{
 				Type: "service", Name: svc.Name, Ref: "service:" + svc.ID,
 				View: "sre", Subtitle: firstNonEmptyOrDash(svc.Env, svc.Owner),
