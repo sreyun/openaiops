@@ -121,9 +121,13 @@ function caBind() {
   }
 }
 
+// caLoadSeq sequences loads: only the latest request may render. A slower answer
+// for the previously selected host / keyword used to overwrite the current view.
+let caLoadSeq = 0;
 window.loadContentAudit = function() {
   const host = caHost || ($("caHostSelect") || {}).value;
   if (!host) return;
+  const seq = ++caLoadSeq;
   const body = $("caBody");
   if (body) body.innerHTML = `<div class="loading-dots">${I18N.t("common.loading", "加载中...")}</div>`;
   const rawFilter = caKw.trim();
@@ -133,11 +137,12 @@ window.loadContentAudit = function() {
   fetch(`/api/v1/content-audit?host=${encodeURIComponent(host)}&filter=${encodeURIComponent(filter)}&limit=500`, { credentials: "same-origin" })
     .then(async r => {
       const d = await r.json().catch(() => ({}));
+      if (seq !== caLoadSeq) return; // superseded
       if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
       caLastEvents = d.events || [];
       renderCA(body, caLastEvents);
     })
-    .catch(e => { if (body) body.innerHTML = `<div class="empty-state">${esc(String(e.message || I18N.t("netflow.load_error", "加载失败")))}</div>`; });
+    .catch(e => { if (seq !== caLoadSeq) return; if (body) body.innerHTML = `<div class="empty-state">${esc(String(e.message || I18N.t("netflow.load_error", "加载失败")))}</div>`; });
 };
 
 function renderCA(container, events) {

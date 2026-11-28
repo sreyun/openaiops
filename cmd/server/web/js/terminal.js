@@ -200,6 +200,7 @@ let TERM_AUTH_PENDING = null;      // 待处理的终端打开请求 {id, name}
 // 通过二次验证后要继续的"回放"动作（终端回放 / 桌面录像回放都要求终端二次验证）。
 const TERM_PENDING_TERM_REPLAY = "term_replay";
 const TERM_PENDING_DESK_REPLAY = "desk_replay";
+const TERM_PENDING_TERM_OBSERVE = "term_observe";
 
 function openTerminal(id, name, opts) {
   opts = opts || {};
@@ -464,6 +465,7 @@ function proceedToTerminal() {
   if (action === "desktop") doOpenDesktop(id, name);
   else if (action === TERM_PENDING_DESK_REPLAY) playDeskReplay(id);
   else if (action === TERM_PENDING_TERM_REPLAY) openTerminalReplay(id, name);
+  else if (action === TERM_PENDING_TERM_OBSERVE) openTerminalObserve(id, name, true);
   else doOpenTerminal(id, name, pending);
 }
 
@@ -1166,7 +1168,21 @@ function expandTermFromDock(tabId) {
 function closeTermFromDock(tabId) {
   const idx = TERM_TABS.findIndex(t => t.id === tabId);
   if (idx < 0) return;
+  // Dock cards are keyed by host id, so one card stands for EVERY minimized tab
+  // of that host. Closing the card used to close only the first and leave the
+  // other shells running invisibly; close all of them.
+  const extra = TERM_TABS.filter((t, i) => i !== idx && t.id === tabId && !t.containerId);
+  extra.forEach(t => {
+    t._closed = true;
+    if (t.ws) { try { t.ws.close(); } catch (e) {} }
+    try { t.screenEl.remove(); t.tabEl.remove(); } catch (e) {}
+  });
+  if (extra.length) {
+    TERM_TABS = TERM_TABS.filter(t => !extra.includes(t));
+    return closeTermFromDock(tabId);
+  }
   const tab = TERM_TABS[idx];
+  tab._closed = true; // the socket's onclose must not reconnect
   // Close WS without triggering switchTermTab (modal is hidden — minimized state)
   if (tab.ws) { try { tab.ws.close(); } catch(e) {} }
   tab.screenEl.remove();
@@ -1469,7 +1485,23 @@ function closeReplay() { pauseReplay(); REPLAY = null; }
 /* ---------- 终端只读旁观 ---------- */
 let OBSERVE_WS = null;
 
-function openTerminalObserve(sessionId, hostname) {
+// verified=true when called back after terminal verification. The observe
+// WebSocket is refused with 403 terminal_verify_required before the upgrade,
+// which the browser only reports as "closed" — check the session's terminal
+// verification first and route through the verification dialog like replay.
+async function openTerminalObserve(sessionId, hostname, verified) {
+  if (!verified && !TERM_AUTH_VERIFIED) {
+    try {
+      const st = await fetch("/api/user/terminal-password/status", { credentials: "include" }).then(r => r.json()).catch(() => ({}));
+      if (st && st.verified) TERM_AUTH_VERIFIED = true;
+    } catch (_) {}
+    if (!TERM_AUTH_VERIFIED) {
+      if (TERM_AUTH_CHECKING) return;
+      TERM_AUTH_PENDING = { id: sessionId, name: hostname, action: TERM_PENDING_TERM_OBSERVE };
+      checkTerminalAccess();
+      return;
+    }
+  }
   const screen = $("termObserveScreen");
   const vt = makeVT(screen);
   screen._vt = vt;
@@ -2201,8 +2233,13 @@ function makeVT(screen) {
   }
   function csi(f) {
     const priv = vt.coll.indexOf("?") >= 0;
-    const ps = vt.parm.split(";").map(x => x === "" ? 0 : parseInt(x, 10) || 0);
+    // Repeat counts come from the remote side: clamp them. ESC[999999999L used
+    // to loop a billion row allocations and freeze the tab.
+    const ps = vt.parm.slice(0, 256).split(";").map(x => x === "" ? 0 : Math.min(parseInt(x, 10) || 0, 9999));
     const p0 = ps[0] || 0, row = () => vt.grid[vt.cy];
+    const nRegion = Math.min(Math.max(1, p0), Math.max(1, vt.bot - vt.top + 1));
+    const nBelow = Math.min(Math.max(1, p0), Math.max(1, vt.bot - vt.cy + 1));
+    const nRight = Math.min(Math.max(1, p0), Math.max(1, vt.cols - vt.cx));
     switch (f) {
       case "A": vt.cy = Math.max(vt.top, vt.cy - Math.max(1, p0)); break;
       case "B": vt.cy = Math.min(vt.bot, vt.cy + Math.max(1, p0)); break;
@@ -2219,13 +2256,13 @@ function makeVT(screen) {
       case "r": { const t = (ps[0] || 1) - 1, b = (ps[1] || vt.rows) - 1; if (t < b) { vt.top = clampY(t); vt.bot = clampY(b); vt.cx = 0; vt.cy = vt.top; } break; }
       case "s": saveCursor(); break;
       case "u": restoreCursor(); break;
-      case "L": if (vt.cy >= vt.top && vt.cy <= vt.bot) for (let i = 0; i < Math.max(1, p0); i++) { vt.grid.splice(vt.bot, 1); vt.grid.splice(vt.cy, 0, newRow()); } break;
-      case "M": if (vt.cy >= vt.top && vt.cy <= vt.bot) for (let i = 0; i < Math.max(1, p0); i++) { vt.grid.splice(vt.cy, 1); vt.grid.splice(vt.bot, 0, newRow()); } break;
-      case "P": { const r = row(); for (let i = 0; i < Math.max(1, p0); i++) { r.splice(vt.cx, 1); r.push(blank()); } break; }
-      case "@": { const r = row(); for (let i = 0; i < Math.max(1, p0); i++) { r.splice(vt.cx, 0, blank()); r.pop(); } break; }
+      case "L": if (vt.cy >= vt.top && vt.cy <= vt.bot) for (let i = 0; i < nBelow; i++) { vt.grid.splice(vt.bot, 1); vt.grid.splice(vt.cy, 0, newRow()); } break;
+      case "M": if (vt.cy >= vt.top && vt.cy <= vt.bot) for (let i = 0; i < nBelow; i++) { vt.grid.splice(vt.cy, 1); vt.grid.splice(vt.bot, 0, newRow()); } break;
+      case "P": { const r = row(); for (let i = 0; i < nRight; i++) { r.splice(vt.cx, 1); r.push(blank()); } break; }
+      case "@": { const r = row(); for (let i = 0; i < nRight; i++) { r.splice(vt.cx, 0, blank()); r.pop(); } break; }
       case "X": { const r = row(); for (let x = vt.cx; x < Math.min(vt.cols, vt.cx + Math.max(1, p0)); x++) clearCell(r[x]); break; }
-      case "S": scrollUp(Math.max(1, p0)); break;
-      case "T": scrollDown(Math.max(1, p0)); break;
+      case "S": scrollUp(nRegion); break;
+      case "T": scrollDown(nRegion); break;
       case "h": setMode(ps, priv, true); break;
       case "l": setMode(ps, priv, false); break;
     }

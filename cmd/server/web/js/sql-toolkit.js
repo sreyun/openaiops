@@ -349,10 +349,16 @@ function renderSQLHistory() {
     </button>`;
   }).join("");
   box.querySelectorAll("[data-sqlhist]").forEach(btn => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const item = SQL_HISTORY.find(x => x.id === btn.dataset.sqlhist);
       if (!item) return;
-      if (item.connection_id && $("sqlConnSel")) $("sqlConnSel").value = item.connection_id;
+      // Switching the connection must also switch dialect, driver UI and schema
+      // (setting .value fires no change event); otherwise the query ran against
+      // the old database / dialect.
+      if (item.connection_id && $("sqlConnSel") && $("sqlConnSel").value !== item.connection_id) {
+        const ok = await selectSQLWorkbenchConn(item.connection_id, item.schema || item.database || "");
+        if (!ok) return;
+      }
       setSQLText(item.sql || "");
       toast(sqlT("sql.history_reopened", "已重新打开"), "ok");
     };
@@ -1392,6 +1398,9 @@ async function runSQLQuery(connId, sqlOverride, opts) {
   opts = opts || {};
   const sql = (sqlOverride != null ? String(sqlOverride) : sqlText()).trim();
   if (!sql) { toast(sqlT("sql.empty", "请先输入 SQL"), "err"); return; }
+  // One query at a time: Ctrl+Enter during a streaming run started a second run
+  // that mixed rows into the first and lost its cancel handle.
+  if (SQL_RUN_ABORT) { toast(sqlT("sql.run_busy", "查询仍在进行，请先停止当前查询"), "err"); return; }
   const target = await sqlResolveRunTarget(connId, sql);
   if (!target) return;
 
@@ -1587,11 +1596,15 @@ function sqlHandleStreamLine(msg, ctx) {
   }
   if (msg.type === "end") {
     ctx.end = msg;
-    if (msg.error) toast(msg.error, "err");
+    // An end carrying an error (mid-fetch timeout / scan error) is NOT a
+    // complete result: flag it so export / copy stay hidden like a cut stream.
+    if (msg.error) { ctx.incomplete = true; ctx.incompleteReason = msg.error; toast(msg.error, "err"); }
     return;
   }
   if (msg.type === "error") {
     ctx.end = msg;
+    ctx.incomplete = true;
+    ctx.incompleteReason = msg.error || "";
     toast(msg.error || sqlT("sql.run_failed", "运行失败"), "err");
   }
 }

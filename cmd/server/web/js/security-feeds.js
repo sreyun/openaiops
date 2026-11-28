@@ -83,17 +83,21 @@ async function sfLoad() {
 function sfStateSig() {
   if (SF_LOAD_ERROR) return "err:" + SF_LOAD_ERROR;
   if (!SF_STATE) return "empty";
+  // Built from the fields the server actually sends (FeedJob: running / done /
+  // total / phase / current / error / log / ended_at; per-source state). The old
+  // signature read progress / updated_at / message, which never change, so the
+  // update progress never repainted.
   const j = SF_STATE.job || {};
-  const feeds = (SF_STATE.feeds || []).map(f =>
-    `${f.id || ""}:${f.updated_at || 0}:${f.status || ""}:${f.size || 0}`
+  const log = Array.isArray(j.log) ? j.log : [];
+  const srcs = (Array.isArray(SF_STATE.sources) ? SF_STATE.sources : (SF_STATE.feeds || [])).map(f =>
+    `${f.id || ""}:${f.updated_at || 0}:${f.error || ""}:${f.files || 0}:${f.bytes || f.size || 0}:${f.status || ""}`
   ).join("|");
   return [
     j.running ? 1 : 0,
-    j.progress == null ? "" : j.progress,
-    j.updated_at || 0,
-    j.message || "",
-    SF_STATE.updated_at || 0,
-    feeds
+    j.done || 0, j.total || 0, j.phase || "", j.current || "", j.error || "",
+    log.length, log.length ? log[log.length - 1] : "",
+    j.ended_at || 0,
+    srcs
   ].join(";");
 }
 

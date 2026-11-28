@@ -735,6 +735,17 @@ function wsHistoryRowsHTML() {
   }).join("");
 }
 
+// wsPatchKPIs refreshes the KPI tiles in place. Tiles are [0] targets, [1] scans,
+// [2] critical, [3] high, [4] running — the running count used to be written into
+// the "high" tile.
+function wsPatchKPIs() {
+  const metrics = document.querySelectorAll("#webSecurityPanel .sec-metrics .sec-metric b");
+  if (metrics.length < 5) return;
+  const sum = wsLatestSummary();
+  metrics[2].textContent = String(sum.crit);
+  metrics[3].textContent = String(sum.high);
+  metrics[4].textContent = String(sum.running);
+}
 function wsLatestSummary() {
   // Latest completed scan per target — avoid summing the same target N times.
   const latest = new Map();
@@ -1354,11 +1365,7 @@ function wsSoftRefresh(opts) {
   const body = $("wsHistoryBody");
   if (body) body.innerHTML = wsHistoryRowsHTML();
   // KPI running count
-  const metrics = document.querySelectorAll("#webSecurityPanel .sec-metrics .sec-metric b");
-  if (metrics.length >= 4) {
-    const sum = wsLatestSummary();
-    metrics[3].textContent = String(sum.running);
-  }
+  wsPatchKPIs();
   if (wsSelected) wsPaintDetail(wsSelected);
 }
 
@@ -1391,11 +1398,7 @@ function wsPatchRunningUI() {
       }
     });
   }
-  const metrics = document.querySelectorAll("#webSecurityPanel .sec-metrics .sec-metric b");
-  if (metrics.length >= 4) {
-    const sum = wsLatestSummary();
-    metrics[3].textContent = String(sum.running);
-  }
+  wsPatchKPIs();
   if (wsSelected && wsSelected.status === "running") {
     const box = $("wsDetail");
     if (box && !box.querySelector(".ws-progress")) wsPaintDetail(wsSelected);

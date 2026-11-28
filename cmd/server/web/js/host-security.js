@@ -1033,7 +1033,15 @@ function hsSoftRefresh(opts) {
   }
   hsCapturePick("scan");
   if (hsShowCfg) hsCapturePick("cfg");
+  // A background repaint must not throw away what the operator is typing in
+  // the schedule panel: keep the live panel node (inputs, focus, listeners)
+  // and drop the freshly rendered copy.
+  const liveCfg = hsShowCfg ? document.querySelector("#hostSecurityPanel .sec-cfg-panel") : null;
   paintHostSecurity();
+  if (liveCfg) {
+    const fresh = document.querySelector("#hostSecurityPanel .sec-cfg-panel");
+    if (fresh && fresh !== liveCfg) fresh.replaceWith(liveCfg);
+  }
   if (hsSelected) hsPaintDetail(hsSelected);
 }
 

@@ -81,25 +81,25 @@ async function doOpenDesktop(id, name) {
         });
         const d2 = await r2.json().catch(() => ({}));
         if (!r2.ok) {
-          setDesktopStatus(esc(d2.error || data.error || ""), true);
+          setDesktopStatus(d2.error || data.error || "", true);
           setDeskPlaceholder(I18N.t("desktop.error"), d2.error || data.error || "");
           return;
         }
         connectDesktopWS(id, name);
         return;
       }
-      setDesktopStatus(esc(data.error || ""), true);
+      setDesktopStatus(data.error || "", true);
       setDeskPlaceholder(I18N.t("desktop.error"), data.error || "");
       return;
     }
     if (!r.ok) {
-      setDesktopStatus(esc(data.error || I18N.t("toast.update_failed2")), true);
+      setDesktopStatus(data.error || I18N.t("toast.update_failed2"), true);
       setDeskPlaceholder(I18N.t("desktop.error"), data.error || "");
       return;
     }
     connectDesktopWS(id, name);
   } catch (e) {
-    setDesktopStatus(esc(String(e)), true);
+    setDesktopStatus(String(e), true);
     setDeskPlaceholder(I18N.t("desktop.error"), String(e));
   }
 }
@@ -539,7 +539,8 @@ function fillDeskResolutions(modes) {
   sel.innerHTML =
     `<option value="">${esc(I18N.t("desktop.res_keep", "保持远端不变"))}</option>` +
     `<option value="fit">${esc(I18N.t("desktop.res_fit", "匹配我的窗口"))}</option>` +
-    modes.map(m => `<option value="${m.w}x${m.h}"${cur === `${m.w}x${m.h}` ? " selected" : ""}>${m.w}×${m.h}</option>`).join("");
+    // Agent-relayed values: numbers only (they reach innerHTML).
+    modes.map(m => ({ w: Number(m.w) | 0, h: Number(m.h) | 0 })).map(m => `<option value="${m.w}x${m.h}"${cur === `${m.w}x${m.h}` ? " selected" : ""}>${m.w}×${m.h}</option>`).join("");
   label.hidden = false;
 }
 
@@ -547,7 +548,7 @@ function fillMonitorSelect(mons) {
   const sel = $("deskMonitor");
   if (!sel) return;
   sel.innerHTML = (mons || []).map(m =>
-    `<option value="${m.id}">${esc(m.name || ("#" + m.id))} (${m.width}×${m.height})${m.primary ? " ★" : ""}</option>`
+    `<option value="${esc(String(m.id))}">${esc(m.name || ("#" + m.id))} (${Number(m.width) | 0}×${Number(m.height) | 0})${m.primary ? " ★" : ""}</option>`
   ).join("") || `<option value="0">—</option>`;
   if (mons && mons.length && (!DESK_QUALITY.monitor || !mons.some(m => m.id === DESK_QUALITY.monitor))) {
     const p = mons.find(m => m.primary) || mons[0];
@@ -558,6 +559,7 @@ function fillMonitorSelect(mons) {
 
 function connectDesktopWS(id, name) {
   closeDesktopWS();
+  DESK_INTENTIONAL_CLOSE = false; // a (re)connect, not a user close (closeDesktopWS sets it)
   DESK_GOT_FRAME = false;
   DESK_UNIFORM_STREAK = 0;
   DESK_SURFACE_MODE = "";
@@ -668,6 +670,9 @@ function connectDesktopWS(id, name) {
     bindDeskSessionKeys();
   };
   ws.onclose = () => {
+    // A socket that was already replaced (reconnect / reopen) must not act:
+    // its handler used to tear down and re-schedule over the live session.
+    if (DESK_WS !== null && DESK_WS !== ws) return;
     const prev = DESK_PHASE;
     DESK_PHASE = "closed";
     closeDeskMSE();
@@ -692,7 +697,9 @@ function connectDesktopWS(id, name) {
       setDesktopStatus(`${I18N.t("misc.reconnecting")}(${DESK_RETRY}/${DESK_MAX_RETRY})`, false);
       setDeskDot("waiting");
       setDeskPlaceholder(I18N.t("misc.reconnecting"), I18N.t("desktop.wait_hint"));
-      setTimeout(() => {
+      clearTimeout(window._deskReconnectT);
+      window._deskReconnectT = setTimeout(() => {
+        window._deskReconnectT = 0;
         if (DESK_INTENTIONAL_CLOSE || DESK_NO_RETRY || !DESK_HOST) return;
         const mask = $("desktopMask");
         if (!mask || !mask.classList.contains("show")) return;
@@ -1717,6 +1724,9 @@ async function openDeskSessions() {
 async function playDeskReplay(id) {
   const canvas = $("deskReplayCanvas");
   if (!canvas) return;
+  // Generation: starting another replay (or closing the desktop) stops this one;
+  // overlapping tick loops used to draw two recordings into one canvas.
+  const gen = (window._deskReplayGen = (window._deskReplayGen || 0) + 1);
   canvas.style.display = "block";
   const ctx = canvas.getContext("2d");
   try {
@@ -1745,7 +1755,7 @@ async function playDeskReplay(id) {
       return u8;
     };
     const tick = () => {
-      if (i >= frames.length) return;
+      if (gen !== window._deskReplayGen || i >= frames.length) return;
       const f = frames[i++];
       // 差分帧：画在上一张关键帧之上（不能改画布尺寸，那会把底图清掉）。
       if (f.type === "tiles" && f.data) {
@@ -1765,6 +1775,8 @@ async function playDeskReplay(id) {
           ctx.drawImage(img, 0, 0); URL.revokeObjectURL(url);
           setTimeout(tick, 120);
         };
+        // A corrupt frame must not stop the player (onload never fires for it).
+        img.onerror = () => { URL.revokeObjectURL(url); setTimeout(tick, 40); };
         img.src = url;
       } else setTimeout(tick, 40);
     };
@@ -1774,6 +1786,11 @@ async function playDeskReplay(id) {
 
 function closeDesktopWS() {
   unbindDeskSessionKeys();
+  // ✕ / Esc / backdrop close here too: cancel a pending reconnect and mark the
+  // close as intentional so the socket's onclose does not schedule another.
+  clearTimeout(window._deskReconnectT);
+  window._deskReconnectT = 0;
+  DESK_INTENTIONAL_CLOSE = true;
   if (DESK_WS) { try { DESK_WS.close(); } catch (e) {} DESK_WS = null; }
   unbindDesktopInput($("deskStage"));
   unbindDesktopInput($("deskCanvas"));
@@ -1783,6 +1800,7 @@ function closeDesktopWS() {
 
 function closeDesktopMask() {
   DESK_INTENTIONAL_CLOSE = true;
+  window._deskReplayGen = (window._deskReplayGen || 0) + 1; // stop a running replay
   closeDesktopWS();
   DESK_PHASE = "idle";
   DESK_GOT_FRAME = false;
