@@ -1,0 +1,143 @@
+package main
+
+import (
+	"testing"
+
+	"aiops-monitor/shared"
+)
+
+// r1-1: /proc/diskstats read/write IOPS come from columns 3 and 7.
+func TestParseDiskstatsLineColumns(t *testing.T) {
+	line := "   8       0 sda 1000 11 20000 300 2000 22 40000 600 7 900 1200 0 0 0 0"
+	row, ok := parseDiskstatsLine(line)
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	if row.dev != "sda" || row.readIOs != 1000 || row.writeIOs != 2000 || row.readSecs != 20000 || row.writeSecs != 40000 {
+		t.Fatalf("row = %+v", row)
+	}
+	if _, ok := parseDiskstatsLine("8 0 sda 1 2 3"); ok {
+		t.Fatal("short line accepted")
+	}
+}
+
+// r1-6: guest / guest_nice are already part of user / nice and must not be
+// added to the total again.
+func TestParseProcStatCPULineIgnoresGuest(t *testing.T) {
+	idle, total, ok := parseProcStatCPULine("cpu  100 10 50 800 40 0 5 0 70 30")
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	if total != 100+10+50+800+40+0+5+0 || idle != 840 {
+		t.Fatalf("idle=%d total=%d", idle, total)
+	}
+	if _, _, ok := parseProcStatCPULine("cpu0 1 2 3 4"); ok {
+		t.Fatal("per-cpu line accepted as aggregate")
+	}
+}
+
+// r1-2: NDIS filter rows and tunnel pseudo-interfaces mirror the adapter's
+// counters and must not be summed with it.
+func TestSumIfCountersSkipsFilterAndTunnel(t *testing.T) {
+	rows := []ifCounterRow{
+		{ifType: 6, flags: ifFlagHardware | 0x04, inOctets: 1000, outOctets: 500}, // physical NIC
+		{ifType: 6, flags: ifFlagFilter, inOctets: 1000, outOctets: 500},          // WFP native MAC filter
+		{ifType: 6, flags: ifFlagFilter, inOctets: 1000, outOctets: 500},          // QoS packet scheduler
+		{ifType: ifTypeSoftwareLoopback, inOctets: 99, outOctets: 99},             // loopback
+		{ifType: ifTypeTunnel, inOctets: 300, outOctets: 300},                     // Teredo
+		{ifType: 6, flags: 0x04, inOctets: 200, outOctets: 100},                   // host vNIC behind a vSwitch
+	}
+	rx, tx := sumIfCounters(rows)
+	if rx != 1000 || tx != 500 {
+		t.Fatalf("rx=%d tx=%d, want 1000/500", rx, tx)
+	}
+	// Without any hardware adapter (VM with a synthetic NIC) the software rows count.
+	rx, tx = sumIfCounters([]ifCounterRow{{ifType: 6, inOctets: 7, outOctets: 3}, {ifType: 6, flags: ifFlagFilter, inOctets: 7, outOctets: 3}})
+	if rx != 7 || tx != 3 {
+		t.Fatalf("software-only rx=%d tx=%d", rx, tx)
+	}
+}
+
+// r1-4: once full the aggregator evicts in O(1), and max_flows_per_sec caps
+// how many decoded records are aggregated.
+func TestNetflowRateLimitAndEviction(t *testing.T) {
+	nr := newNetflowReceiver(NetFlowConfig{MaxFlowsPerSec: 5}, "h", "fp")
+	nr.agg.maxFlows = 3
+	for i := 0; i < 20; i++ {
+		nr.addFlow(flowRecordForTest(i))
+	}
+	recs, stats := nr.agg.flush()
+	if len(recs) != 3 {
+		t.Fatalf("aggregated %d flows, want the 3-flow cap", len(recs))
+	}
+	if stats.DroppedPackets != 15+2 { // 15 over the rate budget, 2 evicted
+		t.Fatalf("dropped=%d want 17", stats.DroppedPackets)
+	}
+}
+
+// r1-10: v9 templates are keyed by exporter address, so two exporters using
+// the same source / template ID do not decode each other's records.
+func TestNetflowV9TemplatesPerExporter(t *testing.T) {
+	nr := newNetflowReceiver(NetFlowConfig{}, "h", "fp")
+	// template 300: IN_BYTES(4)
+	tmpl := []byte{0x01, 0x2c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x04}
+	nr.exporter = "10.0.0.1"
+	nr.parseV9Template(tmpl, 7)
+	nr.exporter = "10.0.0.2"
+	nr.decodeV9Data(300, []byte{0, 0, 0, 42}, 7)
+	if recs, _ := nr.agg.flush(); len(recs) != 0 {
+		t.Fatalf("exporter B decoded with exporter A's template: %+v", recs)
+	}
+	nr.exporter = "10.0.0.1"
+	nr.decodeV9Data(300, []byte{0, 0, 0, 42}, 7)
+	if recs, _ := nr.agg.flush(); len(recs) != 1 || recs[0].Bytes != 42 {
+		t.Fatalf("own template not used: %+v", recs)
+	}
+}
+
+// r1-7: an authPriv poll accepts only authenticated, encrypted responses from
+// the discovered engine.
+func TestV3ParseResponseVerifiesAuth(t *testing.T) {
+	u := &usmUser{
+		name: "monitor", secLevel: 3,
+		authProto: "SHA", authPass: []byte("authpassword"),
+		privProto: "AES", privPass: []byte("privpassword"),
+	}
+	e := &engineEntry{id: mustHex("80001f8880")}
+	e.deriveKeys(u)
+	resp := encodeTLV(pduResponse, concat(encodeInteger(99), encodeInteger(0), encodeInteger(0), encodeTLV(tagSequence, nil)))
+	msg, err := u.buildV3Message(e, 42, resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := &v3Exchanger{user: u, engine: e}
+	p, isReport, err := x.parseResponse(msg)
+	if err != nil || isReport || p.requestID != 99 {
+		t.Fatalf("valid response rejected: %+v %v %v", p, isReport, err)
+	}
+
+	tampered := append([]byte(nil), msg...)
+	tampered[len(tampered)-1] ^= 0xff
+	if _, _, err := x.parseResponse(tampered); err == nil {
+		t.Fatal("tampered response accepted")
+	}
+
+	other := &engineEntry{id: mustHex("80001f8899")}
+	other.deriveKeys(u)
+	if _, _, err := (&v3Exchanger{user: u, engine: other}).parseResponse(msg); err == nil {
+		t.Fatal("response from another engine accepted")
+	}
+
+	plainUser := &usmUser{name: "monitor", secLevel: 0}
+	plain, err := plainUser.buildV3Message(e, 43, resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := x.parseResponse(plain); err == nil {
+		t.Fatal("unauthenticated response accepted for an authPriv poll")
+	}
+}
+
+func flowRecordForTest(i int) shared.FlowRecord {
+	return shared.FlowRecord{SrcIP: "10.0.0.1", DstIP: "10.0.0.2", SrcPort: uint16(1000 + i), DstPort: 443, Protocol: 6, Bytes: uint64(100 + i), Packets: 1}
+}

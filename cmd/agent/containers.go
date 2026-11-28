@@ -122,13 +122,17 @@ func (a *Agent) runContainerCollector(ctx context.Context) {
 }
 
 func (a *Agent) postContainerReport(rep shared.ContainerReport) {
-	body, err := json.Marshal(rep)
-	if err != nil {
-		return
-	}
 	fp := a.identity.Fingerprint
 	for _, t := range a.targets {
 		go func(tgt *serverTarget) {
+			// Each panel knows this host under its own canonical id; the local id
+			// is rejected (403) by every panel that assigned a different one.
+			r := rep
+			r.HostID = tgt.hostIDOr(rep.HostID)
+			body, err := json.Marshal(r)
+			if err != nil {
+				return
+			}
 			req, err := http.NewRequest(http.MethodPost, tgt.server+"/api/v1/agent/containers", bytes.NewReader(body))
 			if err != nil {
 				return
@@ -143,6 +147,12 @@ func (a *Agent) postContainerReport(rep shared.ContainerReport) {
 				return
 			}
 			defer resp.Body.Close()
+			if resp.StatusCode >= 300 {
+				respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+				slog.Warn("容器上报被拒", "server", tgt.server, "status", resp.StatusCode,
+					"host_id", r.HostID, "body", string(respBody))
+				return
+			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 		}(t)
 	}

@@ -290,14 +290,17 @@ func (a *Agent) runHyperVCollector(ctx context.Context) {
 // Mirrors postHardwareReport: fingerprint in the X-Agent-Fingerprint header,
 // no credential in the body.
 func (a *Agent) postHyperVReport(rep shared.HyperVReport) {
-	body, err := json.Marshal(rep)
-	if err != nil {
-		slog.Warn("Hyper-V 上报序列化失败", "err", err)
-		return
-	}
 	fp := a.identity.Fingerprint
 	for _, t := range a.targets {
 		go func(tgt *serverTarget) {
+			// Per-panel canonical host id (see postHardwareReport).
+			r := rep
+			r.HostID = tgt.hostIDOr(rep.HostID)
+			body, err := json.Marshal(r)
+			if err != nil {
+				slog.Warn("Hyper-V 上报序列化失败", "err", err)
+				return
+			}
 			req, err := http.NewRequest("POST", tgt.server+"/api/v1/agent/hyperv", bytes.NewReader(body))
 			if err != nil {
 				return
@@ -315,9 +318,9 @@ func (a *Agent) postHyperVReport(rep shared.HyperVReport) {
 			if resp.StatusCode >= 300 {
 				respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 				slog.Warn("Hyper-V 上报被拒", "server", tgt.server, "status", resp.StatusCode,
-					"host_id", rep.HostID, "vms", len(rep.Guests), "body", string(respBody))
+					"host_id", r.HostID, "vms", len(r.Guests), "body", string(respBody))
 			} else {
-				slog.Info("Hyper-V 上报成功", "server", tgt.server, "host_id", rep.HostID, "vms", len(rep.Guests))
+				slog.Info("Hyper-V 上报成功", "server", tgt.server, "host_id", r.HostID, "vms", len(r.Guests))
 			}
 		}(t)
 	}

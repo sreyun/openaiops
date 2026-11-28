@@ -250,19 +250,7 @@ func readCPUTimes() (cpuTimes, error) {
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	if sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) >= 5 && fields[0] == "cpu" {
-			var total, idle uint64
-			for i := 1; i < len(fields); i++ {
-				v, e := strconv.ParseUint(fields[i], 10, 64)
-				if e != nil {
-					continue
-				}
-				total += v
-				if i == 4 || i == 5 { // idle + iowait
-					idle += v
-				}
-			}
+		if idle, total, ok := parseProcStatCPULine(sc.Text()); ok {
 			return cpuTimes{idle: idle, total: total}, nil
 		}
 	}
@@ -568,6 +556,44 @@ func enumLinuxDisks() []shared.DiskInfo {
 	return enumLinuxDisksFromMounts(f)
 }
 
+// statfsTimeout bounds one statfs. A hung NFS / CIFS / sshfs server makes
+// statfs block in the kernel indefinitely; enumLinuxDisks runs inside Collect()
+// on the report loop, so one dead network mount used to stop ALL base-metric
+// reporting for the host.
+const statfsTimeout = 2 * time.Second
+
+// statfsInflight holds mounts whose statfs has not returned yet. A mount stuck
+// in the kernel is skipped until that call completes, so a dead server costs
+// one parked goroutine, not a new one every refresh.
+var statfsInflight sync.Map // mount -> struct{}
+
+// statfsBounded runs statfs with a deadline; ok=false on error, timeout, or
+// while an earlier call on the same mount is still blocked.
+func statfsBounded(mount string, d time.Duration) (syscall.Statfs_t, bool) {
+	if _, busy := statfsInflight.LoadOrStore(mount, struct{}{}); busy {
+		return syscall.Statfs_t{}, false
+	}
+	type result struct {
+		st  syscall.Statfs_t
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		var st syscall.Statfs_t
+		err := syscall.Statfs(mount, &st)
+		statfsInflight.Delete(mount)
+		ch <- result{st, err}
+	}()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		return r.st, r.err == nil
+	case <-t.C:
+		return syscall.Statfs_t{}, false
+	}
+}
+
 func enumLinuxDisksFromMounts(r io.Reader) []shared.DiskInfo {
 	seen := map[string]bool{}
 	var out []shared.DiskInfo
@@ -588,8 +614,8 @@ func enumLinuxDisksFromMounts(r io.Reader) []shared.DiskInfo {
 		if strings.HasPrefix(dev, "/dev/") && seen[dev] {
 			continue
 		}
-		var st syscall.Statfs_t
-		if err := syscall.Statfs(mount, &st); err != nil || st.Blocks == 0 {
+		st, ok := statfsBounded(mount, statfsTimeout)
+		if !ok || st.Blocks == 0 {
 			continue
 		}
 		seen[key] = true
@@ -739,11 +765,11 @@ func readDiskIO() (diskIOTotals, error) {
 	var dio diskIOTotals
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 14 {
+		row, ok := parseDiskstatsLine(sc.Text())
+		if !ok {
 			continue
 		}
-		dev := fields[2]
+		dev := row.dev
 		// Skip loopback, ram, dm, and partitions (sda1/nvme0n1p2) so we do not
 		// double-count whole-disk + partition rows from /proc/diskstats.
 		if strings.HasPrefix(dev, "loop") || strings.HasPrefix(dev, "ram") || strings.HasPrefix(dev, "dm-") {
@@ -752,17 +778,10 @@ func readDiskIO() (diskIOTotals, error) {
 		if isLinuxDiskPartition(dev) {
 			continue
 		}
-		// Field indices (Linux kernel Documentation/iostats.txt):
-		//   5 = sectors read, 9 = sectors written
-		//   7 = read IOs completed, 11 = write IOs completed
-		rdSec, _ := strconv.ParseUint(fields[5], 10, 64)
-		wrSec, _ := strconv.ParseUint(fields[9], 10, 64)
-		rdIO, _ := strconv.ParseUint(fields[7], 10, 64)
-		wrIO, _ := strconv.ParseUint(fields[11], 10, 64)
-		dio.readBytes += rdSec * 512
-		dio.writeBytes += wrSec * 512
-		dio.readIOs += rdIO
-		dio.writeIOs += wrIO
+		dio.readBytes += row.readSecs * 512
+		dio.writeBytes += row.writeSecs * 512
+		dio.readIOs += row.readIOs
+		dio.writeIOs += row.writeIOs
 	}
 	return dio, nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -108,18 +109,36 @@ func (fa *flowAggregator) add(rec shared.FlowRecord) {
 	}
 }
 
-// evictMin removes the flow entry with the smallest byte count (must hold mu).
+// evictSample is how many entries evictMin inspects. Go randomises the start
+// of every map iteration, so the first evictSample entries are a random sample.
+const evictSample = 16
+
+// evictMin removes a low-traffic flow entry (must hold mu). It used to scan the
+// whole map for the global minimum on every insertion once full: with 100k
+// flows that is 100k iterations per new key, an easy CPU DoS on an
+// unauthenticated UDP port. Sampled eviction keeps it O(1).
 func (fa *flowAggregator) evictMin() {
 	var minKey flowKey
 	var minBytes uint64 = ^uint64(0)
+	seen := 0
 	for k, v := range fa.flows {
 		if v.bytes < minBytes {
 			minBytes = v.bytes
 			minKey = k
 		}
+		if seen++; seen >= evictSample {
+			break
+		}
 	}
 	delete(fa.flows, minKey)
 	fa.dropped++
+}
+
+// noteDropped counts records refused before aggregation (rate limit).
+func (fa *flowAggregator) noteDropped(n uint64) {
+	fa.mu.Lock()
+	fa.dropped += n
+	fa.mu.Unlock()
 }
 
 // flush drains the aggregator and returns the current window's flow records + stats.
@@ -172,12 +191,30 @@ type netflowReceiver struct {
 	agg    *flowAggregator
 	conn   net.PacketConn
 
-	// v9 template cache (sourceID+templateID → template)。仅 read-loop 单协程访问，
-	// v9TemplateCount 用普通 int 计数即可（无需原子）。缓存有上限，防构造报文循环换
-	// sourceID/templateID 撑爆内存。
-	v9Templates     sync.Map
+	// v9 template cache (exporter IP + sourceID + templateID → template)。仅
+	// read-loop 单协程访问。缓存有上限，防构造报文循环换 sourceID/templateID 撑爆内存；
+	// 久未刷新的模板过期（exporter 会周期性重发模板）。RFC 3954 §5.1：source ID 只在
+	// 同一 exporter 内唯一，两台设备用同一 source/template ID 时必须按来源地址区分，
+	// 否则会用错模板把对方的数据解成垃圾流。
+	v9Templates     map[string]*v9Template
 	v9TemplateCount int
+	v9LastSweep     time.Time
+	exporter        string // source address of the packet being parsed (read loop only)
+
+	// max_flows_per_sec token bucket (read loop only).
+	rateTokens float64
+	rateLast   time.Time
+
+	// unsupported-version log throttle (read loop only).
+	unsupported     map[uint16]uint64
+	unsupportedLast time.Time
 }
+
+// v9TemplateTTL expires templates the exporter has stopped refreshing.
+const v9TemplateTTL = 30 * time.Minute
+
+// defaultMaxFlowsPerSec applies when max_flows_per_sec is unset.
+const defaultMaxFlowsPerSec = 10000
 
 // v9 模板防护上限：正常设备模板字段数 <数十、模板数 <数十；远超即视为异常/构造报文。
 const (
@@ -191,6 +228,7 @@ type v9Template struct {
 	fieldCount uint16
 	fields     []v9Field
 	recordLen  int // computed total record length in bytes
+	lastSeen   time.Time
 }
 
 type v9Field struct {
@@ -205,6 +243,72 @@ func newNetflowReceiver(cfg NetFlowConfig, hostID, fp string) *netflowReceiver {
 		hostID: hostID,
 		fp:     fp,
 		agg:    newFlowAggregator(maxFlows),
+
+		v9Templates: map[string]*v9Template{},
+		unsupported: map[uint16]uint64{},
+	}
+}
+
+// allowFlow enforces max_flows_per_sec over decoded records (token bucket with
+// one second of burst). Records over budget are dropped and counted in the
+// window stats instead of being aggregated.
+func (nr *netflowReceiver) allowFlow(now time.Time) bool {
+	rate := float64(nr.cfg.MaxFlowsPerSec)
+	if rate <= 0 {
+		rate = defaultMaxFlowsPerSec
+	}
+	if nr.rateLast.IsZero() {
+		nr.rateTokens, nr.rateLast = rate, now
+	} else if el := now.Sub(nr.rateLast).Seconds(); el > 0 {
+		nr.rateTokens += el * rate
+		if nr.rateTokens > rate {
+			nr.rateTokens = rate
+		}
+		nr.rateLast = now
+	}
+	if nr.rateTokens < 1 {
+		return false
+	}
+	nr.rateTokens--
+	return true
+}
+
+// addFlow aggregates one decoded record subject to the rate limit.
+func (nr *netflowReceiver) addFlow(rec shared.FlowRecord) {
+	if !nr.allowFlow(time.Now()) {
+		nr.agg.noteDropped(1)
+		return
+	}
+	nr.agg.add(rec)
+}
+
+// versionAllowed honours the protocols list ("v5", "v9"); empty = all supported.
+func (nr *netflowReceiver) versionAllowed(v uint16) bool {
+	if len(nr.cfg.Protocols) == 0 {
+		return true
+	}
+	want := fmt.Sprintf("v%d", v)
+	for _, p := range nr.cfg.Protocols {
+		p = strings.TrimSpace(p)
+		if strings.EqualFold(p, want) || p == fmt.Sprint(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// noteUnsupported counts packets of versions this receiver does not decode
+// (IPFIX v10, sFlow sent to the wrong port, ...) and logs a summary at most once
+// a minute instead of one WARN per packet.
+func (nr *netflowReceiver) noteUnsupported(v uint16) {
+	nr.unsupported[v]++
+	if time.Since(nr.unsupportedLast) < time.Minute {
+		return
+	}
+	nr.unsupportedLast = time.Now()
+	slog.Warn("NetFlow 收到不支持的版本报文（已忽略）", "counts", fmt.Sprint(nr.unsupported))
+	for k := range nr.unsupported {
+		delete(nr.unsupported, k)
 	}
 }
 
@@ -261,13 +365,17 @@ func (nr *netflowReceiver) run(reporter func(shared.NetFlowReport)) {
 	// Read loop
 	buf := make([]byte, 65535)
 	for {
-		n, _, err := conn.ReadFrom(buf)
+		n, from, err := conn.ReadFrom(buf)
 		if err != nil {
 			slog.Warn("NetFlow UDP 读取错误", "err", err)
 			continue
 		}
 		if n < 4 {
 			continue
+		}
+		nr.exporter = ""
+		if ua, ok := from.(*net.UDPAddr); ok && ua != nil {
+			nr.exporter = ua.IP.String()
 		}
 		runSafe("netflow-parse", func() { nr.parsePacket(buf[:n]) })
 	}
@@ -279,13 +387,16 @@ func (nr *netflowReceiver) parsePacket(data []byte) {
 		return
 	}
 	version := binary.BigEndian.Uint16(data[0:2])
+	if (version == 5 || version == 9) && !nr.versionAllowed(version) {
+		return
+	}
 	switch version {
 	case 5:
 		nr.parseV5(data)
 	case 9:
 		nr.parseV9(data)
 	default:
-		slog.Warn("NetFlow 不支持的版本", "version", version)
+		nr.noteUnsupported(version)
 	}
 }
 
@@ -330,7 +441,7 @@ func (nr *netflowReceiver) parseV5(data []byte) {
 			lastSeen = now
 		}
 
-		nr.agg.add(shared.FlowRecord{
+		nr.addFlow(shared.FlowRecord{
 			SrcIP:     srcIP,
 			DstIP:     dstIP,
 			SrcPort:   srcPort,
@@ -407,36 +518,61 @@ func (nr *netflowReceiver) parseV9Template(data []byte, sourceID uint32) {
 			offset += 4
 		}
 
-		tmplKey := fmt.Sprintf("%d_%d", sourceID, templateID)
-		// 缓存上限：新 key 且已达上限则忽略（防循环换 templateID 撑爆内存）；已存在则更新。
-		if _, exists := nr.v9Templates.Load(tmplKey); !exists {
+		tmplKey := nr.v9Key(sourceID, templateID)
+		now := time.Now()
+		// 缓存上限：新 key 且已达上限时先清掉过期模板（最多每秒一次，避免构造报文逼出
+		// 反复全表扫描）；仍满则忽略新模板。已存在则更新。
+		if _, exists := nr.v9Templates[tmplKey]; !exists {
+			if nr.v9TemplateCount >= maxV9Templates {
+				nr.sweepV9Templates(now)
+			}
 			if nr.v9TemplateCount >= maxV9Templates {
 				slog.Warn("NetFlow v9 模板缓存已达上限，忽略新模板", "source", sourceID, "template", templateID)
 				continue
 			}
 			nr.v9TemplateCount++
 		}
-		nr.v9Templates.Store(tmplKey, &v9Template{
+		nr.v9Templates[tmplKey] = &v9Template{
 			templateID: templateID,
 			fieldCount: fieldCount,
 			fields:     fields,
 			recordLen:  recordLen,
-		})
+			lastSeen:   now,
+		}
+	}
+}
+
+// v9Key identifies a template: exporter address + source ID + template ID.
+func (nr *netflowReceiver) v9Key(sourceID uint32, templateID uint16) string {
+	return fmt.Sprintf("%s|%d|%d", nr.exporter, sourceID, templateID)
+}
+
+// sweepV9Templates drops templates not refreshed within v9TemplateTTL. It runs
+// at most once per second.
+func (nr *netflowReceiver) sweepV9Templates(now time.Time) {
+	if now.Sub(nr.v9LastSweep) < time.Second {
+		return
+	}
+	nr.v9LastSweep = now
+	for k, t := range nr.v9Templates {
+		if now.Sub(t.lastSeen) > v9TemplateTTL {
+			delete(nr.v9Templates, k)
+			nr.v9TemplateCount--
+		}
 	}
 }
 
 // decodeV9Data decodes data records using a cached template.
 func (nr *netflowReceiver) decodeV9Data(templateID uint16, data []byte, sourceID uint32) {
-	tmplKey := fmt.Sprintf("%d_%d", sourceID, templateID)
-	val, ok := nr.v9Templates.Load(tmplKey)
-	if !ok {
+	tmpl, ok := nr.v9Templates[nr.v9Key(sourceID, templateID)]
+	if !ok || tmpl == nil {
 		return // template not yet received
 	}
+	if time.Since(tmpl.lastSeen) > v9TemplateTTL {
+		return // stale: the exporter stopped refreshing it (rebooted / reconfigured)
+	}
 	// NetFlow 是无认证的 UDP 入口，这条解码路径全程跑在攻击者可构造的报文上。
-	// 目前 v9Templates 里只会存 *v9Template，断言不会失败；写成带 ok 的形式是为了
-	// 万一以后往这个 map 里塞了别的东西，代价是一条 return 而不是整个 agent 崩掉。
-	tmpl, ok := val.(*v9Template)
-	if !ok || tmpl == nil || tmpl.recordLen == 0 {
+	if tmpl.recordLen == 0 {
 		return
 	}
 
@@ -495,7 +631,7 @@ func (nr *netflowReceiver) decodeV9Data(templateID uint16, data []byte, sourceID
 			}
 			pos += int(f.fieldLen)
 		}
-		nr.agg.add(fr)
+		nr.addFlow(fr)
 	}
 }
 

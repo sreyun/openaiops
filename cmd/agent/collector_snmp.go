@@ -173,6 +173,16 @@ type exchanger interface {
 
 // snmpExchange 发一个数据报并读一个响应，带重试。用 connected UDP，只收对端回包。
 func snmpExchange(conn net.Conn, timeout time.Duration, retries int, req []byte) ([]byte, error) {
+	return snmpExchangeMatch(conn, timeout, retries, req, nil)
+}
+
+// snmpExchangeMatch is snmpExchange that skips datagrams accept rejects (a late
+// reply to an earlier, already retried request, or a duplicate) and keeps
+// reading until the attempt's deadline. Returning the first datagram made one
+// stale reply desynchronise the exchange: every later request then read the
+// previous request's answer, failed the id check, and the whole walk aborted.
+// Only a timeout triggers a resend.
+func snmpExchangeMatch(conn net.Conn, timeout time.Duration, retries int, req []byte, accept func([]byte) bool) ([]byte, error) {
 	buf := make([]byte, 65535)
 	var lastErr error
 	for attempt := 0; attempt <= retries; attempt++ {
@@ -181,14 +191,20 @@ func snmpExchange(conn net.Conn, timeout time.Duration, retries int, req []byte)
 			continue
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
-		n, err := conn.Read(buf)
-		if err != nil {
-			lastErr = err
-			continue
+		for {
+			n, err := conn.Read(buf)
+			if err != nil {
+				lastErr = err
+				break
+			}
+			if accept != nil && !accept(buf[:n]) {
+				lastErr = errors.New("snmp: 仅收到不匹配的响应")
+				continue
+			}
+			out := make([]byte, n)
+			copy(out, buf[:n])
+			return out, nil
 		}
-		out := make([]byte, n)
-		copy(out, buf[:n])
-		return out, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("snmp: 无响应")
@@ -206,7 +222,10 @@ type v2cExchanger struct {
 
 func (e *v2cExchanger) do(pduBytes []byte, reqID int32) (pdu, error) {
 	msg := buildV2CMessage(e.community, pduBytes)
-	resp, err := snmpExchange(e.conn, e.timeout, e.retries, msg)
+	resp, err := snmpExchangeMatch(e.conn, e.timeout, e.retries, msg, func(b []byte) bool {
+		_, _, p, err := parseV2CMessage(b)
+		return err == nil && p.requestID == reqID
+	})
 	if err != nil {
 		return pdu{}, err
 	}

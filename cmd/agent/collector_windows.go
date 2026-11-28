@@ -358,20 +358,18 @@ func readIfTable2() (rx, tx uint64, ok bool) {
 		return 0, 0, false
 	}
 	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(table)))
-	const ifTypeLoopback = 24
 	n := int(table.NumEntries)
 	if n <= 0 || n > 4096 {
 		return 0, 0, false
 	}
 	// unsafe.Slice 直接基于 C 堆内存首元素构造切片，避免 uintptr 指针运算往返（go vet unsafeptr 告警）。
 	rows := unsafe.Slice(&table.Table[0], n)
-	for i := 0; i < n; i++ {
-		if rows[i].Type == ifTypeLoopback {
-			continue
-		}
-		rx += rows[i].InOctets
-		tx += rows[i].OutOctets
+	counters := make([]ifCounterRow, n)
+	for i := range rows {
+		counters[i] = ifCounterRow{ifType: rows[i].Type, flags: rows[i].InterfaceAndOperStatusFlags,
+			inOctets: rows[i].InOctets, outOctets: rows[i].OutOctets}
 	}
+	rx, tx = sumIfCounters(counters)
 	return rx, tx, true
 }
 

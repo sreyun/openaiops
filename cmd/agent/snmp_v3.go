@@ -11,10 +11,12 @@ package main
 // 加密 DES-CBC / AES-128-CFB → 报文编排（ScopedPDU/USM/HeaderData/Whole）。
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/des" // #nosec G502 -- SNMPv3 USM 协议强制，需与存量设备互通
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/md5"  // #nosec G501 -- SNMPv3 USM 认证协议强制
 	"crypto/sha1" // #nosec G505 -- SNMPv3 USM 认证协议强制
 	"crypto/sha256"
@@ -603,7 +605,7 @@ func (x *v3Exchanger) discover() error {
 	))
 	whole := encodeTLV(tagSequence, concat(encodeInteger(3), header, encodeOctetString(usm), scoped))
 
-	resp, err := snmpExchange(x.conn, x.timeout, x.retries, whole)
+	resp, err := snmpExchangeMatch(x.conn, x.timeout, x.retries, whole, v3MsgIDIs(msgID))
 	if err != nil {
 		return fmt.Errorf("snmp v3 engine 发现失败: %w", err)
 	}
@@ -653,16 +655,43 @@ func (x *v3Exchanger) request(pduBytes []byte, reqID int32) (pdu, error) {
 
 // roundTrip 编排+发送+解析一次，返回 (pdu, 是否为 Report, err)。
 func (x *v3Exchanger) roundTrip(pduBytes []byte) (pdu, bool, error) {
-	msgID := nextRequestID()
+	msgID := nextV3MsgID()
 	msg, err := x.user.buildV3Message(x.engine, msgID, pduBytes)
 	if err != nil {
 		return pdu{}, false, err
 	}
-	resp, err := snmpExchange(x.conn, x.timeout, x.retries, msg)
+	resp, err := snmpExchangeMatch(x.conn, x.timeout, x.retries, msg, v3MsgIDIs(msgID))
 	if err != nil {
 		return pdu{}, false, err
 	}
 	return x.parseResponse(resp)
+}
+
+// v3MsgIDCounter is separate from the PDU request-id counter (and randomly
+// seeded): msgID travels in the clear even for authPriv, and drawing both from
+// one counter disclosed the encrypted request-id to anyone on the path.
+var v3MsgIDCounter atomic.Int32
+
+func init() {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	v3MsgIDCounter.Store(int32(binary.BigEndian.Uint32(b[:]) & 0x3fffffff))
+}
+
+func nextV3MsgID() int32 {
+	v := v3MsgIDCounter.Add(1) & 0x7fffffff
+	if v == 0 {
+		v = 1
+	}
+	return v
+}
+
+// v3MsgIDIs accepts only responses carrying msgID (RFC 3412 §7.2.13 a).
+func v3MsgIDIs(msgID int32) func([]byte) bool {
+	return func(b []byte) bool {
+		id, err := v3MsgID(b)
+		return err == nil && id == msgID
+	}
 }
 
 // parseResponse 解析 v3 响应报文（必要时解密），返回内层 PDU 与是否 Report。
@@ -670,6 +699,37 @@ func (x *v3Exchanger) parseResponse(msg []byte) (pdu, bool, error) {
 	sp, msgData, err := parseV3SecParams(msg)
 	if err != nil {
 		return pdu{}, false, err
+	}
+	// Security level of the response must match what we asked for, and an
+	// authenticated response must come from the engine we discovered and carry a
+	// valid HMAC. Without this anyone able to spoof UDP from the device could feed
+	// forged values into an authNoPriv / authPriv poll.
+	authenticated := false
+	if x.user.secLevel >= 1 {
+		if sp.flags&0x01 == 0 {
+			// Only an unauthenticated Report (e.g. usmStatsUnknownEngineIDs) is
+			// acceptable, and nothing in it is used beyond "re-discover".
+			if sp.flags&0x02 == 0 {
+				if _, isReport, err := x.parsePlainScoped(msgData); err == nil && isReport {
+					return pdu{}, true, nil
+				}
+			}
+			return pdu{}, false, errors.New("snmp v3: 响应未认证，与请求的安全级别不符")
+		}
+		if x.engine == nil || !bytes.Equal(sp.engineID, x.engine.id) {
+			return pdu{}, false, errors.New("snmp v3: 响应 engineID 与发现结果不一致")
+		}
+		if !verifyV3TrapAuth(msg, x.user.authProto, x.engine.authKul) {
+			return pdu{}, false, errors.New("snmp v3: 响应 HMAC 校验失败")
+		}
+		authenticated = true
+	}
+	if x.user.secLevel >= 3 && authenticated && sp.flags&0x02 == 0 {
+		// authPriv requested: a plaintext reply is only legitimate for a Report.
+		if _, isReport, err := x.parsePlainScoped(msgData); err == nil && isReport {
+			return pdu{}, true, nil
+		}
+		return pdu{}, false, errors.New("snmp v3: 响应未加密，与请求的安全级别不符")
 	}
 	var scopedBody []byte
 	if sp.flags&0x02 != 0 { // 加密：msgData 是 OCTET STRING(密文)
@@ -704,6 +764,28 @@ func (x *v3Exchanger) parseResponse(msg []byte) (pdu, bool, error) {
 		return pdu{}, false, err
 	}
 	pduTag, pduContent, _, err := readTLV(r) // pdu
+	if err != nil {
+		return pdu{}, false, err
+	}
+	p, err := parsePDU(pduTag, pduContent)
+	return p, pduTag == pduReport, err
+}
+
+// parsePlainScoped parses a plaintext ScopedPDU and reports whether it is a Report.
+func (x *v3Exchanger) parsePlainScoped(msgData []byte) (pdu, bool, error) {
+	tag, sb, _, err := readTLV(msgData)
+	if err != nil || tag != tagSequence {
+		return pdu{}, false, errors.New("snmp v3: 明文 msgData 非 SEQUENCE")
+	}
+	_, _, r, err := readTLV(sb) // contextEngineID
+	if err != nil {
+		return pdu{}, false, err
+	}
+	_, _, r, err = readTLV(r) // contextName
+	if err != nil {
+		return pdu{}, false, err
+	}
+	pduTag, pduContent, _, err := readTLV(r)
 	if err != nil {
 		return pdu{}, false, err
 	}
