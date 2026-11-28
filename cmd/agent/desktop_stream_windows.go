@@ -674,8 +674,13 @@ type enumWinCandidate struct {
 }
 
 var (
-	enumWinMu   sync.Mutex
-	enumWinList []enumWinCandidate
+	enumWinMu      sync.Mutex
+	enumWinList    []enumWinCandidate
+	enumWinTargetW int
+	enumWinTargetH int
+	// Created once (see enumMonCB): a capturing closure per call exhausts the
+	// 2000-entry callback table and crashes the process.
+	enumWinCB = syscall.NewCallback(enumSecureWinProc)
 )
 
 // captureSecureDesktopWindows tries PrintWindow on LogonUI / credential UI
@@ -683,7 +688,24 @@ var (
 func captureSecureDesktopWindows(deskHandle uintptr, targetW, targetH int) (image.Image, error) {
 	enumWinMu.Lock()
 	enumWinList = enumWinList[:0]
-	cb := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+	enumWinTargetW, enumWinTargetH = targetW, targetH
+	cb := enumWinCB
+	// Prefer EnumDesktopWindows so we only see the attached Winlogon desktop.
+	if deskHandle != 0 {
+		_, _, _ = procEnumDesktopWindows.Call(deskHandle, cb, 0)
+	}
+	if len(enumWinList) == 0 {
+		_, _, _ = procEnumWindows.Call(cb, 0)
+	}
+	cands := append([]enumWinCandidate(nil), enumWinList...)
+	enumWinMu.Unlock()
+	return captureSecureDesktopCandidates(cands, targetW, targetH)
+}
+
+// enumSecureWinProc scores one top-level window; runs with enumWinMu held.
+func enumSecureWinProc(hwnd, _ uintptr) uintptr {
+	targetW, targetH := enumWinTargetW, enumWinTargetH
+	{
 		vis, _, _ := procIsWindowVisible.Call(hwnd)
 		if vis == 0 {
 			return 1
@@ -747,16 +769,11 @@ func captureSecureDesktopWindows(deskHandle uintptr, targetW, targetH int) (imag
 			})
 		}
 		return 1
-	})
-	// Prefer EnumDesktopWindows so we only see the attached Winlogon desktop.
-	if deskHandle != 0 {
-		_, _, _ = procEnumDesktopWindows.Call(deskHandle, cb, 0)
 	}
-	if len(enumWinList) == 0 {
-		_, _, _ = procEnumWindows.Call(cb, 0)
-	}
-	cands := append([]enumWinCandidate(nil), enumWinList...)
-	enumWinMu.Unlock()
+}
+
+// captureSecureDesktopCandidates tries PrintWindow on the scored candidates.
+func captureSecureDesktopCandidates(cands []enumWinCandidate, targetW, targetH int) (image.Image, error) {
 
 	if len(cands) == 0 {
 		return nil, fmt.Errorf("no secure-desktop UI windows")

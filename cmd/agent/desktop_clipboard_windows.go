@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -35,26 +36,42 @@ type monitorInfoW struct {
 
 const monitorinfoPrimary = 1
 
-func (c *winCapture) Monitors() []deskMonitorInfo {
-	var list []deskMonitorInfo
-	cb := syscall.NewCallback(func(hMonitor, hdcMonitor, lprcMonitor uintptr, dwData uintptr) uintptr {
-		var mi monitorInfoW
-		mi.CbSize = uint32(unsafe.Sizeof(mi))
-		r, _, _ := procGetMonitorInfoW.Call(hMonitor, uintptr(unsafe.Pointer(&mi)))
-		if r == 0 {
-			return 1
-		}
-		id := len(list) + 1
-		w := int(mi.RcMonitor.Right - mi.RcMonitor.Left)
-		h := int(mi.RcMonitor.Bottom - mi.RcMonitor.Top)
-		list = append(list, deskMonitorInfo{
-			ID: id, Name: fmt.Sprintf("Display %d", id),
-			Width: w, Height: h, Primary: mi.DwFlags&monitorinfoPrimary != 0,
-			X: int(mi.RcMonitor.Left), Y: int(mi.RcMonitor.Top),
-		})
+// Windows enumeration callbacks must be created ONCE. syscall.NewCallback keys
+// its table on the function value; a capturing closure is a new value on every
+// call, and the runtime throws (fatal, unrecoverable) once 2000 callbacks exist.
+// Monitors() runs on every captured frame, so a capturing closure here killed
+// the desktop worker after ~2000 frames. Per-call state lives in globals under
+// a mutex instead.
+var (
+	enumMonMu   sync.Mutex
+	enumMonList []deskMonitorInfo
+	enumMonCB   = syscall.NewCallback(enumMonProc)
+)
+
+func enumMonProc(hMonitor, hdcMonitor, lprcMonitor uintptr, dwData uintptr) uintptr {
+	var mi monitorInfoW
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	r, _, _ := procGetMonitorInfoW.Call(hMonitor, uintptr(unsafe.Pointer(&mi)))
+	if r == 0 {
 		return 1
+	}
+	id := len(enumMonList) + 1
+	w := int(mi.RcMonitor.Right - mi.RcMonitor.Left)
+	h := int(mi.RcMonitor.Bottom - mi.RcMonitor.Top)
+	enumMonList = append(enumMonList, deskMonitorInfo{
+		ID: id, Name: fmt.Sprintf("Display %d", id),
+		Width: w, Height: h, Primary: mi.DwFlags&monitorinfoPrimary != 0,
+		X: int(mi.RcMonitor.Left), Y: int(mi.RcMonitor.Top),
 	})
-	procEnumDisplayMonitors.Call(0, 0, cb, 0)
+	return 1
+}
+
+func (c *winCapture) Monitors() []deskMonitorInfo {
+	enumMonMu.Lock()
+	enumMonList = enumMonList[:0]
+	procEnumDisplayMonitors.Call(0, 0, enumMonCB, 0)
+	list := append([]deskMonitorInfo(nil), enumMonList...)
+	enumMonMu.Unlock()
 	if len(list) == 0 {
 		w, h := c.Size()
 		list = []deskMonitorInfo{{ID: 1, Name: "Primary", Width: w, Height: h, Primary: true}}

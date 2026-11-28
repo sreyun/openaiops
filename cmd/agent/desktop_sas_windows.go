@@ -258,16 +258,20 @@ func postCADHotkey() {
 // postCADHotkeyToDesktop posts WM_HOTKEY to every top-level window on the
 // current thread desktop (must already be attached to Winlogon), then broadcasts.
 func postCADHotkeyToDesktop() {
-	lparam := cadHotkeyLParam()
-	cb := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
-		_, _, _ = procPostMessageW.Call(hwnd, wmHotkey, 0, lparam)
-		return 1
-	})
 	desk, _, _ := procGetThreadDesktop.Call(uintptr(currentThreadID()))
 	if desk != 0 {
-		_, _, _ = procEnumDesktopWindows.Call(desk, cb, 0)
+		// The hotkey lParam travels in the callback's lParam argument: the
+		// callback is created once (see enumMonCB for why).
+		_, _, _ = procEnumDesktopWindows.Call(desk, cadEnumCB, cadHotkeyLParam())
 	}
 	postCADHotkey()
+}
+
+var cadEnumCB = syscall.NewCallback(cadEnumProc)
+
+func cadEnumProc(hwnd, lparam uintptr) uintptr {
+	_, _, _ = procPostMessageW.Call(hwnd, wmHotkey, 0, lparam)
+	return 1
 }
 
 // injectSecureAttentionSequence is called from the desktop worker input thread.
