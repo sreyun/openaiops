@@ -4,14 +4,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var hypervVMIDRe = regexp.MustCompile(`^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$`)
 
 func (s *Server) handleHyperVPower(w http.ResponseWriter, r *http.Request) {
 	hostID := strings.TrimSpace(r.PathValue("hostID"))
 	vmID := strings.TrimSpace(r.PathValue("vmID"))
 	if !s.requireHostAccess(w, r, hostID) {
+		return
+	}
+	// The id is interpolated into PowerShell on the agent: accept only a GUID.
+	if !hypervVMIDRe.MatchString(vmID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid vm id"})
 		return
 	}
 	var req struct {
@@ -44,6 +52,11 @@ func (s *Server) handleHyperVConfig(w http.ResponseWriter, r *http.Request) {
 	hostID := strings.TrimSpace(r.PathValue("hostID"))
 	vmID := strings.TrimSpace(r.PathValue("vmID"))
 	if !s.requireHostAccess(w, r, hostID) {
+		return
+	}
+	// The id is interpolated into PowerShell on the agent: accept only a GUID.
+	if !hypervVMIDRe.MatchString(vmID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid vm id"})
 		return
 	}
 	var req struct {

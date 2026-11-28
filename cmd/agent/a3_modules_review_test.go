@@ -76,3 +76,11 @@ func TestLinuxUpdateHelperShellSyntax(t *testing.T) {
 		t.Fatalf("bash -n: %v\n%s", err, out)
 	}
 }
+
+// r1-11: typographic single quotes are PowerShell quote delimiters too.
+func TestPSSingleQuoteUnicodeQuotes(t *testing.T) {
+	got := psSingleQuote("a'b’$(calc)‘c")
+	if got != "a''b’’$(calc)‘‘c" {
+		t.Fatalf("got %q", got)
+	}
+}

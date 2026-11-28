@@ -93,7 +93,7 @@ func agentReplaceAndRestart(exe, staging, cfgPath string) error {
 	ps := windowsPowerShellPath()
 	// -Command & 'path' survives spaces better than -File for Task Scheduler.
 	psArgs := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-		"-Command", "& '" + strings.ReplaceAll(helper, "'", "''") + "'"}
+		"-Command", "& '" + psSingleQuote(helper) + "'"}
 
 	scheduled := false
 	if err := scheduleWindowsUpdateTask(ps, psArgs); err == nil {

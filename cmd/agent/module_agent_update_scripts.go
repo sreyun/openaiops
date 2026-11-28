@@ -902,8 +902,23 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
+// psSingleQuote escapes s for use inside a PowerShell single-quoted string.
+// PowerShell treats the typographic quotes U+2018 U+2019 U+201A U+201B as
+// single-quote delimiters too, so each of them is doubled like "'"; doubling
+// only the ASCII quote let a value such as ’$(Start-Process calc)’ break out.
 func psSingleQuote(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for _, r := range s {
+		switch r {
+		case '\'', '‘', '’', '‚', '‛':
+			b.WriteRune(r)
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func quoteWinArg(s string) string {

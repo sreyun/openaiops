@@ -28,7 +28,10 @@ import (
 
 // forwardWaitHTTP bounds the long-poll so a half-open network can't wedge the
 // poller. Slightly above the server's 25s poll timeout, matching termWaitHTTP.
-var forwardWaitHTTP = &http.Client{Timeout: 35 * time.Second}
+// Same cross-host redirect guard as the terminal clients: the request carries
+// the X-Agent-Fingerprint credential, which net/http copies to any redirect
+// target, including another host.
+var forwardWaitHTTP = &http.Client{Timeout: 35 * time.Second, CheckRedirect: preserveAgentRedirect}
 
 // forwardSessionTimeout bounds how long a single forward session can run
 // before being forcibly closed. Prevents forgotten sessions from leaking

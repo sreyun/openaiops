@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -164,11 +165,17 @@ func (p *PluginRunner) runOne(file string) (pluginOutput, error) {
 	} else {
 		cmd = exec.CommandContext(ctx, file)
 	}
-	stdout, err := cmd.Output()
-	if err != nil {
+	// WaitDelay: on timeout only the direct child is killed; a background
+	// grandchild still holding stdout used to keep Output() waiting for EOF
+	// forever, pinning a worker slot and the whole plugin loop. Output is capped
+	// so a runaway plugin cannot grow agent memory.
+	buf := &cappedBuffer{max: pluginMaxOutput}
+	cmd.Stdout = buf
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
 		return pluginOutput{}, err
 	}
-	stdout = []byte(strings.TrimSpace(string(stdout)))
+	stdout := bytes.TrimSpace(buf.Bytes())
 	if len(stdout) == 0 {
 		return pluginOutput{}, nil
 	}
@@ -178,6 +185,9 @@ func (p *PluginRunner) runOne(file string) (pluginOutput, error) {
 	}
 	return out, nil
 }
+
+// pluginMaxOutput caps one plugin run's stdout.
+const pluginMaxOutput = 4 << 20
 
 func pluginName(file string) string {
 	base := filepath.Base(file)

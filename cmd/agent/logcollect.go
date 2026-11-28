@@ -32,7 +32,7 @@ import (
 // server handed us a per-agent log key at registration (default on); set
 // --log-encrypt=false to send plaintext for debugging.
 
-var logCollectHTTP = &http.Client{Timeout: 20 * time.Second}
+var logCollectHTTP = &http.Client{Timeout: 20 * time.Second, CheckRedirect: preserveAgentRedirect}
 
 func (a *Agent) runLogCollectorFor(t *serverTarget) {
 	if len(a.logPaths) == 0 || a.identity.Fingerprint == "" {

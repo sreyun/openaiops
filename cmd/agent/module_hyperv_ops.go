@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -162,12 +163,23 @@ if ($st -ne 'Off' -and $st -ne 'Saved') {
 
 func hypervVMSelectPS(vmID, name string) string {
 	if vmID != "" {
-		id := strings.ReplaceAll(vmID, "'", "''")
-		return fmt.Sprintf(`$ErrorActionPreference='Stop'; $vm=Get-VM -Id '%s' -ErrorAction Stop`, id)
+		// A Hyper-V VM id is a GUID; anything else is refused outright (it comes
+		// from the URL path) and replaced by an id that matches no VM.
+		if !hypervGUIDRe.MatchString(vmID) {
+			vmID = "00000000-0000-0000-0000-000000000000"
+		}
+		return fmt.Sprintf(`$ErrorActionPreference='Stop'; $vm=Get-VM -Id '%s' -ErrorAction Stop`, vmID)
 	}
-	n := strings.ReplaceAll(name, "'", "''")
+	n := psSingleQuote(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name))
 	return fmt.Sprintf(`$ErrorActionPreference='Stop'; $vm=Get-VM -Name '%s' -ErrorAction Stop`, n)
 }
+
+var hypervGUIDRe = regexp.MustCompile(`^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$`)
 
 func runHyperVOpsPS(ctx context.Context, script string, timeout time.Duration) ([]byte, int) {
 	ctx = moduleCtx(ctx)
