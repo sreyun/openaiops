@@ -210,7 +210,7 @@ function forwardsToText() {
   return (head + lines.join("\n")).slice(0, 12000);
 }
 
-// 「🤖 AI 分析」：对当前所有端口转发/代理的连通性/会话/暴露面做整体研判，结果自动进入 RAG 记忆闭环
+// 「AI 分析」：对当前所有端口转发/代理的连通性/会话/暴露面做整体研判，结果自动进入 RAG 记忆闭环
 safeAddEventListener("fwdAIBtn", "click", () => {
   if (typeof openAIAssist !== "function") { if (typeof toast === "function") toast(I18N.t("assist.unavailable", "AI 面板未就绪"), "err"); return; }
   openAIAssist({ task: "forward_diagnosis", mode: "analyze", title: I18N.t("assist.title_forward", "AI · 端口转发分析"), context: forwardsToText() });

@@ -80,7 +80,7 @@ function renderSNMPPanel() {
   html += `<button class="nf-btn${snTab === "traps" ? " sn-active" : ""}" data-snact="tab-traps">${esc(I18N.t("snmp.tab_traps", "Trap 事件"))}</button>`;
   html += `</span>`;
   html += `<button class="nf-btn" data-snact="refresh">${I18N.t("common.refresh", "刷新")}</button>`;
-  html += `<button class="nf-btn" data-snact="ai">${esc(I18N.t("snmp.ai_diagnose", "🤖 AI 诊断"))}</button>`;
+  html += `<button class="nf-btn" data-snact="ai">${esc(I18N.t("snmp.ai_diagnose", "AI 诊断"))}</button>`;
   html += `</div>`;
 
   if (snSNMPHosts.length === 0) {
@@ -295,11 +295,11 @@ function snAIDiagnose() {
     snTraps.slice(0, 80).forEach((t, i) => {
       ctx += `${i + 1}. [${t.severity}] 来自 ${t.source_ip} trapOID=${t.trap_oid} @ ${snFmtTime(t.received_at)}\n`;
     });
-    openAIAssist({ task: "trap_diagnosis", title: I18N.t("snmp.ai_trap_title", "🤖 AI Trap 诊断"), mode: "analyze", context: ctx.slice(0, 14000) });
+    openAIAssist({ task: "trap_diagnosis", title: I18N.t("snmp.ai_trap_title", "AI Trap 诊断"), mode: "analyze", context: ctx.slice(0, 14000) });
   } else {
     if (!snDevices.length) { alert(I18N.t("snmp.no_devices", "暂无设备数据")); return; }
     let ctx = `主机 ${hn}\n` + snDevicesToText(snDevices);
-    openAIAssist({ task: "snmp_diagnosis", title: I18N.t("snmp.ai_dev_title", "🤖 AI 网络设备诊断"), mode: "analyze", context: ctx.slice(0, 14000) });
+    openAIAssist({ task: "snmp_diagnosis", title: I18N.t("snmp.ai_dev_title", "AI 网络设备诊断"), mode: "analyze", context: ctx.slice(0, 14000) });
   }
 }
 

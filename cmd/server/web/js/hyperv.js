@@ -132,7 +132,7 @@ async function loadHyperVPanel() {
 function hvDupBannerHTML() {
   if (!HV_STALE_TOTAL) return "";
   return `<div class="hw-dup-bar">
-    <span>⚠ ${esc(hvT("hyperv.dup_found", "检测到重复宿主机清单"))}
+    <span>${esc(hvT("hyperv.dup_found", "检测到重复宿主机清单"))}
       ${HV_STALE_TOTAL} ${esc(hvT("hyperv.dup_stale_hint", "条可清理（Agent 重装会换主机 ID，旧 Hyper-V 清单会残留）"))}</span>
     <button class="btn sm danger" data-hvcleanup="1">${esc(hvT("hyperv.dup_clean", "清理"))}</button>
   </div>`;
@@ -256,7 +256,7 @@ function hvToolbar(totalHosts, totalVMs, totalBad) {
       <option value="abnormal"${HV_FILTER.status === "abnormal" ? " selected" : ""}>${esc(hvT("hyperv.attention", "需关注"))}</option>
     </select>
     <button data-hvrefresh="1" class="btn sm" title="${esc(hvT("hyperv.refresh", "刷新"))}">↻</button>
-    <button type="button" class="btn sm ai-assist-btn" data-hvai-fleet="1" title="${esc(hvT("hyperv.ai_fleet_title", "AI 分析整体 Hyper-V 清单"))}"><span class="ai-assist-btn-ic">🤖</span>${esc(hvT("hyperv.ai_diag", "AI 诊断"))}</button>
+    <button type="button" class="btn sm ai-assist-btn" data-hvai-fleet="1" title="${esc(hvT("hyperv.ai_fleet_title", "AI 分析整体 Hyper-V 清单"))}"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(hvT("hyperv.ai_diag", "AI 诊断"))}</button>
     <span class="rtx-count">${hvT("hyperv.summary", "宿主机")} ${totalHosts} · ${hvT("hyperv.vm", "虚拟机")} ${totalVMs}${totalBad ? ` · ${hvT("hyperv.attention", "需关注")} ${totalBad}` : ""}</span>
   </div>
   ${hvDupBannerHTML()}`;
@@ -440,7 +440,7 @@ function hvDetailFor(inv, g) {
     <span class="hv-dot ${hvDotClass(g)}"></span>
     <span class="title">${esc(g.name)}</span>
     ${hvStateBadge(g)}
-    <button type="button" class="btn sm ai-assist-btn" data-hvai="1" title="${esc(hvT("hyperv.ai_vm_title", "AI 分析该虚拟机运行状态"))}" style="margin-left:8px"><span class="ai-assist-btn-ic">🤖</span>${esc(hvT("hyperv.ai_diag", "AI 诊断"))}</button>
+    <button type="button" class="btn sm ai-assist-btn" data-hvai="1" title="${esc(hvT("hyperv.ai_vm_title", "AI 分析该虚拟机运行状态"))}" style="margin-left:8px"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(hvT("hyperv.ai_diag", "AI 诊断"))}</button>
     ${termBtn}
     ${g.linked_host_id ? `<a class="hv-link" data-hvjump="${esc(g.linked_host_id)}" data-hvname="${esc(g.linked_host_name || g.name)}" style="margin-left:auto">${esc(hvT("hyperv.open_host", "打开纳管主机"))} ↗</a>` : ""}
   </div>${ops}`;
@@ -693,7 +693,7 @@ function hvOpenSelectedAI() {
   if (typeof openAIAssist !== "function") { toast(hvT("hyperv.ai_unavailable", "AI 面板未就绪"), "err"); return; }
   openAIAssist({
     task: "hyperv_ops_plan",
-    title: "🤖 AI Hyper-V 运维 · " + (sel.g.name || "VM"),
+    title: "AI Hyper-V 运维 · " + (sel.g.name || "VM"),
     mode: "analyze",
     context: hvVmToText(sel.inv, sel.g).slice(0, 14000),
     hint: hvT("hyperv.ai_hint", "正在分析该虚拟机并生成可执行动作…"),
@@ -710,7 +710,7 @@ function hvOpenFleetAI() {
   if (typeof openAIAssist !== "function") { toast(hvT("hyperv.ai_unavailable", "AI 面板未就绪"), "err"); return; }
   openAIAssist({
     task: "hyperv_ops_plan",
-    title: "🤖 AI Hyper-V 清单运维",
+    title: "AI Hyper-V 清单运维",
     mode: "analyze",
     context: hvFleetToText(),
     hint: hvT("hyperv.ai_fleet_hint", "正在分析整体虚拟化面并生成可执行动作…"),

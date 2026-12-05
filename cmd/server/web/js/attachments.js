@@ -17,10 +17,10 @@ function attachChipsHTML(atts, opts){
     // supplied and was put into the href unescaped (attribute injection).
     if (a.kind==="image" && a.data && /^[A-Za-z0-9+/=\s]+$/.test(a.data) && /^image\/(png|jpe?g|gif|webp|bmp|avif)$/i.test(a.mime || "image/png")) {
       const mime = esc(a.mime || "image/png");
-      return `<a class="attach-chip img" href="data:${mime};base64,${esc(String(a.data).replace(/\s+/g, ""))}" target="_blank" rel="noopener" title="${name}">🖼 ${name}${rem?`<button type="button" data-att-rm="${i}" aria-label="移除">✕</button>`:""}</a>`;
+      return `<a class="attach-chip img" href="data:${mime};base64,${esc(String(a.data).replace(/\s+/g, ""))}" target="_blank" rel="noopener" title="${name}"><svg class=ico aria-hidden=true><use href=#i-image></use></svg> ${name}${rem?`<button type="button" data-att-rm="${i}" aria-label="移除">✕</button>`:""}</a>`;
     }
     const tip = esc(String(a.text||"").slice(0,240));
-    return `<span class="attach-chip file" title="${tip}">📄 ${name}${rem?`<button type="button" data-att-rm="${i}" aria-label="移除">✕</button>`:""}</span>`;
+    return `<span class="attach-chip file" title="${tip}"><svg class=ico aria-hidden=true><use href=#i-file></use></svg> ${name}${rem?`<button type="button" data-att-rm="${i}" aria-label="移除">✕</button>`:""}</span>`;
   }).join("")}</div>`;
 }
 

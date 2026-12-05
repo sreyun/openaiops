@@ -49,7 +49,7 @@ function ensureAIAssistPanel() {
   mask.innerHTML = `
     <div class="ai-assist-panel" role="dialog" aria-modal="true" aria-labelledby="aiAssistTitle">
       <div class="ai-assist-head">
-        <span class="ai-assist-icon">🤖</span>
+        <span class="ai-assist-icon"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>
         <span class="ai-assist-title" id="aiAssistTitle" data-i18n="assist.title">AI 辅助</span>
         <button class="ai-assist-close" id="aiAssistClose" data-i18n-title="assist.close" title="关闭">×</button>
       </div>
@@ -68,9 +68,9 @@ function ensureAIAssistPanel() {
         </div>
       </div>
       <div class="ai-assist-actions" id="aiAssistActions">
-        <button class="btn sm danger" id="aiAssistStop" data-i18n="assist.stop" style="display:none" title="停止生成">⏹ 停止</button>
-        <button class="btn sm ai-assist-fb" id="aiAssistUp" data-i18n-title="assist.fb_up" title="这次结果有用（强化记忆）" style="display:none">👍</button>
-        <button class="btn sm ai-assist-fb" id="aiAssistDown" data-i18n-title="assist.fb_down" title="这次结果没用" style="display:none">👎</button>
+        <button class="btn sm danger" id="aiAssistStop" data-i18n="assist.stop" style="display:none" title="停止生成"><svg class=ico aria-hidden=true><use href=#i-stop></use></svg> 停止</button>
+        <button class="btn sm ai-assist-fb" id="aiAssistUp" data-i18n-title="assist.fb_up" title="这次结果有用（强化记忆）" style="display:none"><svg class=ico aria-hidden=true><use href=#i-thumb-up></use></svg></button>
+        <button class="btn sm ai-assist-fb" id="aiAssistDown" data-i18n-title="assist.fb_down" title="这次结果没用" style="display:none"><svg class=ico aria-hidden=true><use href=#i-thumb-down></use></svg></button>
         <button class="btn primary sm" id="aiAssistApply" data-i18n="assist.apply_to_input" style="display:none">应用</button>
         <button class="btn sm" id="aiAssistCopy" data-i18n="assist.copy" style="display:none">复制</button>
         <span class="ai-assist-export" id="aiAssistExportWrap" style="display:none">
@@ -112,7 +112,7 @@ function ensureAIAssistPanel() {
     if (result === false) return;
     if (typeof toast === "function") {
       toast(result.learning_queued
-        ? tA("assist.fb_marked_helpful", "已标记为有用 👍，AI 会记住")
+        ? tA("assist.fb_marked_helpful", "已标记为有用 ，AI 会记住")
         : tA("assist.fb_recorded_no_memory", "反馈已记录；持久记忆不可用，本次未进入跨会话学习"), result.learning_queued ? "ok" : "warn");
     }
     markAssistFeedbackDone();
@@ -283,7 +283,7 @@ async function runAIAssist() {
     if (runId !== _aiAssistState.runId) return;
     if (raf) { cancelAnimationFrame(raf); raf = null; }
     if (_aiAssistState.abort && e && e.name === "AbortError") {
-      body.innerHTML = `<div class="ai-assist-hint">⏹ ${esc(tA("assist.stopped", "已停止生成"))}</div>${answer ? renderAIMarkdown(answer) : ""}`;
+      body.innerHTML = `<div class="ai-assist-hint"><svg class=ico aria-hidden=true><use href=#i-stop></use></svg> ${esc(tA("assist.stopped", "已停止生成"))}</div>${answer ? renderAIMarkdown(answer) : ""}`;
       setAssistStatus(tA("assist.stopped", "已停止生成"));
       if (answer) { _aiAssistState.lastAnswer = answer; onAIAssistDone(); }
     } else {
@@ -314,7 +314,7 @@ function onAIAssistDone() {
   document.getElementById("aiAssistCopy").style.display = has ? "" : "none";
   document.getElementById("aiAssistRegen").style.display = (has && _aiAssistState.mode === "generate") ? "" : "none";
   document.getElementById("aiAssistApply").style.display = (has && _aiAssistState.applyTo) ? "" : "none";
-  // 采纳/评价反馈（学习闭环）：有结果就展示 👍/👎
+  // 采纳/评价反馈（学习闭环）：有结果就展示 /
   document.getElementById("aiAssistUp").style.display = has ? "" : "none";
   document.getElementById("aiAssistDown").style.display = has ? "" : "none";
   document.getElementById("aiAssistExportWrap").style.display = has ? "inline-flex" : "none";
@@ -388,7 +388,7 @@ async function runAIFollowup() {
   const qEl = document.createElement("div");
   qEl.className = "ai-fu-q";
   qEl.style.cssText = "font-weight:600;margin-bottom:6px";
-  qEl.textContent = "🧑 " + q;
+  qEl.textContent = "" + q;
   const aEl = document.createElement("div");
   aEl.className = "ai-fu-a";
   aEl.innerHTML = `<div class="ai-thinking"><span class="ai-thinking-dots"><span></span><span></span><span></span></span> <span class="ai-thinking-text">${esc(tA("assist.thinking", "正在思考…"))}</span></div>`;
@@ -450,7 +450,7 @@ async function runAIFollowup() {
     if (runId !== _aiAssistState.runId) return;
     if (raf) { cancelAnimationFrame(raf); raf = null; }
     if (_aiAssistState.abort && e && e.name === "AbortError") {
-      aEl.innerHTML = answer ? renderAIMarkdown(answer) : `<div class="ai-assist-hint">⏹ ${esc(tA("assist.stopped", "已停止生成"))}</div>`;
+      aEl.innerHTML = answer ? renderAIMarkdown(answer) : `<div class="ai-assist-hint"><svg class=ico aria-hidden=true><use href=#i-stop></use></svg> ${esc(tA("assist.stopped", "已停止生成"))}</div>`;
       if (answer) {
         _aiAssistState.lastInput = q;
         _aiAssistState.lastAnswer = answer;
@@ -472,7 +472,7 @@ async function runAIFollowup() {
   }
 }
 
-// onFollowupDone：追问出结果后，重新展示 👍/👎/复制（针对最新一轮）并激活代码块复制。
+// onFollowupDone：追问出结果后，重新展示 //复制（针对最新一轮）并激活代码块复制。
 function onFollowupDone(aEl) {
   const has = !!(_aiAssistState.lastAnswer && _aiAssistState.lastAnswer.trim());
   document.getElementById("aiAssistCopy").style.display = has ? "" : "none";
@@ -510,7 +510,7 @@ function requestAIFeedbackReason(opts) {
   mask.innerHTML = `
     <div class="ai-feedback-prompt-panel" role="dialog" aria-modal="true" aria-labelledby="aiFeedbackReasonTitle" aria-describedby="aiFeedbackReasonHelp">
       <div class="ai-assist-head">
-        <span class="ai-assist-icon" aria-hidden="true">🧭</span>
+        <span class="ai-assist-icon" aria-hidden="true"><svg class=ico aria-hidden=true><use href=#i-compass></use></svg></span>
         <span class="ai-assist-title" id="aiFeedbackReasonTitle"></span>
         <button class="ai-assist-close" id="aiFeedbackReasonClose" type="button" aria-label="关闭">×</button>
       </div>
@@ -681,7 +681,7 @@ async function submitAssistUnhelpful() {
     if (result === false) return;
     if (typeof toast === "function") {
       toast(result.learning_queued
-        ? tA("assist.fb_marked_unhelpful", "已记录问题与避坑经验 👎")
+        ? tA("assist.fb_marked_unhelpful", "已记录问题与避坑经验 ")
         : tA("assist.fb_recorded_no_memory", "反馈已记录；持久记忆不可用，本次未进入跨会话学习"), result.learning_queued ? "ok" : "warn");
     }
     closeAssistFeedback();
@@ -770,7 +770,7 @@ async function exportCurrentAIAssist() {
   if (ok === false && typeof toast === "function") toast(tA("assist.popup_blocked", "浏览器拦截了导出窗口，请允许弹窗后重试"), "warn");
 }
 
-// 评价一次后隐藏 👍/👎，避免重复提交
+// 评价一次后隐藏 /，避免重复提交
 function markAssistFeedbackDone() {
   const up = document.getElementById("aiAssistUp"), down = document.getElementById("aiAssistDown");
   if (up) up.style.display = "none";
@@ -800,5 +800,5 @@ function extractFirstCodeBlock(text) {
 
 // 小工具：生成一个统一样式的「AI 辅助」按钮 HTML（供各模块内联使用）
 function aiAssistBtnHTML(label, extraClass) {
-  return `<button type="button" class="btn sm ai-assist-btn ${extraClass || ""}"><span class="ai-assist-btn-ic">🤖</span>${esc(label || "AI 辅助")}</button>`;
+  return `<button type="button" class="btn sm ai-assist-btn ${extraClass || ""}"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(label || "AI 辅助")}</button>`;
 }

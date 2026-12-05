@@ -15,6 +15,9 @@
    ============================================================ */
 "use strict";
 
+/** 线性 SVG 图标（index.html 内联 sprite #iconSprite，1.5px 线宽，跟随文字颜色）。 */
+const svgIcon = name => `<svg class="ico" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+
 /* ===== 表单控件可访问名称兜底 =====
    大量搜索框 / 筛选框只有占位符（不少由脚本动态生成，且占位符随语言切换），读屏软件读不出用途。
    对没有 <label>、aria-label、aria-labelledby 的 input / select / textarea，用占位符（无则 title）

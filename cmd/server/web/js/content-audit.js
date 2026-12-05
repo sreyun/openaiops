@@ -208,7 +208,7 @@ function renderCA(container, events) {
     const methodBadge = e.protocol === "tls"
       ? `<span class="nf-proto" style="background:var(--bg3);color:var(--muted)">TLS 元数据</span>`
       : (e.method ? `<span class="nf-proto nf-proto-tcp">${esc(e.method)}</span>` : `<span class="nf-proto" style="background:var(--bg3);color:var(--muted)">仅响应</span>`);
-    html += `<td>${methodBadge}<div style="margin-top:3px;color:var(--muted);font-size:10px">${esc(e.capture_backend || "legacy")} · ${esc(e.body_mode || "legacy")}</div></td>`;
+    html += `<td>${methodBadge}<div style="margin-top:3px;color:var(--muted);font-size:11px">${esc(e.capture_backend || "legacy")} · ${esc(e.body_mode || "legacy")}</div></td>`;
     html += `<td class="nf-num">${e.status ? esc(String(e.status)) : "—"}</td>`;
     html += `<td>${promptCell(e)}</td>`;
     html += `<td>${responseCell(e)}</td>`;
@@ -318,7 +318,7 @@ function caToText() {
   const fullBody = typeof isAdmin === "function" && isAdmin();
   const lines = [`主机：${hn}　内容审计记录 ${evs.length} 条（其中敏感命中 ${sensN} 条）。${fullBody ? "含正文摘要。" : "正文已脱敏（仅元数据）。"}`];
   evs.slice(0, 30).forEach((e, i) => {
-    lines.push(`\n[${i + 1}] ${e.src_ip || "?"} → ${e.host || e.dst_ip || "?"}${e.path || ""} ${e.method || ""} ${e.status || ""}${e.sensitive ? `　⚠敏感命中: ${e.sensitive}` : ""}`);
+    lines.push(`\n[${i + 1}] ${e.src_ip || "?"} → ${e.host || e.dst_ip || "?"}${e.path || ""} ${e.method || ""} ${e.status || ""}${e.sensitive ? `　敏感命中: ${e.sensitive}` : ""}`);
     if (fullBody) {
       if (e.body) lines.push(`  请求: ${String(e.body).slice(0, 400)}`);
       if (e.resp_body) lines.push(`  响应: ${String(e.resp_body).slice(0, 400)}`);

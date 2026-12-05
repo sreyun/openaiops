@@ -303,7 +303,7 @@ function renderDashList(list) {
   if (!list.length) {
     const emptyMsg = DASH_LIST.length
       ? I18N.t("empty.no_dash_match", "没有匹配的仪表盘。")
-      : "还没有仪表盘。点右上角「✨ AI 生成」用一句话生成，「导入 Grafana」按看板 ID 一键拉取（如 1860 Node Exporter Full），或「新建仪表盘」自定义面板 —— 面板查询直接走所选数据源。";
+      : "还没有仪表盘。点右上角「AI 生成」用一句话生成，「导入 Grafana」按看板 ID 一键拉取（如 1860 Node Exporter Full），或「新建仪表盘」自定义面板 —— 面板查询直接走所选数据源。";
     wrap.innerHTML = `<div class="empty-box">${esc(emptyMsg)}</div>`;
     return;
   }
@@ -313,7 +313,7 @@ function renderDashList(list) {
     const logo = d.logo_url || (d.appearance && d.appearance.logo_url) || "";
     const ic = logo
       ? `<img class="dash-card-logo" src="${esc(logo)}" alt="" loading="lazy">`
-      : `<span class="dash-card-ic ${isAI ? "ai" : isG ? "gf" : ""}">${isAI ? "✨" : "▦"}</span>`;
+      : `<span class="dash-card-ic ${isAI ? "ai" : isG ? "gf" : ""}">${isAI ? svgIcon("bot") : "▦"}</span>`;
     return `<div class="dash-card" data-dash="${esc(d.id)}">
       <div class="dash-card-hd">
         ${ic}
@@ -490,8 +490,8 @@ function renderDashDetail() {
         <div class="dash-bar-actions">
           <span class="dash-ai-actions">
             <button class="btn ghost sm" id="dashAnalyzeBtn" title="基于当前时间范围生成可追问、可导出的 AI 诊断报告">✦ AI 诊断</button>
-            <button class="btn ghost sm" id="dashOptimizeBtn" title="AI 评审 → 查询干跑 → 差异预览 → 人工确认">✨ AI 优化</button>
-            <button class="btn ghost sm" id="dashTicketBtn" title="AI 研判 → 可编辑工单草案 → 人工确认">🎫 AI 建单</button>
+            <button class="btn ghost sm" id="dashOptimizeBtn" title="AI 评审 → 查询干跑 → 差异预览 → 人工确认"><svg class=ico aria-hidden=true><use href=#i-sparkles></use></svg> AI 优化</button>
+            <button class="btn ghost sm" id="dashTicketBtn" title="AI 研判 → 可编辑工单草案 → 人工确认"><svg class=ico aria-hidden=true><use href=#i-ticket></use></svg> AI 建单</button>
           </span>
           <button class="btn ghost sm" id="dashFullscreenBtn" title="全屏预览看板（Esc 退出）">⛶ 全屏</button>
           <button class="btn ghost sm" id="dashExportBtn" title="导出看板视觉 / 数据 / JSON 模板">⇩ 导出</button>
@@ -541,7 +541,7 @@ function renderPanels() {
     const dsTag = p.datasource ? `<span class="dash-panel-ds" title="面板数据源">${esc(dsLabel(p.datasource))}</span>` : "";
     const zoomBtn = (p.type !== "text" && p.type !== "unsupported")
       ? `<button type="button" class="mini-btn" data-pact="zoom" data-id="${p.id}" title="放大查看组件">⛶</button>` : "";
-    const aiBtn = (p.type !== "text" && p.type !== "unsupported") ? `<button class="mini-btn" data-pact="ai" data-id="${p.id}" title="AI 解读此面板">🔍</button>` : "";
+    const aiBtn = (p.type !== "text" && p.type !== "unsupported") ? `<button class="mini-btn" data-pact="ai" data-id="${p.id}" title="AI 解读此面板"><svg class=ico aria-hidden=true><use href=#i-search></use></svg></button>` : "";
     // 仅时序类面板提供预测/环比/同比；Top-N 柱图等瞬时面板不展示，避免误开未来轴
     const trendTypes = { timeseries: 1, graph: 1 };
     const tr = DASH_PANEL_TREND[p.id] || {};
@@ -1037,10 +1037,10 @@ function dashSortLimit(items, p, fallback) {
 }
 
 const DASH_COMING_SOON = {
-  nodegraph: { icon: "🕸", title: "网络拓扑", desc: "节点关系 / 依赖拓扑可视化即将支持" },
-  geomap: { icon: "🗺", title: "地理热力", desc: "地理分布与区域热力即将支持" },
-  flamegraph: { icon: "🔥", title: "火焰图", desc: "CPU / 函数耗时剖析即将支持" },
-  news: { icon: "📰", title: "资讯", desc: "RSS / 新闻面板即将支持" }
+  nodegraph: { icon: svgIcon("map"), title: "网络拓扑", desc: "节点关系 / 依赖拓扑可视化即将支持" },
+  geomap: { icon: svgIcon("map"), title: "地理热力", desc: "地理分布与区域热力即将支持" },
+  flamegraph: { icon: svgIcon("flame"), title: "火焰图", desc: "CPU / 函数耗时剖析即将支持" },
+  news: { icon: svgIcon("file"), title: "资讯", desc: "RSS / 新闻面板即将支持" }
 };
 
 function renderDashComingSoon(body, p) {
@@ -1086,7 +1086,7 @@ async function loadPanelContent(p, body, chartKey, loadSeq) {
     if (wrap) {
       wrap.querySelector(".dash-coming-title").textContent = "暂不支持的面板类型";
       wrap.querySelector(".dash-coming-desc").textContent = "已保留原始类型与查询，导入不丢数据";
-      wrap.querySelector(".dash-coming-icon").textContent = "⚠";
+      wrap.querySelector(".dash-coming-icon").innerHTML = svgIcon("alert");
     }
     return;
   }
@@ -2480,9 +2480,9 @@ function renderPanelTargets() {
   if (!wrap) return;
   wrap.innerHTML = PANEL_TARGETS_DRAFT.map((t, i) => `
     <div class="panel-target-row">
-      <input type="text" class="mono" data-tgt-expr="${i}" placeholder="PromQL，如 rate(node_cpu_seconds_total[$__interval])，不会写就点右侧 ✨" value="${esc(t.expr)}" style="flex:2">
+      <input type="text" class="mono" data-tgt-expr="${i}" placeholder="PromQL，如 rate(node_cpu_seconds_total[$__interval])，不会写就点右侧 " value="${esc(t.expr)}" style="flex:2">
       <input type="text" data-tgt-legend="${i}" placeholder="图例 {{instance}}（可空）" value="${esc(t.legend)}" style="flex:1">
-      <button class="mini-btn" data-tgt-ai="${i}" title="AI 生成查询（用大白话描述需求）">✨</button>
+      <button class="mini-btn" data-tgt-ai="${i}" title="AI 生成查询（用大白话描述需求）"><svg class=ico aria-hidden=true><use href=#i-sparkles></use></svg></button>
       <button class="mini-btn del" data-tgt-del="${i}" title="删除">✕</button>
     </div>`).join("");
 }
@@ -2500,18 +2500,18 @@ async function aiGenPromQL(i) {
   const dsID = ty === "logs" ? $("panelDS").value : ($("panelDS").value || (CUR_DASH && CUR_DASH.datasource) || "");
   let ctx;
   let task = "promql";
-  let title = "✨ AI 生成 PromQL";
+  let title = "AI 生成 PromQL";
   let placeholder = "用大白话描述你要查什么，如：这台主机CPU使用率 / MySQL每秒查询数 / 磁盘剩余空间百分比 / HTTP 5xx 错误率";
   if (ty === "logs") {
     task = "logql";
-    title = "✨ AI 生成 LogQL";
+    title = "AI 生成 LogQL";
     ctx = "目标：为日志面板生成 LogQL（数据源为 Loki）。请用常见 Loki 标签选择器 + 过滤/解析。";
     placeholder = "如：nginx 最近的 5xx 错误日志";
   } else if (ty === "table" && isSQLDashDS(dsID)) {
     const ds = dsById(dsID);
     const dialect = ds && ds.type === "mysql" ? "MySQL" : "PostgreSQL";
     task = "pgsql";
-    title = "✨ AI 生成 " + dialect + " SQL";
+    title = "AI 生成 " + dialect + " SQL";
     ctx = `目标：为表格面板生成只读 SQL。\n方言：${dialect}\n数据源 id=${dsID}\n数据源类型：${ds ? ds.type : "sql"}\n数据库：${ds && ds.database ? ds.database : "（未指定）"}\n仅 SELECT/WITH，默认 LIMIT。`;
     placeholder = "如：列出当前活跃会话 / 统计各表行数估计 / 查询最近慢语句";
   } else {
@@ -3111,7 +3111,7 @@ async function panelDigest(p) {
 async function aiAnalyzePanel(p) {
   if (!p) return;
   const digest = await panelDigest(p);
-  openAIAssist({ task: "chart_analysis", title: "🔍 AI 解读 · " + (p.title || "面板"), mode: "analyze", context: digest, hint: "AI 正在解读该面板数据…" });
+  openAIAssist({ task: "chart_analysis", title: "AI 解读 · " + (p.title || "面板"), mode: "analyze", context: digest, hint: "AI 正在解读该面板数据…" });
 }
 // buildDashDigestClient：在前端逐面板抓取当前数据汇成看板级摘要——关键：用真实选中的变量值
 // （DASH_VARVALS），修复服务端摘要因 d.Vars.Current 为空、$变量被替换成空而查不到数据的问题。
@@ -3169,7 +3169,7 @@ async function aiOptimizeDash() {
   } catch (e) {}
   const ctx = dashStructureClient() + "\n\n【各面板实时数据】\n" + (await buildDashDigestClient()) + metricsHint;
   openAIAssist({
-    task: "dashboard_optimize", title: "✨ AI 优化 · " + CUR_DASH.name, mode: "analyze",
+    task: "dashboard_optimize", title: "AI 优化 · " + CUR_DASH.name, mode: "analyze",
     context: ctx, hint: "AI 正在评审看板并给出优化建议…",
     applyLabel: "应用优化到看板",
     applyTo: async (code) => {
@@ -3220,7 +3220,7 @@ function reviewAndApplyDashAI(review) {
   const warnings = [...(review.preview.warnings || [])];
   if ((review.preview.dry_run_empty || []).length) warnings.push("无数据组件：" + review.preview.dry_run_empty.join("、"));
   const warn = $("dashAIReviewWarnings");
-  warn.innerHTML = warnings.length ? warnings.map(x => `<div>⚠ ${esc(x)}</div>`).join("") : "✓ 查询干跑通过，未发现阻断项";
+  warn.innerHTML = warnings.length ? warnings.map(x => `<div><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> ${esc(x)}</div>`).join("") : "✓ 查询干跑通过，未发现阻断项";
   warn.className = "dash-review-warnings " + (warnings.length ? "warn" : "ok");
   openMask("dashAIReviewMask");
   return new Promise(resolve => { DASH_AI_REVIEW_RESOLVE = resolve; });

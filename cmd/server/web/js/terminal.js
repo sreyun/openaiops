@@ -1383,7 +1383,7 @@ function openTerminalReplay(sessionId, hostname) {
 function playReplay() {
   if (!REPLAY || REPLAY.playing) return;
   REPLAY.playing = true;
-  const btn = $("replayPlayBtn"); if (btn) btn.textContent = "⏸";
+  const btn = $("replayPlayBtn"); if (btn) btn.innerHTML = svgIcon("pause");
   const st = $("replayStatus"); if (st) { st.textContent = I18N.t("ui.playing"); st.className = "term-status on"; }
   scheduleNextFrame();
 }

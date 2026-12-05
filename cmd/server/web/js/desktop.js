@@ -145,7 +145,7 @@ function renderDesktopShell(id, name) {
               <button type="button" class="btn sm ghost" data-desk-act="chord" data-desk-chord="win_l">${esc(I18N.t("desktop.win_l", "Win+L"))}</button>
               <button type="button" class="btn sm ghost" data-desk-act="chord" data-desk-chord="ctrl_shift_esc">${esc(I18N.t("desktop.taskmgr", "任务管理器"))}</button>
             </div>
-            <button type="button" class="btn sm" id="deskClipSend" title="${esc(I18N.t("desktop.clip_send"))}">📋</button>
+            <button type="button" class="btn sm" id="deskClipSend" title="${esc(I18N.t("desktop.clip_send"))}"><svg class=ico aria-hidden=true><use href=#i-file></use></svg></button>
             <button type="button" class="btn sm" id="deskFullscreen" title="${esc(I18N.t("desktop.fullscreen"))}">⛶</button>
             <button type="button" class="btn sm" id="deskSessions">${esc(I18N.t("desktop.sessions"))}</button>
             <button type="button" class="btn sm" id="deskDisconnect">${esc(I18N.t("desktop.disconnect"))}</button>

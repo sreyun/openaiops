@@ -967,7 +967,7 @@ function renderSQLSlowReport(rep) {
       </div>
       <div class="ds-actions">
         <button type="button" class="btn sm" data-sqlslow="use" data-idx="${idx}">${esc(sqlT("sql.slow_use", "填入工作台"))}</button>
-        <button type="button" class="btn sm ai-assist-btn" data-sqlslow="ai" data-idx="${idx}"><span class="ai-assist-btn-ic">🤖</span>${esc(sqlT("sql.ai_optimize_short", "AI 深度优化"))}</button>
+        <button type="button" class="btn sm ai-assist-btn" data-sqlslow="ai" data-idx="${idx}"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(sqlT("sql.ai_optimize_short", "AI 深度优化"))}</button>
       </div>
     </div>`;
   });
@@ -1223,7 +1223,7 @@ function renderSQLAnalyze(j) {
     const rows = hits.map(h => `<tr>
       <td>${esc(h.table || "")}</td><td>${esc(h.access_type || "")}</td><td>${esc(h.key || "—")}</td>
       <td>${esc(String(h.rows != null ? h.rows : ""))}</td>
-      <td>${h.full_scan_risk ? "⚠" : (h.key ? "✓" : "")}</td>
+      <td>${h.full_scan_risk ? "" : (h.key ? "✓" : "")}</td>
     </tr>`).join("");
     explainHTML = `<div class="sql-opt-block"><div class="sql-opt-head">EXPLAIN</div>
       <div class="sql-explain-summary">${esc(a.summary || "")}</div>
@@ -1926,7 +1926,7 @@ function renderSQLExplain(j) {
     <td>${esc(h.possible_keys || "—")}</td>
     <td>${esc(String(h.rows != null ? h.rows : ""))}</td>
     <td>${esc(String(h.filtered != null ? h.filtered : ""))}</td>
-    <td>${h.full_scan_risk ? "⚠" : (h.key ? "✓" : "")}</td>
+    <td>${h.full_scan_risk ? "" : (h.key ? "✓" : "")}</td>
   </tr>`).join("");
   const planBlock = j.plan
     ? `<details class="sql-raw" open><summary>PostgreSQL TEXT Plan</summary><pre class="mono">${esc(j.plan)}</pre></details>`
@@ -2141,7 +2141,7 @@ function renderSQLConnList() {
   const list = $("sqlConnList");
   if (!list) return;
   if (!SQL_CONNS.length) {
-    list.innerHTML = `<div class="ds-empty"><span class="ds-empty-icon">🗄</span>${esc(sqlT("sql.conn_empty", "还没有 MySQL 连接。管理员可添加只读账号用于 EXPLAIN。"))}</div>`;
+    list.innerHTML = `<div class="ds-empty"><span class="ds-empty-icon"><svg class=ico aria-hidden=true><use href=#i-database></use></svg></span>${esc(sqlT("sql.conn_empty", "还没有 MySQL 连接。管理员可添加只读账号用于 EXPLAIN。"))}</div>`;
     return;
   }
   list.innerHTML = SQL_CONNS.map(c => {

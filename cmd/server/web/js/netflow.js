@@ -68,7 +68,7 @@ function renderNetFlowPanel() {
   });
   html += `</select>`;
   html += `<button class="nf-btn" data-nfact="refresh">${I18N.t("common.refresh", "刷新")}</button>`;
-  html += `<button class="nf-btn nf-ai-btn" data-nfact="ai" title="${esc(I18N.t("netflow.ai_hint", "AI 分析该主机流量并沉淀记忆"))}">🤖 ${esc(I18N.t("ai.analyze", "AI 分析"))}</button>`;
+  html += `<button class="nf-btn nf-ai-btn" data-nfact="ai" title="${esc(I18N.t("netflow.ai_hint", "AI 分析该主机流量并沉淀记忆"))}"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg> ${esc(I18N.t("ai.analyze", "AI 分析"))}</button>`;
   html += `</div>`;
 
   if (nfTrafficHosts.length === 0) {

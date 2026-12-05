@@ -94,13 +94,13 @@ async function loadCICDRuns() {
       const c = CICD_CONNS.find(x => x.id === k);
       return `${c ? c.name : k}: ${errs[k]}`;
     }).join("；");
-    if (errBox) errBox.textContent = errTxt ? ("⚠ " + errTxt) : "";
+    if (errBox) errBox.textContent = errTxt ? ("" + errTxt) : "";
     renderCICDRuns();
   } catch (e) {
     list.innerHTML = "";
     if (empty) {
       empty.style.display = "";
-      empty.innerHTML = `<span class="ds-empty-icon">⚠️</span>读取流水线失败：${esc(e.message)}`;
+      empty.innerHTML = `<span class="ds-empty-icon"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg></span>读取流水线失败：${esc(e.message)}`;
     }
   }
 }
@@ -114,8 +114,8 @@ function renderCICDRuns() {
       empty.style.display = "";
       // 有连接但无记录 vs 未接入连接，提示文案不同。
       empty.innerHTML = CICD_CONNS.length
-        ? `<span class="ds-empty-icon">🔍</span>没有符合条件的流水线记录。可调整筛选条件，或点「刷新」重新同步。`
-        : `<span class="ds-empty-icon">🔁</span>还没有流水线记录。先在「连接管理」接入 GitLab / GitHub / Gitee 项目（需要可读流水线的访问令牌），即可在这里统一查看、触发与失败诊断。`;
+        ? `<span class="ds-empty-icon"><svg class=ico aria-hidden=true><use href=#i-search></use></svg></span>没有符合条件的流水线记录。可调整筛选条件，或点「刷新」重新同步。`
+        : `<span class="ds-empty-icon"><svg class=ico aria-hidden=true><use href=#i-repeat></use></svg></span>还没有流水线记录。先在「连接管理」接入 GitLab / GitHub / Gitee 项目（需要可读流水线的访问令牌），即可在这里统一查看、触发与失败诊断。`;
     }
     return;
   }
@@ -131,7 +131,7 @@ function renderCICDRuns() {
     if (admin) {
       if (r.status === "failed" || r.status === "canceled") acts.push(`<button class="btn sm" type="button" data-cicd-act="retry" data-i="${i}">重跑</button>`);
       if (running) acts.push(`<button class="btn sm warn" type="button" data-cicd-act="cancel" data-i="${i}">取消</button>`);
-      if (r.status === "failed") acts.push(`<button class="btn sm" type="button" data-cicd-act="diagnose" data-i="${i}">🤖 诊断</button>`);
+      if (r.status === "failed") acts.push(`<button class="btn sm" type="button" data-cicd-act="diagnose" data-i="${i}"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg> 诊断</button>`);
     }
     if (r.web_url) acts.push(`<a class="btn sm" href="${esc(r.web_url)}" target="_blank" rel="noopener">打开 ↗</a>`);
     return `<div class="cicd-run">
@@ -145,8 +145,8 @@ function renderCICDRuns() {
         <div class="cicd-run-line2 mono">
           <span>${esc(r.ref || "-")}</span>
           ${r.sha ? `<span title="${esc(r.sha)}">${esc(String(r.sha).slice(0, 7))}</span>` : ""}
-          ${r.actor ? `<span>👤 ${esc(r.actor)}</span>` : ""}
-          ${r.duration_sec ? `<span>⏱ ${esc(fmtDur(r.duration_sec))}</span>` : ""}
+          ${r.actor ? `<span><svg class=ico aria-hidden=true><use href=#i-user></use></svg> ${esc(r.actor)}</span>` : ""}
+          ${r.duration_sec ? `<span><svg class=ico aria-hidden=true><use href=#i-clock></use></svg> ${esc(fmtDur(r.duration_sec))}</span>` : ""}
           ${r.created_at ? `<span>${esc(fmtDateTime(r.created_at))}</span>` : ""}
         </div>
       </div>
@@ -199,7 +199,7 @@ async function openCICDDetail(run) {
         ${cicdStatusBadge(job.status)}
         <b>${esc(job.name)}</b>
         ${job.stage ? `<span class="muted">[${esc(job.stage)}]</span>` : ""}
-        ${job.duration_sec ? `<span class="mono muted">⏱ ${esc(fmtDur(job.duration_sec))}</span>` : ""}
+        ${job.duration_sec ? `<span class="mono muted"><svg class=ico aria-hidden=true><use href=#i-clock></use></svg> ${esc(fmtDur(job.duration_sec))}</span>` : ""}
         ${job.failure_note ? `<span class="cicd-job-note">${esc(job.failure_note)}</span>` : ""}
         <button class="btn sm" type="button" data-cicd-job="${ji}" style="margin-left:auto">日志</button>
       </div>`).join("");
@@ -290,7 +290,7 @@ function renderCICDConnList() {
           <span class="badge info">${esc(c.provider)}</span>
           <b>${esc(c.name)}</b>
           <span class="mono muted">${esc(c.project)}</span>
-          ${c.base_url ? `<span class="mono muted" title="${esc(c.base_url)}">🏠 自托管</span>` : ""}
+          ${c.base_url ? `<span class="mono muted" title="${esc(c.base_url)}"><svg class=ico aria-hidden=true><use href=#i-home></use></svg> 自托管</span>` : ""}
           ${c.enabled ? "" : `<span class="badge">已停用</span>`}
           ${sync}
         </div>
@@ -355,10 +355,10 @@ async function testCICDConn() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(collectCICDConn())
     }));
-    out.textContent = j.ok ? `✅ ${j.message || "连接成功"}` : `❌ ${j.error || "连接失败"}`;
+    out.textContent = j.ok ? `${j.message || "连接成功"}` : `${j.error || "连接失败"}`;
     out.style.color = j.ok ? "var(--ok-txt)" : "var(--crit-txt)";
   } catch (e) {
-    out.textContent = "❌ " + e.message;
+    out.textContent = "" + e.message;
     out.style.color = "var(--crit-txt)";
   }
 }

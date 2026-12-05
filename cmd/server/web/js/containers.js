@@ -365,7 +365,7 @@ function ctPaintDetail(row) {
       ${allowWrite ? `<button type="button" class="btn sm primary" data-ct-tty="1" data-host="${ctEsc(row.host_id)}" data-id="${ctEsc(row.id)}" data-name="${ctEsc(row.name)}" data-hostname="${ctEsc(row.host_name)}">${ctEsc(ctT("containers.tty", "交互终端"))}</button>
       <button type="button" class="btn sm" data-ct-exec="1" data-host="${ctEsc(row.host_id)}" data-id="${ctEsc(row.id)}" data-name="${ctEsc(row.name)}">${ctEsc(ctT("containers.exec", "短命令"))}</button>` : ""}
       <button type="button" class="btn sm" data-ct-hostterm="${ctEsc(row.host_id)}" data-ct-hostname="${ctEsc(row.host_name)}">${ctEsc(ctT("containers.host_term", "宿主机终端"))}</button>
-      <button type="button" class="btn sm ai-assist-btn" data-ct-ai="1"><span class="ai-assist-btn-ic">🤖</span>${ctEsc(ctT("ai.analyze", "AI 分析"))}</button>
+      <button type="button" class="btn sm ai-assist-btn" data-ct-ai="1"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${ctEsc(ctT("ai.analyze", "AI 分析"))}</button>
     </div>
     <div class="ct-kv">
       <div><span>${ctEsc(ctT("containers.col_image", "镜像"))}</span><code class="mono">${ctEsc(row.image || "—")}</code></div>

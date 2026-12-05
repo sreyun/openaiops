@@ -104,7 +104,7 @@ async function loadPromWrite() {
     const url = location.origin + (d.path || "/api/v1/prom/write");
     el.innerHTML = `
       <div class="field"><label>接收令牌（Bearer） <span class="tag">${enabled ? "已启用" : "空 = 禁用接收"}</span></label>
-        <div class="token-gen-row"><input type="password" id="promWriteToken" autocomplete="off" placeholder="${enabled ? "已设置（点生成可重置）" : "点生成一串强随机令牌"}" value="${enabled ? "****" : ""}"><button class="btn sm" id="promGenBtn" type="button" title="生成高强度随机令牌">🎲 生成</button><button class="btn sm primary" id="promSaveBtn" type="button">保存</button></div>
+        <div class="token-gen-row"><input type="password" id="promWriteToken" autocomplete="off" placeholder="${enabled ? "已设置（点生成可重置）" : "点生成一串强随机令牌"}" value="${enabled ? "****" : ""}"><button class="btn sm" id="promGenBtn" type="button" title="生成高强度随机令牌"><svg class=ico aria-hidden=true><use href=#i-repeat></use></svg> 生成</button><button class="btn sm primary" id="promSaveBtn" type="button">保存</button></div>
       </div>
       <div class="hint" style="margin-top:8px">推送地址：<code>${esc(url)}</code>　鉴权头：<code>Authorization: Bearer &lt;令牌&gt;</code>。任何 exporter/telegraf/categraf/OTel Collector 配 remote_write 指向此地址即可 → 直落 VM（由 VM 解 protobuf+snappy）。</div>`;
   } catch (e) { el.innerHTML = `<div class="empty-line">加载失败：${esc(e)}</div>`; }

@@ -1307,7 +1307,7 @@ function checksToText() {
   return (head + lines.join("\n")).slice(0, 12000);
 }
 
-// 「🤖 AI 分析」：对当前所有拨测项的可用性/时延/证书/丢包做整体研判，结果自动进入 RAG 记忆闭环
+// 「AI 分析」：对当前所有拨测项的可用性/时延/证书/丢包做整体研判，结果自动进入 RAG 记忆闭环
 safeAddEventListener("checksAIBtn", "click", () => {
   if (typeof openAIAssist !== "function") { if (typeof toast === "function") toast(I18N.t("assist.unavailable", "AI 面板未就绪"), "err"); return; }
   openAIAssist({ task: "checks_diagnosis", mode: "analyze", title: I18N.t("assist.title_checks", "AI · 拨测监控分析"), context: checksToText() });
@@ -1342,7 +1342,7 @@ async function loadCheckHistory() {
   const ctrl = `${renderChartControls(custom ? -1 : range, "crange")}
     <button class="chip-btn ${custom ? "active" : ""}" data-chk-custom-toggle title="${I18N.t("time.custom_range", "自定义时间范围")}">${I18N.t("time.custom", "自定义")}</button>
     ${typeof forecastChipHTML === "function" ? forecastChipHTML("checks") : ""}
-    <button type="button" class="chip-btn ai-assist-btn" data-chk-ai title="${I18N.t("hosts.ai_analyze_title", "用 AI 解读该拨测近期趋势")}"><span class="ai-assist-btn-ic">🤖</span>${I18N.t("hosts.ai_analyze", "AI 分析")}</button>
+    <button type="button" class="chip-btn ai-assist-btn" data-chk-ai title="${I18N.t("hosts.ai_analyze_title", "用 AI 解读该拨测近期趋势")}"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${I18N.t("hosts.ai_analyze", "AI 分析")}</button>
     <span class="chart-custom-range" id="chkCustomPanel"${custom ? "" : " hidden"}>
       <input type="datetime-local" id="chkCustomFrom" class="dt-input" value="${toLocalDatetimeValue(from > 0 ? from : now - 3600)}">
       <span class="dt-sep">→</span>
@@ -2207,7 +2207,7 @@ function openUserEdit(user) {
 async function usersAction(name, act) {
   if (act === "del") {
     // 两步确认：防止误删敏感操作
-    if (!confirm(`⚠ 确定删除用户「${name}」？\n\n该操作不可撤销，该用户的所有会话将立即失效。\n如需继续，请点击「确定」。`)) return;
+    if (!confirm(`确定删除用户「${name}」？\n\n该操作不可撤销，该用户的所有会话将立即失效。\n如需继续，请点击「确定」。`)) return;
     const r = await fetch(`${API}/users/${encodeURIComponent(name)}`, { method: "DELETE" });
     const j = await r.json().catch(() => ({}));
     if (r.ok) { toast(I18N.t("toast.user_deleted"), "ok"); loadUsers(); } else toast(j.error || I18N.t("toast.delete_failed"), "err");
@@ -2345,7 +2345,7 @@ function showRecoverResult(purpose, result) {
     toast(I18N.t("toast.username_recovered"), "ok");
     body.innerHTML = `
       <div class="mfa-desc" style="margin-bottom:14px">${I18N.t("recover.username_recovered")}</div>
-      <div class="field"><input type="text" value="${esc(result.username)}" readonly style="font-weight:700;font-size:16px;text-align:center;cursor:pointer" data-act="copy-input" title="${I18N.t('toast.copied')}"></div>
+      <div class="field"><input type="text" value="${esc(result.username)}" readonly style="font-weight:600;font-size:16px;text-align:center;cursor:pointer" data-act="copy-input" title="${I18N.t('toast.copied')}"></div>
       <div class="mfa-foot"><button class="btn primary" id="rcClose" type="button">${I18N.t("recover.back_to_login")}</button></div>`;
     $("rcClose").onclick = () => $("recoverMask").classList.remove("show");
   } else {

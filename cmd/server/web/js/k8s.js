@@ -354,7 +354,7 @@ function paintK8sPods() {
   }
   const id = k8sClusterId();
   panel.innerHTML = k8sToolbarHTML({ phase: true, count: `${items.length}/${K8S_CACHE.pods.length}` }) +
-    `<div style="margin:0 0 10px"><button type="button" class="btn sm ai-assist-btn" id="k8sPodsAI"><span class="ai-assist-btn-ic">🤖</span>${esc(k8sT("ai.analyze", "AI 分析"))}</button></div>` +
+    `<div style="margin:0 0 10px"><button type="button" class="btn sm ai-assist-btn" id="k8sPodsAI"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(k8sT("ai.analyze", "AI 分析"))}</button></div>` +
     body + k8sPagerHTML("pods");
   k8sWireToolbar(paintK8sPods);
   k8sWirePager("pods");
@@ -570,7 +570,7 @@ async function renderK8sPanel(pageReq) {
         <div class="sec-stat"><div class="sec-stat-n">${esc(String(nodes.ready || 0))}<span class="k8s-kpi-den">/${esc(String(nodes.total || 0))}</span></div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_nodes", "节点 Ready"))}</div></div>
         <div class="sec-stat"><div class="sec-stat-n">${esc(String(pods.running || 0))}<span class="k8s-kpi-den">/${esc(String(pods.total || 0))}</span></div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_pods", "Pod Running"))}</div></div>
         <div class="sec-stat"><div class="sec-stat-n">${esc(String(deps.total || 0))}</div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_deployments", "Deployments"))}</div></div>
-        <div class="sec-stat"><div class="sec-stat-n mono" style="font-size:15px">${esc(String(ver))}</div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_version", "版本"))}</div></div>
+        <div class="sec-stat"><div class="sec-stat-n mono" style="font-size:16px">${esc(String(ver))}</div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_version", "版本"))}</div></div>
       </div>
       <p class="ws-help" style="margin-top:4px">${esc(k8sT("k8s.overview_hint", "使用上方命名空间筛选，并在 Pods / Deployments / Events 标签中搜索与操作。"))}</p>`;
       return;

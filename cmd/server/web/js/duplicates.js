@@ -26,7 +26,7 @@ async function loadDuplicates(onDone) {
 function dupBannerHTML() {
   if (!DUP_STATE.stale_total) return "";
   return `<div class="hw-dup-bar">
-    <span>⚠ ${esc(dupT("hardware.dup_found", "检测到重复主机记录"))}
+    <span>${esc(dupT("hardware.dup_found", "检测到重复主机记录"))}
       ${DUP_STATE.stale_total} ${esc(dupT("hardware.dup_stale_hint", "条可清理（Agent 重装会生成新的主机 ID，旧记录会一直残留）"))}</span>
     <button class="btn sm" data-dupact="detail">${esc(dupT("hardware.dup_detail", "查看"))}</button>
     <button class="btn sm danger" data-dupact="clean">${esc(dupT("hardware.dup_clean", "清理"))}</button>

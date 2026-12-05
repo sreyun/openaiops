@@ -361,7 +361,7 @@ function hostCard(h) {
   const disksHtml = disks.length
     ? disks.map(d => {
         const shortPath = shortenMountPath(d.path);
-        const label = I18N.t("ui.disk_label") + " " + esc(shortPath) + (d.percent >= 90 ? " ⚠" : "");
+        const label = I18N.t("ui.disk_label") + " " + esc(shortPath) + (d.percent >= 90 ? " " : "");
         return bar(label, d.percent, d.percent.toFixed(1) + "% · " + fmtGB(d.used) + "/" + fmtGB(d.total) + I18N.t("unit.gb"), undefined, d.path);
       }).join("")
     : bar(I18N.t("ui.disk"), m.disk_percent || 0, (m.disk_percent || 0).toFixed(1) + "% · " + fmtGB(m.disk_used || 0) + "/" + fmtGB(m.disk_total || 0) + I18N.t("unit.gb"), "disk");
@@ -376,7 +376,7 @@ function hostCard(h) {
     const name = esc((g.name || "GPU").slice(0, 22));
     // 只对温度/硬件降频亮警示：满载时撞功耗墙（sw_power_cap）是常态，亮了只会是噪音。
     const badThr = (g.throttle_reasons || []).filter(r => r !== "sw_power_cap");
-    const thr = badThr.length ? ` <span class="warn" title="${esc(badThr.join(", "))}">⚠</span>` : "";
+    const thr = badThr.length ? ` <span class="warn" title="${esc(badThr.join(", "))}"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg></span>` : "";
     return `<div class="metric gpu"><div class="row"><span class="label">GPU${idx} ${name}${thr}</span>
       <span class="val mono">${(g.util_percent || 0).toFixed(0)}%${memTxt}${tempTxt}${powerTxt}</span></div>
       <div class="bar"><div class="fill" style="width:${util}%;background:${usageColor(g.util_percent || 0)}"></div></div></div>`;
@@ -391,9 +391,9 @@ function hostCard(h) {
   }
   const loadTitle = I18N.t("section.load_avg") + (h.os === "windows" ? I18N.t("misc.windows_approx") : "");
   const lastCell = !h.online
-    ? `<span class="g offline-tag" title="${I18N.t("section.last_seen")} ${fmtDateTime(h.last_seen)}">⚠ ${I18N.t("ui.offline_status")} ${ago(h.last_seen)}</span>`
+    ? `<span class="g offline-tag" title="${I18N.t("section.last_seen")} ${fmtDateTime(h.last_seen)}"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> ${I18N.t("ui.offline_status")} ${ago(h.last_seen)}</span>`
     : h.stale
-      ? `<span class="g stale-tag" title="${I18N.t("section.data_stale")}，${I18N.t("section.last_seen")} ${fmtDateTime(h.last_seen)}">⚠ ${I18N.t("ui.data")} ${ago(h.last_seen)}</span>`
+      ? `<span class="g stale-tag" title="${I18N.t("section.data_stale")}，${I18N.t("section.last_seen")} ${fmtDateTime(h.last_seen)}"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> ${I18N.t("ui.data")} ${ago(h.last_seen)}</span>`
       : `<span class="g">${I18N.t("ui.running")} ${fmtUptime(m.uptime || 0)}</span>`;
   const agentVer = (typeof agentVersionBadgeHTML === "function") ? agentVersionBadgeHTML(h) : "";
   // 内核版本跟在 Agent 版本后面，同一行。内核串可以很长（"6.12.100+deb13-amd64"），
@@ -442,10 +442,10 @@ function hostCard(h) {
     ${chips}
     <div class="foot">
       <span class="g">↑<span class="mono">${fmtRate(m.net_sent_rate || 0)}</span> ↓<span class="mono">${fmtRate(m.net_recv_rate || 0)}</span></span>
-      <span class="g">💾<span class="mono">${I18N.t("ui.disk_read")} ${fmtIORate(m.disk_read_rate || 0)}</span> <span class="mono">${I18N.t("ui.disk_write")} ${fmtIORate(m.disk_write_rate || 0)}</span></span>
-      <span class="g">💿<span class="mono">${fmtIOPS((m.disk_read_iops || 0) + (m.disk_write_iops || 0))} ${I18N.t("unit.iops")}</span></span>
-      <span class="g">🔗<span class="mono">${m.net_conns || 0}</span> ${I18N.t("section.connections")}</span>
-      <span class="g">📊<span class="mono">${m.proc_count || 0}</span> ${I18N.t("section.processes")}</span>
+      <span class="g"><svg class=ico aria-hidden=true><use href=#i-database></use></svg><span class="mono">${I18N.t("ui.disk_read")} ${fmtIORate(m.disk_read_rate || 0)}</span> <span class="mono">${I18N.t("ui.disk_write")} ${fmtIORate(m.disk_write_rate || 0)}</span></span>
+      <span class="g"><svg class=ico aria-hidden=true><use href=#i-database></use></svg><span class="mono">${fmtIOPS((m.disk_read_iops || 0) + (m.disk_write_iops || 0))} ${I18N.t("unit.iops")}</span></span>
+      <span class="g"><svg class=ico aria-hidden=true><use href=#i-link></use></svg><span class="mono">${m.net_conns || 0}</span> ${I18N.t("section.connections")}</span>
+      <span class="g"><svg class=ico aria-hidden=true><use href=#i-chart></use></svg><span class="mono">${m.proc_count || 0}</span> ${I18N.t("section.processes")}</span>
       ${lastCell}
     </div>
   </div>`;
@@ -490,9 +490,9 @@ function hostRow(h) {
   const isStale = h.online && h.stale;
   const statusCls = !h.online ? "offline" : isStale ? "stale" : "online";
   const last = !h.online
-    ? `<span class="hrow-status offline" title="${I18N.t("section.last_seen")} ${fmtDateTime(h.last_seen)}">⚠ ${I18N.t("ui.offline_status")} ${ago(h.last_seen)}</span>`
+    ? `<span class="hrow-status offline" title="${I18N.t("section.last_seen")} ${fmtDateTime(h.last_seen)}"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> ${I18N.t("ui.offline_status")} ${ago(h.last_seen)}</span>`
     : isStale
-      ? `<span class="hrow-status stale" title="${I18N.t('section.data_stale')}">⚠ ${ago(h.last_seen)}</span>`
+      ? `<span class="hrow-status stale" title="${I18N.t('section.data_stale')}"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> ${ago(h.last_seen)}</span>`
       : `<span class="hrow-status online">${I18N.t("ui.running")} ${fmtUptime(m.uptime || 0)}</span>`;
   const termBtn = (h.online && TERMINAL_ENABLED)
     ? `<button class="term-btn" data-act="term" title="${I18N.t('ui.remote_terminal')}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></button>`
@@ -1923,7 +1923,7 @@ function historySourceBanner(src, reason) {
   const why = historyReasonText(reason) || (v === "ram"
     ? I18N.t("section.history_ram_only_why", "未启用持久化时序库（VictoriaMetrics）")
     : I18N.t("section.history_vm_miss_why", "持久化时序库没有返回数据"));
-  return `<div class="hint warn history-src-warn">⚠ ${esc(why)}。` +
+  return `<div class="hint warn history-src-warn">${esc(why)}。` +
     I18N.t("section.history_ram_risk", "当前曲线来自内存缓存，服务重启后这段历史会全部消失") +
     ` <a href="#" data-history-diag="1">${I18N.t("section.history_diag", "查看时序库健康")}</a>` +
     `</div>`;
@@ -1949,7 +1949,7 @@ async function openHistoryDiagnostics(anchorEl) {
       [I18N.t("section.vm_probe", "现场探测 count(aiops_cpu_percent)"), d.probe_ok === false ? I18N.t("section.vm_probe_failed", "查询失败") : String(d.probe_series_count ?? "-")],
       [I18N.t("section.vm_oldest", "时序库里最早的数据"), d.oldest_data_label || "-"],
     ];
-    box.innerHTML = `<div style="font-weight:600;margin-bottom:6px">⚠ ${esc(String(d.verdict || ""))}</div>` +
+    box.innerHTML = `<div style="font-weight:600;margin-bottom:6px"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> ${esc(String(d.verdict || ""))}</div>` +
       rows.slice(1).map(([k, v]) => `<div><span style="opacity:.75">${esc(k)}：</span>${esc(String(v))}</div>`).join("");
   } catch (e) {
     anchorEl.textContent = I18N.t("section.history_diag", "查看时序库健康");
@@ -2019,7 +2019,7 @@ function renderDetailToolbar(from, to) {
         ${renderChartControls(DETAIL_CUSTOM ? -1 : DETAIL_TIME_RANGE, "range")}
         <button type="button" class="chip-btn ${DETAIL_CUSTOM ? "active" : ""}" data-custom-toggle title="${I18N.t("time.custom_range", "自定义时间范围")}">${I18N.t("time.custom", "自定义")}</button>
         ${typeof forecastChipHTML === "function" ? forecastChipHTML("host-detail") : ""}
-        <button type="button" class="chip-btn ai-assist-btn" id="detailAIBtn" title="${I18N.t("hosts.ai_analyze_title","用 AI 解读该主机近期指标趋势")}"><span class="ai-assist-btn-ic">🤖</span>${I18N.t("hosts.ai_analyze","AI 分析")}</button>
+        <button type="button" class="chip-btn ai-assist-btn" id="detailAIBtn" title="${I18N.t("hosts.ai_analyze_title","用 AI 解读该主机近期指标趋势")}"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${I18N.t("hosts.ai_analyze","AI 分析")}</button>
         <span class="chart-custom-range" id="detailCustomPanel"${DETAIL_CUSTOM ? "" : " hidden"}>
           <input type="datetime-local" id="detailCustomFrom" class="dt-input" value="${f}">
           <span class="dt-sep">→</span>
@@ -3072,7 +3072,7 @@ function analyzeHostDetailAI() {
   }
   openAIAssist({
     task: "chart_analysis",
-    title: "🤖 AI 主机分析 · " + (DETAIL_HOST_NAME || DETAIL_HOST_ID),
+    title: "AI 主机分析 · " + (DETAIL_HOST_NAME || DETAIL_HOST_ID),
     mode: "analyze",
     context: lines.join("\n"),
     hint: I18N.t("hosts.ai_analyzing", "AI 正在解读主机近期指标…"),
@@ -4022,7 +4022,7 @@ function openChartZoom(src) {
   if (tools) {
     const scope = (ZOOM_CTX && ZOOM_CTX.forecastScope) || src.forecastScope || "";
     const fc = (scope && typeof forecastChipHTML === "function") ? forecastChipHTML(scope) : "";
-    const ai = `<button type="button" class="chip-btn ai-assist-btn" data-zoom-ai title="${I18N.t("hosts.ai_analyze_title", "用 AI 解读当前趋势图")}"><span class="ai-assist-btn-ic">🤖</span>${I18N.t("hosts.ai_analyze", "AI 分析")}</button>`;
+    const ai = `<button type="button" class="chip-btn ai-assist-btn" data-zoom-ai title="${I18N.t("hosts.ai_analyze_title", "用 AI 解读当前趋势图")}"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${I18N.t("hosts.ai_analyze", "AI 分析")}</button>`;
     tools.innerHTML = fc + ai;
   }
   renderZoomRangeControls();

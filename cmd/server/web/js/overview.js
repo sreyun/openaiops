@@ -303,8 +303,8 @@ function renderAlerts(alerts) {
       statusBadge = `<span class="badge status-badge status-silence">${I18N.t("alert.silenced")}</span>`;
       actions = `<button class="alert-action" data-action="clear" ${actAttrs} title="${I18N.t("alert.clear_status")}">↩</button>`;
     } else {
-      actions = `<button class="alert-action" data-action="ack" ${actAttrs} title="${I18N.t("alert.acknowledge")}">✔</button>` +
-        `<button class="alert-action" data-action="silence" ${actAttrs} title="${I18N.t("alert.silence")}">🔇</button>`;
+      actions = `<button class="alert-action" data-action="ack" ${actAttrs} title="${I18N.t("alert.acknowledge")}"><svg class=ico aria-hidden=true><use href=#i-check-circle></use></svg></button>` +
+        `<button class="alert-action" data-action="silence" ${actAttrs} title="${I18N.t("alert.silence")}"><svg class=ico aria-hidden=true><use href=#i-mute></use></svg></button>`;
     }
     const statusClass = a.status ? ` status-${esc(a.status)}` : "";
     return `<div class="row-item ${esc(a.level)}${statusClass}" tabindex="0" data-key="${esc(alertKey(a))}">
@@ -322,7 +322,7 @@ function renderAlerts(alerts) {
     const hay = [a.hostname, a.ip, a.group, a.message, a.host_id, a.type, a.scope, a.level].filter(Boolean).join(" ");
     return matchesSearchTokens(hay, ALERT_SEARCH);
   });
-  const empty = `<div class="empty-line">✅ ${I18N.t("empty.no_alerts")}</div>`;
+  const empty = `<div class="empty-line"><svg class=ico aria-hidden=true><use href=#i-check-circle></use></svg> ${I18N.t("empty.no_alerts")}</div>`;
   const filterEmpty = `<div class="empty-line">${I18N.t("empty.no_alerts_filtered")}</div>`;
   // 告警页与概览迷你列表共用差量更新，避免全量 innerHTML 闪烁。
   // 只画当前页：生产环境的告警面是上万条，全量进 DOM 就是把标签页冻住。
