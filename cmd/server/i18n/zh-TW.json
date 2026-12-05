@@ -25,6 +25,7 @@
   "auth.global_mfa_required": "管理員已啟用全域兩步驗證策略，請完成綁定後登入",
   "auth.unauthorized": "未授權",
   "auth.relay_unauthorized": "中繼金鑰驗證失敗",
+  "auth.demo_locked": "示範帳號為所有訪客共用，不支援修改密碼、資料與二次驗證設定",
   "auth.must_change_password": "管理員已重設您的密碼，請立即修改密碼",
   "auth.init_not_required": "無需初始化：帳戶已完成安全設定",
   "login.sms_not_available": "簡訊驗證碼登入功能即將上線，請使用使用者名稱或手機號+密碼登入",

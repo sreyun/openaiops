@@ -1,0 +1,104 @@
+# AIOps demo (docker compose). Images are built from prebuilt binaries; no source here.
+#   cd /opt/aiops-demo && docker compose up -d
+#   docker compose logs -f aiops-server
+#   docker compose down            # stop, data kept (add -v to drop the Postgres volume)
+# Public URL: https://aiops.demo.sreyun.com (1Panel site -> 127.0.0.1:8529).
+# Demo account: AIOPS_DEMO_USER / AIOPS_DEMO_PASSWORD in .env (shown on the login page,
+# reset on every restart). Admin password: ./data/.admin_initial_password (root only).
+name: aiops-demo
+
+services:
+  aiops-server:
+    image: aiops-server:${AIOPS_IMAGE_TAG}
+    container_name: aiops-demo-server
+    ports:
+      # Local only: published through the 1Panel OpenResty site (HTTPS).
+      - "127.0.0.1:${AIOPS_HTTP_PORT:-8529}:8529"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - AIOPS_VM_URL=http://victoriametrics:8428
+      - AIOPS_POSTGRES_DSN=postgres://aiops:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/aiops?sslmode=disable
+      - AIOPS_SECRET_KEY=${AIOPS_SECRET_KEY:?set in .env}
+      - AIOPS_INSTALL_TOKEN=${AIOPS_INSTALL_TOKEN:-}
+      # Behind the reverse proxy: take the visitor IP from X-Real-IP (rate limits, audit).
+      - AIOPS_TRUST_PROXY=true
+      - AIOPS_PUBLIC_URL=${AIOPS_PUBLIC_URL:-}
+      - AIOPS_DEMO_USER=${AIOPS_DEMO_USER:-}
+      - AIOPS_DEMO_PASSWORD=${AIOPS_DEMO_PASSWORD:-}
+      - AIOPS_DEMO_ROLE=${AIOPS_DEMO_ROLE:-operator}
+    depends_on:
+      victoriametrics:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:latest
+    container_name: aiops-demo-vm
+    command:
+      - "-storageDataPath=/vmdata"
+      - "-retentionPeriod=3"
+      - "-httpListenAddr=:8428"
+    volumes:
+      - ./vm-data:/vmdata
+    restart: unless-stopped
+
+  postgres:
+    image: pgvector/pgvector:pg18
+    container_name: aiops-demo-pg
+    command: ["postgres", "-c", "max_connections=250", "-c", "shared_buffers=256MB"]
+    environment:
+      - POSTGRES_USER=aiops
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set in .env}
+      - POSTGRES_DB=aiops
+      - TZ=${TZ:-Asia/Shanghai}
+    volumes:
+      - aiops-pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aiops -d aiops"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # Sample host so the demo has live data: runs unprivileged in a read-only
+  # container (no host mounts, no privileged mode, capabilities dropped).
+  aiops-agent:
+    image: aiops-agent:${AIOPS_IMAGE_TAG}
+    container_name: aiops-demo-agent
+    hostname: aiops-demo-node
+    depends_on:
+      aiops-server:
+        condition: service_healthy
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - AIOPS_SERVER=http://aiops-server:8529
+      - AIOPS_TOKEN=${AIOPS_INSTALL_TOKEN:-}
+      - AIOPS_TOKEN_FILE=/app/server-data/.install_token
+      - AIOPS_STATE_FILE=/app/data/agent_state.json
+      - AIOPS_CATEGORY=Demo
+      - AIOPS_MACHINE_ID=aiops-demo-agent
+    volumes:
+      - aiops-agent-data:/app/data
+      - ./data:/app/server-data:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - FOWNER
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M,mode=1777
+      - /home/aiops:size=32M,mode=1777,uid=10001,gid=10001
+    restart: unless-stopped
+
+volumes:
+  aiops-pgdata:
+  aiops-agent-data:

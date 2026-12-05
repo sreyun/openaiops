@@ -205,7 +205,11 @@ func (s *Server) handleSSOLoginInfo(w http.ResponseWriter, r *http.Request) {
 	if ssoWecomReady(cfg.Wecom) {
 		out = append(out, item{ID: ssoProviderWecom, Name: "企业微信", LoginURL: "/api/v1/auth/wecom/login"})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"providers": out})
+	resp := map[string]any{"providers": out}
+	if demo := s.demoLoginInfo(); demo != nil {
+		resp["demo"] = demo
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func ssoProviderReady(p SSOProviderConfig) bool {

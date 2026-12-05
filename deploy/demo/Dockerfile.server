@@ -1,0 +1,16 @@
+# Runtime-only image: the server binary and agent downloads are prebuilt,
+# so no source code enters the build context or the image.
+FROM alpine:3.23
+RUN apk add --no-cache ca-certificates tzdata zip curl unzip postgresql18-client
+WORKDIR /app
+COPY aiops-server /app/aiops-server
+COPY dist/ /app/dist/
+COPY plugins.tar /tmp/plugins.tar
+RUN cd /tmp && tar -xf plugins.tar && zip -qr /app/dist/plugins.zip plugins/ \
+ && rm -rf /tmp/plugins /tmp/plugins.tar && chmod 0755 /app/aiops-server
+EXPOSE 8529
+HEALTHCHECK --interval=15s --timeout=5s --retries=3 CMD wget -qO- http://127.0.0.1:8529/healthz || exit 1
+VOLUME ["/app/data"]
+ENV AIOPS_BACKUP_DIR=/app/data/backups
+ENTRYPOINT ["/app/aiops-server"]
+CMD ["-addr", ":8529", "-config", "/app/data/server_config.json", "-dist", "/app/dist"]

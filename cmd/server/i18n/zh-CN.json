@@ -25,6 +25,7 @@
   "auth.global_mfa_required": "管理员已启用全局两步验证策略，请完成绑定后登录",
   "auth.unauthorized": "未授权",
   "auth.relay_unauthorized": "中继密钥验证失败",
+  "auth.demo_locked": "演示账号为所有访客共用，不支持修改密码、资料与二次验证设置",
   "auth.must_change_password": "管理员已重置您的密码，请立即修改密码",
   "auth.init_not_required": "无需初始化：账户已完成安全设置",
   "login.sms_not_available": "短信验证码登录功能即将上线，请使用用户名或手机号+密码登录",
