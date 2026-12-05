@@ -462,7 +462,7 @@ function hwRenderDetail() {
 // 空表头会让人误以为是采集坏了。
 function hwSection(title, count, bodyHTML) {
   return `<div class="hw-sec">
-    <div class="hw-sec-head"><h4>${esc(title)}</h4>${count !== null ? `<span class="hw-sec-count">${count}</span>` : ""}</div>
+    <div class="hw-sec-head"><h3>${esc(title)}</h3>${count !== null ? `<span class="hw-sec-count">${count}</span>` : ""}</div>
     ${bodyHTML || `<div class="hw-sec-empty">${esc(hwT("hardware.no_parts", "该机型未上报此类部件"))}</div>`}
   </div>`;
 }
@@ -533,7 +533,7 @@ function hwDetailHTML(it, sd, m) {
   // ── 异常项置顶（重点突出，明确到具体部件）──
   if (s.bads.length) {
     // 计数用半角括号：全角括号在英文界面里是突兀的中文标点
-    html += `<div class="hw-bad-box"><h4>⚠ ${esc(hwT("hardware.needs_attention", "需要关注"))} (${s.bads.length})</h4>` +
+    html += `<div class="hw-bad-box"><h3>⚠ ${esc(hwT("hardware.needs_attention", "需要关注"))} (${s.bads.length})</h3>` +
       hwTable([hwT("hardware.part", "部件"), hwT("hardware.name", "名称"), hwT("hardware.reading", "读数"), hwT("hardware.status", "状态")],
         s.bads.map(b => `<tr class="${hwBadCls(b.status)}"><td>${esc(b.kind)}</td><td>${esc(b.name)}</td><td>${esc(b.reading)}</td><td>${hwSevChip(b.status)}</td></tr>`)) +
       `</div>`;
@@ -558,7 +558,7 @@ function hwDetailHTML(it, sd, m) {
   // ── 历史曲线 ──
   const wrap = id => `<div class="chart-wrap"><canvas id="${id}" width="1000" height="200"></canvas>
     <button class="chart-enlarge" data-hwchart="${id}" title="${esc(hwT("ui.zoom_preview", "放大预览"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button></div>`;
-  html += `<div class="hw-sec"><div class="hw-sec-head"><h4>${esc(hwT("hardware.history", "历史曲线"))}</h4></div>
+  html += `<div class="hw-sec"><div class="hw-sec-head"><h3>${esc(hwT("hardware.history", "历史曲线"))}</h3></div>
     <div class="chart-controls">${["1h", "6h", "24h", "7d"].map(r =>
       `<button class="chip-btn ${HW_HIST_RANGE === r ? "active" : ""}" data-hwrange="${r}">${r}</button>`).join("")}
       ${typeof forecastChipHTML === "function" ? forecastChipHTML("hardware") : ""}</div>
@@ -567,7 +567,7 @@ function hwDetailHTML(it, sd, m) {
   html += hwDetailPartsHTML(sd);
 
   // ── 平台侧记录的状态变化（异步填充）──
-  html += `<div class="hw-sec"><div class="hw-sec-head"><h4>${esc(hwT("hardware.events_local", "监控记录的状态变化"))}</h4></div>
+  html += `<div class="hw-sec"><div class="hw-sec-head"><h3>${esc(hwT("hardware.events_local", "监控记录的状态变化"))}</h3></div>
     <div id="hwLocalEvents"><div class="hw-sec-empty">${esc(hwT("hardware.loading", "加载中…"))}</div></div></div>`;
 
   // ── 元信息 ──

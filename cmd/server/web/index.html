@@ -20,6 +20,7 @@
 <link rel="alternate" hreflang="x-default" href="/">
 </head>
 <body>
+<a class="skip-link" href="#mainContent" data-i18n="a11y.skip_main">跳到主内容</a>
 <noscript>
   <div style="position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:24px;background:#f5f7fa;color:#1a2332;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;text-align:center;line-height:1.7">
     <div style="max-width:460px">
@@ -35,7 +36,7 @@
     <div class="brand">
       <div class="logo">AI</div>
       <div class="brand-txt">
-        <h1>AIOps</h1>
+        <div class="brand-name">AIOps</div>
         <div class="sub" data-i18n="brand.sub">主机监控运维平台</div>
       </div>
     </div>
@@ -158,7 +159,7 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
       </button>
       <div class="page-head">
-        <div class="page-title" id="pageTitle">概览</div>
+        <h1 class="page-title" id="pageTitle">概览</h1>
         <div class="page-sub" id="pageSub">集群资源、告警与活动总览</div>
       </div>
       <div class="spacer"></div>
@@ -242,7 +243,7 @@
       </div>
     </header>
 
-    <div class="content">
+    <div class="content" id="mainContent" tabindex="-1">
       <!-- 授权状态横幅：过期/超限会**改变平台行为**（拦新主机、写操作降级），
            必须摆在界面上，而不是等用户操作失败了才发现。由 overview.js 按
            /api/v1/summary 的 license 字段渲染；未开启强制且未装授权时不显示。 -->
@@ -422,7 +423,7 @@
         <!-- 统计与健康小结 -->
         <div class="ov-section" id="ovStatsHealth">
           <div class="ov-section-header">
-            <h3 data-i18n="section.stats_health">统计与健康</h3>
+            <h2 data-i18n="section.stats_health">统计与健康</h2>
             <span class="ov-section-badge" id="statsHealthBadge">—</span>
             <button type="button" class="btn sm ai-assist-btn" id="ovAIBtn" style="margin-left:auto" title="用 AI 分析当前监控看板的整体健康、异常与建议"><span class="ai-assist-btn-ic">🤖</span>AI 分析看板</button>
           </div>
@@ -432,7 +433,7 @@
         <!-- 资源 TOP10 排行榜：多面板横向条形图 -->
         <div class="ov-section" id="ovResourceHeatmap">
           <div class="ov-section-header">
-            <h3 data-i18n="section.resource_heatmap">资源 TOP10 排行榜</h3>
+            <h2 data-i18n="section.resource_heatmap">资源 TOP10 排行榜</h2>
             <span class="ov-section-badge" data-i18n="section.realtime_top10">实时 TOP10</span>
           </div>
           <div class="top-grid" id="topPanels"></div>
@@ -987,7 +988,7 @@
       <div class="mask" id="ctLogMask" data-close>
         <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="ctLogTitle">
           <div class="modal-head">
-            <h3 id="ctLogTitle" data-i18n="containers.logs">容器日志</h3>
+            <h2 id="ctLogTitle" data-i18n="containers.logs">容器日志</h2>
             <button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
           </div>
           <div class="modal-body">
@@ -1027,7 +1028,7 @@
       <div class="mask" id="k8sLogMask" data-close>
         <div class="modal wide">
           <div class="modal-head">
-            <h3 id="k8sLogTitle" data-i18n="k8s.pod_log">Pod 日志</h3>
+            <h2 id="k8sLogTitle" data-i18n="k8s.pod_log">Pod 日志</h2>
             <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
           </div>
           <div class="modal-body">
@@ -1039,7 +1040,7 @@
       <div class="mask" id="k8sScaleMask" data-close>
         <div class="modal">
           <div class="modal-head">
-            <h3 data-i18n="k8s.scale_title">调整副本数</h3>
+            <h2 data-i18n="k8s.scale_title">调整副本数</h2>
             <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
           </div>
           <div class="modal-body">
@@ -1570,7 +1571,7 @@
 <!-- ===== MySQL 连接 添加/编辑 ===== -->
 <div class="mask" id="sqlConnMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3 id="sqlConnModalTitle">添加连接</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="sqlConnModalTitle">添加连接</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <input type="hidden" id="sqlConnId">
       <div class="grid2">
@@ -1643,7 +1644,7 @@
 <!-- ===== 硬件详情弹窗（全量数据 + 重点突出 + 历史曲线） ===== -->
 <div class="mask" id="hwDetailMask" data-close>
   <div class="modal wide">
-    <div class="modal-head"><h3 id="hwDetailTitle">硬件详情</h3>
+    <div class="modal-head"><h2 id="hwDetailTitle">硬件详情</h2>
       <div class="modal-head-actions">
         <button type="button" class="btn sm ai-assist-btn" id="hwAIBtn" title="AI 分析该设备整体运行状态并沉淀记忆"><span class="ai-assist-btn-ic">🤖</span>AI 诊断</button>
         <div class="exp-dd" id="hwExportDD">
@@ -1665,7 +1666,7 @@
 <!-- ===== 数据源 添加/编辑 弹窗 ===== -->
 <div class="mask" id="dataSourceMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3 id="dataSourceModalTitle">添加数据源</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="dataSourceModalTitle">添加数据源</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <input type="hidden" id="dsId">
       <div class="grid2">
@@ -1694,7 +1695,7 @@
 <div class="mask" id="agentUpdateDetailMask" data-close>
   <div class="modal" style="max-width:720px">
     <div class="modal-head">
-      <h3 data-i18n="agent_update.detail_title">Agent 更新任务详情</h3>
+      <h2 data-i18n="agent_update.detail_title">Agent 更新任务详情</h2>
       <button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -1706,7 +1707,7 @@
 <!-- ===== CI/CD 运行详情（阶段 + 日志） ===== -->
 <div class="mask" id="cicdDetailMask" data-close>
   <div class="modal" style="max-width:860px">
-    <div class="modal-head"><h3 id="cicdDetailTitle">运行详情</h3><button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="cicdDetailTitle">运行详情</h2><button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div id="cicdDetailMeta" class="hint" style="margin-bottom:8px"></div>
       <div id="cicdDetailJobs" class="fwd-list" style="margin-bottom:10px"></div>
@@ -1722,7 +1723,7 @@
 <!-- ===== CI/CD 连接 添加/编辑 ===== -->
 <div class="mask" id="cicdConnMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3 id="cicdConnModalTitle">添加 CI/CD 连接</h3><button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="cicdConnModalTitle">添加 CI/CD 连接</h2><button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <input type="hidden" id="cicdConnId">
       <div class="grid2">
@@ -1752,7 +1753,7 @@
 <!-- ===== CI/CD 触发流水线 ===== -->
 <div class="mask" id="cicdTriggerMask" data-close>
   <div class="modal" style="max-width:520px">
-    <div class="modal-head"><h3>触发流水线</h3><button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2>触发流水线</h2><button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div class="field"><label>连接</label><div class="select-wrap"><select id="cicdTriggerConn"></select></div></div>
       <div class="field"><label>分支 / Ref（空 = 连接默认分支）</label><input type="text" id="cicdTriggerRef" class="mono" placeholder="main"></div>
@@ -1764,7 +1765,7 @@
 <div class="mask" id="installMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="install.title">安装 Agent（被监控端）</h3>
+      <h2 data-i18n="install.title">安装 Agent（被监控端）</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -1994,7 +1995,7 @@
 <div class="mask" id="settingsMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="settings.title">告警设置</h3>
+      <h2 data-i18n="settings.title">告警设置</h2>
       <div style="display:flex;align-items:center;gap:8px;margin-left:auto">
         <button class="btn sm" id="settingsAiConfigBtn" type="button" data-i18n="sre.ai_settings" title="打开 AI 设置">AI 设置</button>
         <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
@@ -2195,7 +2196,7 @@
 <div class="mask" id="detailMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 id="detailTitle">主机详情</h3>
+      <h2 id="detailTitle">主机详情</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="detailBody"></div>
@@ -2206,7 +2207,7 @@
 <div class="mask" id="termMask" data-close>
   <div class="modal modal-wide term-modal">
     <div class="modal-head">
-      <h3 id="termTitle">远程终端</h3>
+      <h2 id="termTitle">远程终端</h2>
       <span class="term-status" id="termStatus">连接中…</span>
       <div class="term-ctls">
         <button class="term-ctl" id="termCopyBtn" data-i18n-title="term.ctl_copy" title="复制选中内容（没有选区则复制整屏）" aria-label="复制终端内容">
@@ -2241,7 +2242,7 @@
 <div class="mask" id="desktopMask" data-close>
   <div class="modal desk-modal">
     <div class="modal-head">
-      <h3 id="desktopTitle" data-i18n="desktop.title">远程桌面</h3>
+      <h2 id="desktopTitle" data-i18n="desktop.title">远程桌面</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body desk-modal-body" id="desktopBody"></div>
@@ -2252,7 +2253,7 @@
 <div class="mask" id="termSessionsMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="term.sessions_title">终端会话</h3>
+      <h2 data-i18n="term.sessions_title">终端会话</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -2288,7 +2289,7 @@
 <div class="mask" id="termReplayMask" data-close>
   <div class="modal modal-wide term-modal">
     <div class="modal-head">
-      <h3 id="termReplayTitle">会话回放</h3>
+      <h2 id="termReplayTitle">会话回放</h2>
       <span class="term-status" id="replayStatus">播放中</span>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
@@ -2317,7 +2318,7 @@
 <div class="mask" id="termObserveMask" data-close>
   <div class="modal modal-wide term-modal">
     <div class="modal-head">
-      <h3 id="termObserveTitle">只读旁观</h3>
+      <h2 id="termObserveTitle">只读旁观</h2>
       <span class="term-status" id="observeStatus">连接中…</span>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
@@ -2332,7 +2333,7 @@
 <div class="mask" id="checkHistMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 id="checkHistTitle">监控历史</h3>
+      <h2 id="checkHistTitle">监控历史</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="checkHistBody"></div>
@@ -2343,7 +2344,7 @@
 <div class="mask" id="networkHistMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 id="networkHistTitle">网络历史趋势</h3>
+      <h2 id="networkHistTitle">网络历史趋势</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="networkHistBody"></div>
@@ -2354,7 +2355,7 @@
 <div class="mask" id="caDetailMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 id="caDetailTitle" data-i18n="ca.detail_title">内容审计详情</h3>
+      <h2 id="caDetailTitle" data-i18n="ca.detail_title">内容审计详情</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="caDetailBody"></div>
@@ -2365,7 +2366,7 @@
 <div class="mask" id="chartZoomMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 id="chartZoomTitle">趋势放大</h3>
+      <h2 id="chartZoomTitle">趋势放大</h2>
       <div class="chart-zoom-tools" id="chartZoomTools"></div>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
@@ -2387,7 +2388,7 @@
 <div class="mask" id="dashPanelZoomMask" data-close>
   <div class="modal modal-xl dash-panel-zoom-modal">
     <div class="modal-head">
-      <h3 id="dashPanelZoomTitle">组件放大</h3>
+      <h2 id="dashPanelZoomTitle">组件放大</h2>
       <button class="btn ghost close" data-close-btn data-dash-zoom-close aria-label="关闭">✕</button>
     </div>
     <div class="modal-body dash-panel-zoom-body">
@@ -2401,7 +2402,7 @@
 <div class="mask" id="profileMask" data-close>
   <div class="modal wide">
     <div class="modal-head">
-      <h3 data-i18n="profile.title">个人信息</h3>
+      <h2 data-i18n="profile.title">个人信息</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -2600,7 +2601,7 @@
 <div class="mask" id="aboutMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="about.title">关于我们</h3>
+      <h2 data-i18n="about.title">关于我们</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -2641,14 +2642,14 @@
 <!-- ===== On-call / 变更 简易编辑弹窗 ===== -->
 <div class="mask" id="oncallEditMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3 id="oncallEditTitle">编辑</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="oncallEditTitle">编辑</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body" id="oncallEditBody"></div>
     <div class="modal-foot"><button class="btn primary" id="oncallEditSave">保存</button></div>
   </div>
 </div>
 <div class="mask" id="changeEditMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3 id="changeEditTitle">编辑</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="changeEditTitle">编辑</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body" id="changeEditBody"></div>
     <div class="modal-foot"><button class="btn primary" id="changeEditSave">保存</button></div>
   </div>
@@ -2660,7 +2661,7 @@
 <div class="mask" id="mfaMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 id="mfaTitle">启用两步验证</h3>
+      <h2 id="mfaTitle">启用两步验证</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="mfaBody"></div>
@@ -2671,7 +2672,7 @@
 <div class="mask" id="userEditMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 id="userEditTitle" data-i18n="ui.new_user">新建用户</h3>
+      <h2 id="userEditTitle" data-i18n="ui.new_user">新建用户</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="userEditBody"></div>
@@ -2682,7 +2683,7 @@
 <div class="mask" id="apimonMask" data-close>
   <div class="modal modal-lg">
     <div class="modal-head">
-      <h3 id="apiSysModalTitle">添加业务系统</h3>
+      <h2 id="apiSysModalTitle">添加业务系统</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -2726,7 +2727,7 @@
 <div class="mask" id="apiHistMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 id="apiHistTitle">接口性能历史</h3>
+      <h2 id="apiHistTitle">接口性能历史</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="apiHistBody"></div>
@@ -2737,7 +2738,7 @@
 <div class="mask" id="apiTxnMask" data-close>
   <div class="modal modal-lg">
     <div class="modal-head">
-      <h3 id="apiTxnModalTitle">添加合成事务</h3>
+      <h2 id="apiTxnModalTitle">添加合成事务</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -2769,7 +2770,7 @@
 <div class="mask" id="apiImportMask" data-close>
   <div class="modal modal-lg">
     <div class="modal-head">
-      <h3>导入 OpenAPI / Swagger</h3>
+      <h2>导入 OpenAPI / Swagger</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -2832,7 +2833,7 @@
 <div class="mask" id="apiSlaMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3>SLA 报表 · 近 30 天可用率</h3>
+      <h2>SLA 报表 · 近 30 天可用率</h2>
       <div style="margin-left:auto; display:flex; gap:8px; align-items:center">
         <button class="btn sm" id="apiSlaExportBtn">导出 CSV</button>
         <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
@@ -2846,7 +2847,7 @@
 <div class="mask" id="apiHostsMask" data-close>
   <div class="modal modal-lg">
     <div class="modal-head">
-      <h3 id="apiHostsTitle">承载主机 · 实时指标</h3>
+      <h2 id="apiHostsTitle">承载主机 · 实时指标</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="apiHostsBody"></div>
@@ -2857,7 +2858,7 @@
 <div class="mask" id="ruleMask" data-close>
   <div class="modal modal-lg">
     <div class="modal-head">
-      <h3 id="ruleModalTitle">添加指标告警规则</h3>
+      <h2 id="ruleModalTitle">添加指标告警规则</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -2887,7 +2888,7 @@
 <!-- ===== AI 生成看板弹窗 ===== -->
 <div class="mask" id="dashAIMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3>✨ AI 生成仪表盘</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2>✨ AI 生成仪表盘</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div class="dash-ai-presets" id="dashAIPresets">
         <button type="button" data-dash-ai-preset="host">主机黄金信号</button>
@@ -2912,14 +2913,14 @@
 <!-- ===== AI 看板优化：查询干跑 + 差异预览 + 人工确认 ===== -->
 <div class="mask dash-ai-review-mask" id="dashAIReviewMask">
   <div class="modal modal-lg">
-    <div class="modal-head"><h3>✨ 审阅 AI 优化方案</h3><button class="btn ghost close" id="dashAIReviewClose" aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2>✨ 审阅 AI 优化方案</h2><button class="btn ghost close" id="dashAIReviewClose" aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div class="hint">AI 输出已在服务端完成结构校验与查询干跑。应用前请重点检查删除项、无数据查询和业务语义；确认后才会写入。</div>
       <div id="dashAIReviewSummary"></div>
       <div class="dash-review-grid">
-        <section><h4 class="add">新增</h4><div id="dashAIReviewAdded"></div></section>
-        <section><h4 class="change">调整</h4><div id="dashAIReviewChanged"></div></section>
-        <section><h4 class="remove">删除</h4><div id="dashAIReviewRemoved"></div></section>
+        <section><h3 class="add">新增</h3><div id="dashAIReviewAdded"></div></section>
+        <section><h3 class="change">调整</h3><div id="dashAIReviewChanged"></div></section>
+        <section><h3 class="remove">删除</h3><div id="dashAIReviewRemoved"></div></section>
       </div>
       <div id="dashAIReviewWarnings" class="dash-review-warnings" role="status" aria-live="polite"></div>
     </div>
@@ -2930,7 +2931,7 @@
 <!-- ===== AI 工单草案：人工编辑确认后创建 ===== -->
 <div class="mask" id="dashTicketPreviewMask" data-close>
   <div class="modal modal-lg">
-    <div class="modal-head"><h3>🎫 审阅 AI 工单草案</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2>🎫 审阅 AI 工单草案</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div class="hint">AI 只负责生成草案，不会自动建单。请核对影响范围、证据、优先级和处置建议后确认。</div>
       <div class="grid2">
@@ -2946,7 +2947,7 @@
 <!-- ===== 看板导出（视觉成品 / 数据表 / 诊断报告） ===== -->
 <div class="mask" id="dashExportMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3>⇩ 导出看板</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2>⇩ 导出看板</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div class="field"><label>输出格式</label><div class="select-wrap"><select id="dashExportFormat">
         <optgroup label="看板视觉（所见即所得）">
@@ -2975,7 +2976,7 @@
 <!-- ===== 导入看板模板弹窗 ===== -->
 <div class="mask" id="dashImportMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3>导入看板模板</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2>导入看板模板</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div class="field"><label>grafana.com 看板 ID <span class="tag">仅 Grafana 官方库</span></label><input type="text" id="dashImportId" class="mono" placeholder="如 1860（Node Exporter Full）"></div>
       <div class="hint">支持 AIOps 原生模板、Grafana 及兼容看板 JSON；也可填 grafana.com 数字 ID 在线拉取。大型社区模板（如 1860，100+ 面板）可直接导入。</div>
@@ -2999,7 +3000,7 @@
 <!-- ===== 仪表盘信息编辑弹窗 ===== -->
 <div class="mask" id="dashMetaMask" data-close>
   <div class="modal modal-lg">
-    <div class="modal-head"><h3 id="dashMetaTitle">新建仪表盘</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="dashMetaTitle">新建仪表盘</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <input type="hidden" id="dashMetaId">
       <div class="field"><label>名称</label><input type="text" id="dashMetaName" placeholder="如 主机总览 / MySQL 概览"></div>
@@ -3063,7 +3064,7 @@
 <!-- ===== 面板编辑弹窗（商业 BI：数据 / 显示 / 阈值） ===== -->
 <div class="mask" id="panelEditMask" data-close>
   <div class="modal modal-lg modal-panel-edit">
-    <div class="modal-head"><h3 id="panelEditTitle">编辑面板</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="panelEditTitle">编辑面板</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <input type="hidden" id="panelId">
       <div class="panel-edit-tabs" role="tablist">
@@ -3178,7 +3179,7 @@
 <!-- ===== 模板变量编辑弹窗 ===== -->
 <div class="mask" id="varEditMask" data-close>
   <div class="modal modal-lg">
-    <div class="modal-head"><h3>模板变量</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2>模板变量</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div class="hint">变量在查询前替换 <code>$名称</code> / <code>${名称}</code>。<b>query</b> 类型用 <code>label_values(指标, 标签)</code> 从 VM 拉候选；<b>custom</b> 用逗号分隔候选值。</div>
       <div id="varList"></div>
@@ -3192,7 +3193,7 @@
 <div class="mask" id="scrapeMask" data-close>
   <div class="modal modal-lg">
     <div class="modal-head">
-      <h3 id="scrapeModalTitle">添加抓取目标</h3>
+      <h2 id="scrapeModalTitle">添加抓取目标</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -3221,7 +3222,7 @@
 <div class="mask" id="checkMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 id="checkModalTitle" data-i18n="check.add">添加检查</h3>
+      <h2 id="checkModalTitle" data-i18n="check.add">添加检查</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -3285,7 +3286,7 @@
 <div class="mask" id="playbookMask" data-close>
   <div class="modal modal-lg">
     <div class="modal-head">
-      <h3 id="playbookModalTitle" data-i18n="playbook.new">新建剧本</h3>
+      <h2 id="playbookModalTitle" data-i18n="playbook.new">新建剧本</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -3365,7 +3366,7 @@
 <div class="mask" id="execHistMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 data-i18n="ui.exec_history">执行历史</h3>
+      <h2 data-i18n="ui.exec_history">执行历史</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="execHistBody"></div>
@@ -3376,7 +3377,7 @@
 <div class="mask" id="execResultMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 id="execResultTitle">执行结果</h3>
+      <h2 id="execResultTitle">执行结果</h2>
       <button type="button" class="btn sm danger" id="execCancelBtn" style="display:none;margin-left:auto">停止执行</button>
       <button type="button" class="btn sm ai-assist-btn" id="execDiagnoseBtn" style="display:none"><span class="ai-assist-btn-ic">🤖</span><span data-i18n="exec.ai_diagnose">AI 诊断</span></button>
       <button type="button" class="btn sm ai-assist-btn" id="execRemediateBtn" style="display:none"><span class="ai-assist-btn-ic">🛠</span><span data-i18n="exec.ai_remediate">生成修复剧本</span></button>
@@ -3391,7 +3392,7 @@
 <div class="mask" id="skillsMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3>🧠 AI 技能库</h3>
+      <h2>🧠 AI 技能库</h2>
       <span class="hint" style="margin-left:8px">系统从诊断/剧本/解决事件的经验中每日自动提炼可复用技能，检索时注入 AI 提示词</span>
       <button type="button" class="btn sm ai-assist-btn" id="skillsDistillBtn" style="margin-left:auto"><span class="ai-assist-btn-ic">✨</span>立即提炼</button>
       <button type="button" class="btn sm" id="skillsPackImportBtn" title="导入内置 MySQL/PG/K8s/网络知识包">导入知识包</button>
@@ -3409,7 +3410,7 @@
 <div class="mask" id="copilotMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3>值班助手（On-call Copilot）</h3>
+      <h2>值班助手（On-call Copilot）</h2>
       <span class="hint" style="margin-left:8px">聚合未决事件 / 待审批修复 / 技能提示，一键进入 AI 研判</span>
       <button type="button" class="btn sm primary" id="copilotRefreshBtn" style="margin-left:auto">刷新</button>
       <button type="button" class="btn sm ai-assist-btn" id="copilotBriefBtn"><span class="ai-assist-btn-ic">🌅</span>生成简报</button>
@@ -3422,7 +3423,7 @@
 <div class="mask" id="memoryMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3>📚 AI 记忆库</h3>
+      <h2>📚 AI 记忆库</h2>
       <span class="hint" style="margin-left:8px">诊断 / 对话 / 经验沉淀；检索命中时注入提示词。只读浏览，可删除无效条目</span>
       <div class="select-wrap" style="margin-left:auto;min-width:120px">
         <select id="memoryKindFilter">
@@ -3456,7 +3457,7 @@
 <!-- ===== 事件详情弹窗 ===== -->
 <div class="mask" id="incidentDetailMask" data-close>
   <div class="modal modal-wide">
-    <div class="modal-head"><h3 id="incidentDetailTitle">事件详情</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="incidentDetailTitle">事件详情</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body" id="incidentDetailBody"></div>
     <div class="modal-foot" id="incidentDetailFoot"></div>
   </div>
@@ -3465,7 +3466,7 @@
 <!-- ===== 新建事件弹窗 ===== -->
 <div class="mask" id="newIncidentMask" data-close>
   <div class="modal">
-    <div class="modal-head"><h3 data-i18n="sre.new_incident">新建事件</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 data-i18n="sre.new_incident">新建事件</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <div class="field"><label data-i18n="sre.title">标题</label><input type="text" id="niTitle"></div>
       <div class="grid2">
@@ -3480,7 +3481,7 @@
 <!-- ===== 修复规则弹窗 ===== -->
 <div class="mask" id="remediationRuleMask" data-close>
   <div class="modal modal-lg">
-    <div class="modal-head"><h3 id="rrTitle" data-i18n="sre.new_rule">新建规则</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="rrTitle" data-i18n="sre.new_rule">新建规则</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <input type="hidden" id="rrId">
       <div class="field"><label data-i18n="sre.rule_name">规则名称</label><input type="text" id="rrName" data-i18n-placeholder="sre.rule_name_ph" placeholder="如 CPU 飙高自动重启服务"></div>
@@ -3510,7 +3511,7 @@
 <!-- ===== SLO 弹窗 ===== -->
 <div class="mask" id="sloMask" data-close>
   <div class="modal modal-lg">
-    <div class="modal-head"><h3 id="sloModalTitle" data-i18n="sre.new_slo">新建 SLO</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="sloModalTitle" data-i18n="sre.new_slo">新建 SLO</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <input type="hidden" id="sloId">
       <div class="field"><label data-i18n="sre.slo_name">名称</label><input type="text" id="sloName" data-i18n-placeholder="sre.slo_name_ph" placeholder="如 API 可用性"></div>
@@ -3546,7 +3547,7 @@
 <div class="mask" id="sloTrendMask" data-close>
   <div class="modal modal-wide">
     <div class="modal-head">
-      <h3 id="sloTrendTitle">SLO 趋势</h3>
+      <h2 id="sloTrendTitle">SLO 趋势</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="sloTrendBody"></div>
@@ -3556,7 +3557,7 @@
 <!-- ===== 工单弹窗 ===== -->
 <div class="mask" id="ticketMask" data-close>
   <div class="modal modal-lg">
-    <div class="modal-head"><h3 id="ticketModalTitle" data-i18n="sre.new_ticket">新建工单</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+    <div class="modal-head"><h2 id="ticketModalTitle" data-i18n="sre.new_ticket">新建工单</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
     <div class="modal-body">
       <input type="hidden" id="ticketId">
       <div id="tkIncidentInfo" style="display:none"></div>
@@ -3612,7 +3613,7 @@
   <div class="modal ai-settings-modal">
     <div class="modal-head ai-settings-head">
       <div class="ai-settings-title-block">
-        <h3 data-i18n="sre.ai_settings">AI 设置</h3>
+        <h2 data-i18n="sre.ai_settings">AI 设置</h2>
         <p class="ai-settings-sub" data-i18n="sre.ai_settings_sub">Provider · RAG · 研判 · MCP · 观测 · 安全</p>
       </div>
       <div class="ai-settings-head-actions">
@@ -3634,7 +3635,7 @@
         <section class="ai-panel active" data-ai-panel="provider">
           <header class="ai-panel-head">
             <div>
-              <h4 data-i18n="sre.ai_chat_model">对话模型</h4>
+              <h3 data-i18n="sre.ai_chat_model">对话模型</h3>
               <p data-i18n="sre.ai_chat_model_desc">用于 AI 诊断与智能对话；按 Endpoint 自动识别 OpenAI 兼容或 Anthropic。</p>
             </div>
             <span class="ai-card-summary" id="providerPanelSummary"></span>
@@ -3717,7 +3718,7 @@
         <section class="ai-panel" data-ai-panel="rag">
           <header class="ai-panel-head">
             <div>
-              <h4 data-i18n="sre.ai_rag_title">RAG 检索</h4>
+              <h3 data-i18n="sre.ai_rag_title">RAG 检索</h3>
               <p data-i18n="sre.ai_rag_desc">本地向量记忆、可选重排，以及外部 WeKnora 文档库。留空字段复用 Provider。</p>
             </div>
             <span class="ai-card-summary" id="ragPanelSummary"></span>
@@ -3798,7 +3799,7 @@
         <section class="ai-panel" data-ai-panel="quality">
           <header class="ai-panel-head">
             <div>
-              <h4 data-i18n="sre.ai_quality_title">研判质量与成本</h4>
+              <h3 data-i18n="sre.ai_quality_title">研判质量与成本</h3>
               <p data-i18n="sre.ai_quality_desc">仅作用于诊断等高价值场景；单价用于观测费用估算。</p>
             </div>
             <span class="ai-card-summary" id="qualityPanelSummary"></span>
@@ -3866,7 +3867,7 @@
         <section class="ai-panel" data-ai-panel="integrate">
           <header class="ai-panel-head">
             <div>
-              <h4 data-i18n="sre.mcp_integrate_title">MCP 集成</h4>
+              <h3 data-i18n="sre.mcp_integrate_title">MCP 集成</h3>
               <p data-i18n="sre.mcp_integrate_desc">对外暴露只读工具，或接入外部 MCP 供对话 / 诊断 / 看板使用。</p>
             </div>
             <span class="ai-card-summary" id="mcpCardSummary"></span>
@@ -3948,7 +3949,7 @@
         <section class="ai-panel" data-ai-panel="observe">
           <header class="ai-panel-head">
             <div>
-              <h4>调用观测与成本</h4>
+              <h3>调用观测与成本</h3>
               <p>PostgreSQL 永久落库 · 用量曲线 · 用户成本。刷新即时生效。</p>
             </div>
             <div class="ai-panel-tools">
@@ -3986,7 +3987,7 @@
         <section class="ai-panel" data-ai-panel="security">
           <header class="ai-panel-head">
             <div>
-              <h4 data-i18n="sre.ai_security_title">AI 治理</h4>
+              <h3 data-i18n="sre.ai_security_title">AI 治理</h3>
               <p data-i18n="sre.ai_security_desc">配额、脱敏、写工具审批、记忆治理；终端只读巡检需二次密码。</p>
             </div>
             <span class="ai-card-summary" id="securityPanelSummary"></span>
@@ -4072,7 +4073,7 @@
 <div class="mask" id="aiChatMask" data-close>
   <div class="modal ai-chat-modal" id="aiChatModal">
     <div class="modal-head">
-      <h3>AIOPS</h3>
+      <h2>AIOPS</h2>
       <div class="ai-head-ctl">
         <select id="aiSessionSelect" class="ai-sess-select" title="切换历史会话">
           <option value="">＋ 新会话</option>
@@ -4092,7 +4093,7 @@
       <div id="aiChatAttach" class="ai-chat-attach" style="display:none"></div>
       <div class="mask" id="aiAttachPreviewMask" data-close style="z-index:12000">
         <div class="modal ai-attach-preview-modal" style="max-width:860px;width:92vw">
-          <div class="modal-head"><h3 id="aiAttachPreviewTitle">附件预览</h3><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
+          <div class="modal-head"><h2 id="aiAttachPreviewTitle">附件预览</h2><button class="btn ghost close" data-close-btn aria-label="关闭">✕</button></div>
           <div class="modal-body" id="aiAttachPreviewBody" style="max-height:70vh;overflow:auto"></div>
         </div>
       </div>
@@ -4125,7 +4126,7 @@
 <div class="mask" id="forwardMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="ui.new_forward">新建转发</h3>
+      <h2 data-i18n="ui.new_forward">新建转发</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -4198,7 +4199,7 @@
 <div class="mask" id="fwdEditMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="ui.edit_forward">编辑转发</h3>
+      <h2 data-i18n="ui.edit_forward">编辑转发</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -4279,7 +4280,7 @@
 <div class="mask" id="initSetupMask" data-forced>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="init.title">首次登录 · 安全初始化</h3>
+      <h2 data-i18n="init.title">首次登录 · 安全初始化</h2>
     </div>
     <div class="modal-body">
       <p class="init-desc" data-i18n="init.desc">检测到当前使用的是默认或临时凭据。为保障系统安全，请先设置新的登录用户名与密码，再进入控制台。</p>
@@ -4307,7 +4308,7 @@
 <div class="mask" id="recoverMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 id="recoverTitle">账户找回</h3>
+      <h2 id="recoverTitle">账户找回</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="recoverBody"></div>
@@ -4318,16 +4319,16 @@
 <div class="mask" id="termProtocolMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="term_auth.protocol_title">终端连接协议</h3>
+      <h2 data-i18n="term_auth.protocol_title">终端连接协议</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
       <div class="term-protocol-section">
-        <h4 class="term-protocol-heading" data-i18n="term_auth.protocol_security">安全说明</h4>
+        <h3 class="term-protocol-heading" data-i18n="term_auth.protocol_security">安全说明</h3>
         <p class="term-protocol-text" data-i18n="term_auth.protocol_security_text">终端连接通过 Agent 反向通道加密传输，系统会记录所有操作日志用于审计。终端环境的安全性取决于目标主机自身的防护措施，请确保被控主机已采取适当的安全加固。</p>
       </div>
       <div class="term-protocol-section">
-        <h4 class="term-protocol-heading" data-i18n="term_auth.protocol_disclaimer">免责声明</h4>
+        <h3 class="term-protocol-heading" data-i18n="term_auth.protocol_disclaimer">免责声明</h3>
         <p class="term-protocol-text" data-i18n="term_auth.protocol_disclaimer_text">远程终端具有完全的系统操作权限。使用者需自行承担因误操作、权限滥用、恶意命令等导致的数据丢失、系统故障或法律后果。平台方不承担因终端操作引发的任何直接或间接责任。</p>
       </div>
       <label class="switch term-protocol-agree">
@@ -4345,7 +4346,7 @@
 <div class="mask" id="termSetPwdMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="term_auth.set_password_title">设置终端访问密码</h3>
+      <h2 data-i18n="term_auth.set_password_title">设置终端访问密码</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -4382,7 +4383,7 @@
 <div class="mask" id="termVerifyMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="term_auth.verify_title">验证终端访问密码</h3>
+      <h2 data-i18n="term_auth.verify_title">验证终端访问密码</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -4410,7 +4411,7 @@
 <div class="mask" id="termLockedMask" data-close>
   <div class="modal">
     <div class="modal-head">
-      <h3 data-i18n="term_auth.locked_title">验证已锁定</h3>
+      <h2 data-i18n="term_auth.locked_title">验证已锁定</h2>
       <button class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -4426,7 +4427,7 @@
 <div class="mask" id="uiConfirmMask" role="dialog" aria-modal="true" aria-labelledby="uiConfirmTitle">
   <div class="modal ui-confirm-modal ui-confirm-neutral">
     <div class="modal-head">
-      <h3 id="uiConfirmTitle">请确认</h3>
+      <h2 id="uiConfirmTitle">请确认</h2>
       <button type="button" class="btn ghost close" id="uiConfirmCloseBtn" aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">

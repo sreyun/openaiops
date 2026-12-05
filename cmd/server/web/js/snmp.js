@@ -243,7 +243,7 @@ function renderSNTraps(container, traps) {
     container.innerHTML = `<div class="empty-state">${I18N.t("snmp.no_traps", "暂无 Trap 事件")}</div>`;
     return;
   }
-  let html = `<div class="nf-section"><h3>${I18N.t("snmp.tab_traps", "Trap 事件")}</h3>`;
+  let html = `<div class="nf-section"><h2>${I18N.t("snmp.tab_traps", "Trap 事件")}</h2>`;
   html += `<div class="nf-table-wrap"><table class="nf-flow-table"><thead><tr>`;
   ["snmp.trap_time:时间", "snmp.trap_severity:级别", "snmp.trap_source:来源", "snmp.trap_oid:Trap OID"].forEach(kv => {
     const [k, fb] = kv.split(":");

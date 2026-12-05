@@ -2554,6 +2554,7 @@ window.DICT_EN = {
   "login.switch_account": "Password login",
   "login.forgot_pass": "Forgot password",
   "login.hint": "For first login, use the admin account set during deployment (default credentials in the deployment doc), and change the username and password promptly after logging in. The account field accepts username or a bound phone number.",
+  "a11y.skip_main": "Skip to main content",
   "login.demo_title": "Demo environment · trial account",
   "login.demo_user": "Username",
   "login.demo_pass": "Password",

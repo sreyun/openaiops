@@ -632,14 +632,14 @@ function showInspFleetSummary(batch) {
   ).join("");
 
   const recBlock = (title, arr) => arr.length
-    ? `<div class="insp-rec-block"><h5>${esc(title)}</h5><ul>${arr.slice(0, 40).map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>`
+    ? `<div class="insp-rec-block"><h4>${esc(title)}</h4><ul>${arr.slice(0, 40).map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>`
     : "";
 
   view.innerHTML = `
     <div class="insp-report-head insp-fleet-head">
       <div>
         <div class="insp-kicker">${esc(inspT("inspect.fleet_kicker", "多机汇总"))}</div>
-        <h3>${esc(inspT("inspect.fleet_title", "巡检问题汇总"))}</h3>
+        <h2>${esc(inspT("inspect.fleet_title", "巡检问题汇总"))}</h2>
         <div class="hint">${esc(batch.id)} · ${batch.done_count || 0}/${batch.host_count || 0} · ${inspStatusLabel(batch.status)}</div>
       </div>
       <div class="insp-report-result">
@@ -657,7 +657,7 @@ function showInspFleetSummary(batch) {
       </div>
     </div>
     <div class="insp-advice">
-      <h4>${esc(inspT("inspect.advice_title", "优化改进建议"))}</h4>
+      <h3>${esc(inspT("inspect.advice_title", "优化改进建议"))}</h3>
       <ul>${agg.synth.map(t => `<li>${esc(t)}</li>`).join("")}</ul>
     </div>
     <div class="insp-rec-grid">
@@ -666,7 +666,7 @@ function showInspFleetSummary(batch) {
       ${recBlock(inspT("inspect.rec_long", "长期"), agg.recommend.long)}
     </div>
     <div class="insp-findings insp-fleet-findings">
-      <h4>${esc(inspT("inspect.findings_rollup", "跨主机问题归并"))}</h4>
+      <h3>${esc(inspT("inspect.findings_rollup", "跨主机问题归并"))}</h3>
       <div class="nf-table-wrap"><table class="data-table insp-agg-table">
         <thead><tr>
           <th>${esc(inspT("inspect.col_level", "级别"))}</th>
@@ -678,7 +678,7 @@ function showInspFleetSummary(batch) {
       </table></div>
     </div>
     <div class="insp-findings">
-      <h4>${esc(inspT("inspect.host_matrix", "主机健康矩阵"))}</h4>
+      <h3>${esc(inspT("inspect.host_matrix", "主机健康矩阵"))}</h3>
       <div class="nf-table-wrap"><table class="data-table insp-agg-table">
         <thead><tr>
           <th>${esc(inspT("inspect.col_host", "主机"))}</th>
@@ -723,7 +723,7 @@ function showInspReport(batch, item) {
   if (!view) return;
   if (!item.report) {
     view.style.display = "";
-    view.innerHTML = `<div class="insp-report-head"><h3>${esc(item.hostname)}</h3>
+    view.innerHTML = `<div class="insp-report-head"><h2>${esc(item.hostname)}</h2>
       <span class="insp-badge ${esc(item.status)}">${esc(inspStatusLabel(item.status))}</span></div>
       <div class="hint">${esc(item.error || inspT("inspect.waiting_report", "报告生成中…"))}</div>`;
     return;
@@ -749,7 +749,7 @@ function showInspReport(batch, item) {
   ).join("");
 
   const recHTML = recommend ? `<div class="insp-advice insp-host-advice">
-    <h4>${esc(recommend.title || inspT("inspect.recommend", "改进建议"))}</h4>
+    <h3>${esc(recommend.title || inspT("inspect.recommend", "改进建议"))}</h3>
     <ul>${(recommend.items || []).map(it => `<li><strong>${esc(it.label || "")}</strong> ${esc(it.value || "")}</li>`).join("")}</ul>
   </div>` : "";
 
@@ -757,7 +757,7 @@ function showInspReport(batch, item) {
     <div class="insp-report-head">
       <div>
         <button type="button" class="btn sm ghost" id="inspBackFleet">${esc(inspT("inspect.back_fleet", "← 返回汇总"))}</button>
-        <h3>${esc(item.hostname || h.hostname || "")}</h3>
+        <h2>${esc(item.hostname || h.hostname || "")}</h2>
         <div class="hint">${esc(h.os || "")} · ${esc(h.os_family || "")} · ${esc(h.ip || item.ip || "")} · ${esc(h.kernel || "")}${h.fqdn ? " · " + esc(h.fqdn) : ""} · v${esc(rep.version || "")}</div>
       </div>
       <div class="insp-report-result">
@@ -790,7 +790,7 @@ function showInspReport(batch, item) {
     </div>
     ${recHTML}
     <div class="insp-toc">${toc}</div>
-    <div class="insp-findings"><h4>${inspT("inspect.findings", "发现问题")}</h4><ul>${findings}</ul></div>
+    <div class="insp-findings"><h3>${inspT("inspect.findings", "发现问题")}</h3><ul>${findings}</ul></div>
     <div class="insp-sections">${otherSecs.map(sec => inspRenderSection(sec)).join("")}</div>
   `;
   const back = view.querySelector("#inspBackFleet");
@@ -867,7 +867,7 @@ function inspRenderSection(sec) {
   }
   return `<div class="insp-sec ${esc(sec.status || "ok")}${wide ? " insp-sec-wide" : ""}" id="insp-sec-${esc(sec.id)}">
     <div class="insp-sec-head"><span class="insp-badge ${esc(sec.status || "ok")}">${esc(sec.status || "ok")}</span>
-      <h4>${esc(sec.title)}</h4>
+      <h3>${esc(sec.title)}</h3>
       ${sec.summary && items.length ? `<span class="hint">${esc(sec.summary)}</span>` : ""}
     </div>
     ${body}

@@ -695,7 +695,7 @@ function editForwardGroup(gid) {
     hint.textContent = `端口范围组：共 ${rules.length} 条端口 ${minP}-${maxP}（${(first.protocol || "tcp").toUpperCase()}）。改「目标端口」为新起始端口即整段平移；改主机则整组切换；本地端口自动镜像。`;
     hint.style.display = "";
   }
-  const title = document.querySelector("#fwdEditMask .modal-head h3");
+  const title = document.querySelector("#fwdEditMask .modal-head h2");
   if (title) title.textContent = "编辑端口范围组";
   const mask = $("fwdEditMask");
   const backdrop = $("backdrop");
@@ -739,7 +739,7 @@ function editForward(type, id) {
   $("fwdEditType").value = type;
   $("fwdEditGroupId").value = ""; // 单条编辑，清空组 ID
   const gHint = $("fwdEditGroupHint"); if (gHint) gHint.style.display = "none"; // 单条编辑隐藏组提示
-  const eTitle = document.querySelector("#fwdEditMask .modal-head h3"); if (eTitle) eTitle.textContent = "编辑转发";
+  const eTitle = document.querySelector("#fwdEditMask .modal-head h2"); if (eTitle) eTitle.textContent = "编辑转发";
   populateForwardHosts();
   $("fwdEditHost").value = item.host_id;
   $("fwdEditPort").value = item.target_port;

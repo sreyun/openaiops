@@ -1307,7 +1307,7 @@ function promptFolderName(opts) {
     mask.innerHTML = `
       <div class="htx-dlg" role="dialog" aria-modal="true" aria-labelledby="htxDlgTitle">
         <div class="htx-dlg-head">
-          <h3 id="htxDlgTitle">${esc(opts.title || I18N.t("section.folder_add_root"))}</h3>
+          <h2 id="htxDlgTitle">${esc(opts.title || I18N.t("section.folder_add_root"))}</h2>
           <button type="button" class="htx-dlg-x" data-htx-dlg="cancel" aria-label="${esc(I18N.t("ui.close","关闭"))}">✕</button>
         </div>
         <div class="htx-dlg-body">
@@ -1798,7 +1798,7 @@ function promptMoveFolder(opts) {
     mask.innerHTML = `
       <div class="htx-dlg" role="dialog" aria-modal="true" aria-labelledby="htxDlgTitle">
         <div class="htx-dlg-head">
-          <h3 id="htxDlgTitle">${esc(I18N.t("section.set_folder"))}</h3>
+          <h2 id="htxDlgTitle">${esc(I18N.t("section.set_folder"))}</h2>
           <button type="button" class="htx-dlg-x" data-htx-dlg="cancel" aria-label="${esc(I18N.t("ui.close","关闭"))}">✕</button>
         </div>
         <div class="htx-dlg-body">

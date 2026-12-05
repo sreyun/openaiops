@@ -3974,21 +3974,21 @@ async function loadCopilot(){
     body.innerHTML=`
       <div class="grid2" style="gap:12px">
         <div>
-          <h4 style="margin:0 0 8px">未决事件（${incs.length}）</h4>
+          <h3 style="margin:0 0 8px">未决事件（${incs.length}）</h3>
           ${incs.length?`<div class="skill-list">${incs.map(i=>`<div class="skill-card">
             <div class="skill-head"><b>#${i.id} [${esc(i.severity)}]</b>
               <button class="btn sm ai-assist-btn" data-copilot-diag="${i.id}">AI 诊断</button></div>
             <div class="skill-trigger">${esc(i.title||"")} · ${esc(i.host||"-")} · ${esc(i.status||"")}</div>
           </div>`).join("")}</div>`:`<div class="empty-line">暂无未决事件</div>`}
-          <h4 style="margin:16px 0 8px">待审批修复（${rem.length}）</h4>
+          <h3 style="margin:16px 0 8px">待审批修复（${rem.length}）</h3>
           ${rem.length?`<ul style="margin:0;padding-left:18px;font-size:13px">${rem.map(r=>`<li>${esc(r.rule||"")} → ${esc(r.playbook||"")}（${esc(r.host||"")}）</li>`).join("")}</ul>`:`<div class="empty-line">无待审批项</div>`}
         </div>
         <div>
-          <h4 style="margin:0 0 8px">建议动作</h4>
+          <h3 style="margin:0 0 8px">建议动作</h3>
           <ul style="margin:0;padding-left:18px;font-size:13px">${sug.map(s=>`<li>${esc(s)}</li>`).join("")}</ul>
-          <h4 style="margin:16px 0 8px">相关技能提示</h4>
+          <h3 style="margin:16px 0 8px">相关技能提示</h3>
           ${hints.length?`<div class="skill-tags">${hints.map(h=>esc(h.name||"")).join(" · ")}</div>`:`<div class="empty-line">暂无命中技能</div>`}
-          <h4 style="margin:16px 0 8px">行业知识包</h4>
+          <h3 style="margin:16px 0 8px">行业知识包</h3>
           <div class="skill-list">${packs.map(p=>`<div class="skill-card"><div class="skill-head"><b>${esc(p.name||p.id)}</b>
             <button class="btn sm" data-pack-import="${esc(p.id)}">导入</button></div>
             <div class="skill-trigger">v${esc(p.version||"")} · ${p.skill_count||0} 条</div></div>`).join("")}</div>
@@ -5755,7 +5755,7 @@ function pickAIFollowupOption(title, options){
     const wrap=document.createElement("div");
     wrap.className="mask show";
     wrap.style.zIndex="13000";
-    wrap.innerHTML=`<div class="modal" style="max-width:520px;width:92vw"><div class="modal-head"><h3>${esc(title)}</h3><button class="btn ghost close" type="button">✕</button></div>`+
+    wrap.innerHTML=`<div class="modal" style="max-width:520px;width:92vw"><div class="modal-head"><h2>${esc(title)}</h2><button class="btn ghost close" type="button">✕</button></div>`+
       `<div class="modal-body" style="display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto">`+
       options.map(o=>`<button type="button" class="btn" data-opt="${esc(o.id)}" style="justify-content:flex-start;text-align:left">${esc(o.label)}</button>`).join("")+
       `</div></div>`;
@@ -6004,7 +6004,7 @@ function pickAIExportFormat(){
     const wrap=document.createElement("div");
     wrap.className="mask show";
     wrap.style.zIndex="13000";
-    wrap.innerHTML=`<div class="modal" style="max-width:420px;width:90vw"><div class="modal-head"><h3>${I18N.t("sre.export_format","选择导出格式")}</h3><button class="btn ghost close" type="button">✕</button></div><div class="modal-body" style="display:flex;flex-direction:column;gap:8px">${formats.map(f=>`<button type="button" class="btn" data-fmt="${f.id}" style="justify-content:flex-start">${f.label}</button>`).join("")}</div></div>`;
+    wrap.innerHTML=`<div class="modal" style="max-width:420px;width:90vw"><div class="modal-head"><h2>${I18N.t("sre.export_format","选择导出格式")}</h2><button class="btn ghost close" type="button">✕</button></div><div class="modal-body" style="display:flex;flex-direction:column;gap:8px">${formats.map(f=>`<button type="button" class="btn" data-fmt="${f.id}" style="justify-content:flex-start">${f.label}</button>`).join("")}</div></div>`;
     const done=(v)=>{ try{wrap.remove();}catch(e){} resolve(v); };
     wrap.querySelector(".close").onclick=()=>done(null);
     wrap.addEventListener("click",e=>{ if(e.target===wrap) done(null); });

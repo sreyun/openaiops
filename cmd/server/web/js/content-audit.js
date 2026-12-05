@@ -36,7 +36,7 @@ function renderContentAuditPanel() {
       })
       .catch(e => {
         caDataHosts = [];
-        container.innerHTML = `<div class="sec-shell">${caNoticeHTML()}<div class="sec-empty slim"><h4>${esc(caT("ca.load_fail", "加载失败"))}</h4><p>${esc(String(e.message || e))}</p></div></div>`;
+        container.innerHTML = `<div class="sec-shell">${caNoticeHTML()}<div class="sec-empty slim"><h3>${esc(caT("ca.load_fail", "加载失败"))}</h3><p>${esc(String(e.message || e))}</p></div></div>`;
       });
     return;
   }
@@ -48,7 +48,7 @@ function renderContentAuditPanel() {
   let html = `<div class="sec-shell">${caNoticeHTML()}`;
   if (caDataHosts.length === 0) {
     html += `<div class="sec-empty"><div class="sec-empty-ico" aria-hidden="true"></div>
-      <h4>${esc(caT("ca.no_hosts_title", "暂无内容审计数据"))}</h4>
+      <h3>${esc(caT("ca.no_hosts_title", "暂无内容审计数据"))}</h3>
       <p>${esc(caT("ca.no_hosts", "需启用 Agent 内容审计并产生匹配白名单的 HTTP 流量后，主机才会出现在此。"))}</p>
     </div></div>`;
     container.innerHTML = html;
@@ -149,7 +149,7 @@ function renderCA(container, events) {
   if (!container) return;
   if (caSensOnly) events = events.filter(e => e.sensitive); // 客户端"只看敏感"过滤
   if (events.length === 0) {
-    container.innerHTML = `<div class="sec-empty slim"><h4>${esc(caSensOnly ? caT("ca.no_sens", "无命中敏感数据的记录") : caT("ca.empty_title", "暂无记录"))}</h4>
+    container.innerHTML = `<div class="sec-empty slim"><h3>${esc(caSensOnly ? caT("ca.no_sens", "无命中敏感数据的记录") : caT("ca.empty_title", "暂无记录"))}</h3>
       <p>${esc(caSensOnly ? caT("ca.no_sens_help", "可取消「只看敏感」查看全部事件。") : caT("ca.empty", "请检查采集后端、权限、端口及域名白名单。"))}</p></div>`;
     return;
   }

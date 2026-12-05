@@ -163,7 +163,7 @@ async function loadContainersPanel(opts) {
     renderContainersPanel();
     ctRefocus(opts.focusId);
   } catch (e) {
-    panel.innerHTML = `<div class="empty-state"><h4>${ctEsc(ctT("containers.load_failed", "加载失败"))}</h4><p>${ctEsc(e.message || e)}</p></div>`;
+    panel.innerHTML = `<div class="empty-state"><h3>${ctEsc(ctT("containers.load_failed", "加载失败"))}</h3><p>${ctEsc(e.message || e)}</p></div>`;
   }
 }
 
@@ -243,10 +243,10 @@ function renderContainersPanel() {
     <div class="ct-main cfg-panel ct-card">`;
 
   if (!all.length && !(CT_FILTER.host || CT_FILTER.q || CT_FILTER.compose || CT_FILTER.state !== "all")) {
-    html += `<div class="empty-state"><h4>${ctEsc(ctT("containers.empty_title", "暂无容器数据"))}</h4>
+    html += `<div class="empty-state"><h3>${ctEsc(ctT("containers.empty_title", "暂无容器数据"))}</h3>
       <p>${ctEsc(ctT("containers.empty", "请确认主机已安装 Docker/Podman，并更新 Agent 后刷新。"))}</p></div>`;
   } else if (!visible.length) {
-    html += `<div class="empty-state"><h4>${ctEsc(ctT("containers.no_match", "无匹配结果"))}</h4>
+    html += `<div class="empty-state"><h3>${ctEsc(ctT("containers.no_match", "无匹配结果"))}</h3>
       <p>${ctEsc(ctT("containers.no_match_hint", "试试清空搜索，或切换主机/状态/Compose 筛选。"))}</p></div>`;
   } else {
     html += `<div class="nf-table-wrap ct-table-wrap"><table class="data-table ct-table"><thead><tr>
@@ -349,7 +349,7 @@ function ctPaintDetail(row) {
   if (!box) return;
   if (!row) {
     box.innerHTML = `<div class="ct-detail-empty">
-      <h4>${ctEsc(ctT("containers.pick_title", "选择容器查看详情"))}</h4>
+      <h3>${ctEsc(ctT("containers.pick_title", "选择容器查看详情"))}</h3>
       <p>${ctEsc(ctT("containers.pick_hint", "在左侧列表点击一行，查看镜像、端口与运行状态；可用工具栏搜索与筛选。"))}</p>
     </div>`;
     return;

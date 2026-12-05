@@ -49,7 +49,7 @@ async function loadSecurityOverview() {
     paintSecurityOverview();
     secOverviewMaybePoll();
   } catch (e) {
-    el.innerHTML = `<div class="empty-state"><h4>${esc(secOvT("sec.load_failed", "加载失败"))}</h4><p>${esc(String(e.message || e))}</p></div>`;
+    el.innerHTML = `<div class="empty-state"><h3>${esc(secOvT("sec.load_failed", "加载失败"))}</h3><p>${esc(String(e.message || e))}</p></div>`;
   }
 }
 

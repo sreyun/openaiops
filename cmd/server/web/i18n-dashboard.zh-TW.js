@@ -2554,6 +2554,7 @@ window.DICT_TW = {
   "login.switch_account": "帳號密碼登入",
   "login.forgot_pass": "忘記密碼",
   "login.hint": "首次登入請使用部署時設定的管理員賬號（預設憑據見部署文件），登入後請及時修改使用者名稱與密碼。帳號框支援使用者名稱或已繫結手機號。",
+  "a11y.skip_main": "跳到主要內容",
   "login.demo_title": "示範環境 · 體驗帳號",
   "login.demo_user": "使用者名稱",
   "login.demo_pass": "密碼",

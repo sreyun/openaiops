@@ -2592,6 +2592,7 @@
   "login.account_placeholder": "用户名或手机号",
   "login.switch_account": "账号密码登录",
   "login.hint": "首次登录请使用部署时设置的管理员账号（默认凭据见部署文档），登录后请及时修改用户名与密码。账号框支持用户名或已绑定手机号。",
+  "a11y.skip_main": "跳到主内容",
   "login.demo_title": "演示环境 · 体验账号",
   "login.demo_user": "用户名",
   "login.demo_pass": "密码",
