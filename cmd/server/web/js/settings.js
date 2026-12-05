@@ -2376,7 +2376,7 @@ function showSetNewPassword(token) {
       const j = await r.json().catch(() => ({}));
       if (r.ok) {
         body.innerHTML = `
-          <div class="mfa-desc" style="margin-bottom:14px;color:var(--ok);font-weight:600">✓ ${esc(j.message || I18N.t("toast.password_reset2"))}</div>
+          <div class="mfa-desc" style="margin-bottom:14px;color:var(--ok-txt);font-weight:600">✓ ${esc(j.message || I18N.t("toast.password_reset2"))}</div>
           <div class="mfa-foot"><button class="btn primary" id="rcClose" type="button">${I18N.t("recover.back_to_login")}</button></div>`;
         $("rcClose").onclick = () => $("recoverMask").classList.remove("show");
         toast(j.message || I18N.t("toast.password_reset2"), "ok");

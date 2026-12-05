@@ -214,7 +214,7 @@ function renderContainersPanel() {
   let html = `<div class="ct-shell">`;
   html += `<div class="sec-stat-row">
     <div class="sec-stat"><div class="sec-stat-n">${CT_PAGE.total || 0}</div><div class="sec-stat-l">${ctEsc(ctT("containers.stat_total", "容器总数"))}</div></div>
-    <div class="sec-stat"><div class="sec-stat-n" style="color:var(--ok)">${pageStats.running}</div><div class="sec-stat-l">${ctEsc(ctT("containers.st_running_page", "本页运行"))}</div></div>
+    <div class="sec-stat"><div class="sec-stat-n" style="color:var(--ok-txt)">${pageStats.running}</div><div class="sec-stat-l">${ctEsc(ctT("containers.st_running_page", "本页运行"))}</div></div>
     <div class="sec-stat"><div class="sec-stat-n high">${pageStats.stopped}</div><div class="sec-stat-l">${ctEsc(ctT("containers.st_stopped_page", "本页停止"))}</div></div>
     <div class="sec-stat"><div class="sec-stat-n">${hostOpts.length}</div><div class="sec-stat-l">${ctEsc(ctT("containers.stat_hosts", "主机数"))}</div></div>
   </div>`;
