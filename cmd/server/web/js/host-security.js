@@ -705,8 +705,8 @@ function paintHostSecurity() {
   html += hsPendingBannerHTML();
   html += `<div class="sec-metrics">
     <div class="sec-metric"><b>${hsSummary.length}</b><span>${hsEsc(hsT("hs.stat_scanned", "已扫描"))}</span></div>
-    <div class="sec-metric crit"><b>${crit}</b><span>${hsEsc(hsT("hs.stat_crit", "危急"))}</span></div>
-    <div class="sec-metric high"><b>${high}</b><span>${hsEsc(hsT("hs.stat_high", "高危"))}</span></div>
+    <div class="sec-metric ${(crit) > 0 ? "crit" : ""}"><b>${crit}</b><span>${hsEsc(hsT("hs.stat_crit", "危急"))}</span></div>
+    <div class="sec-metric ${(high) > 0 ? "high" : ""}"><b>${high}</b><span>${hsEsc(hsT("hs.stat_high", "高危"))}</span></div>
     <div class="sec-metric"><b>${running}</b><span>${hsEsc(hsT("hs.stat_running", "进行中"))}</span></div>
   </div>`;
 
@@ -1216,7 +1216,7 @@ function hsPaintDetail(scan, opts) {
     <div class="sec-metric ${riskyN ? "high" : ""}"><b>${riskyN}</b><span>${hsEsc(hsT("hs.risky_ports", "高危端口"))}</span></div>
     <div class="sec-metric"><b>${scan.cve_count || 0}</b><span>CVE</span></div>
     <div class="sec-metric ${fimKPI ? "high" : ""}"><b>${fimKPI}</b><span>${hsEsc(hsT("hs.cat_fim", "文件变更"))}</span></div>
-    <div class="sec-metric crit"><b>${sum.crit || 0}</b><span>${hsEsc(hsT("hs.level_crit", "危急"))}</span></div>
+    <div class="sec-metric ${(sum.crit || 0) > 0 ? "crit" : ""}"><b>${sum.crit || 0}</b><span>${hsEsc(hsT("hs.level_crit", "危急"))}</span></div>
   </div>`;
   html += `<div class="hs-fw-panel">
     <div class="hs-fw-head"><span class="cfg-panel-title">${hsEsc(hsT("hs.firewall", "防火墙"))}</span> ${hsFwBadge(scan, { engine: true })}

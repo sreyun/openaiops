@@ -994,7 +994,7 @@ async function loadHwHistory() {
       const samples = typeof alignJoinedSeriesSamples === "function"
         ? alignJoinedSeriesSamples(rawSamples, keys)
         : rawSamples;
-      const palette = ["#4c8dff", "#f7b23b", "#2fd07a", "#f2545b", "#8b5cf6", "#43b6f0", "#e06c9a", "#6ac4b8"];
+      const palette = SERIES_PALETTE;
       const defs = series.slice(0, 8).map((s, i) => ({
         key: "v" + i, label: s.name, color: palette[i % palette.length], fmt,
       }));

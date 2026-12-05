@@ -3679,15 +3679,13 @@ function renderLogStats(stats, total){
   let hostHTML="";
   if(topHosts.length){
     const maxCount=topHosts[0].count||1;
-    const barColors=['#4c8dff','#06b6d4','#8b5cf6','#22c55e','#f59e0b'];
     hostHTML='<div class="log-stat-row"><span class="log-stat-label">'+I18N.t("sre.top_hosts_label","Top 主机：")+'</span><div class="log-top-host-bars">';
     topHosts.forEach((h,i)=>{
       const pct=Math.round((h.count/maxCount)*100);
-      const color=barColors[i%barColors.length];
       hostHTML+=`<div class="log-top-host-item" data-host="${esc(h.hostname)}" title="${esc(h.hostname)}：${h.count} ${I18N.t("sre.logs_unit","条日志")}">
         <span class="log-top-host-name">${esc(h.hostname)}</span>
-        <div class="log-top-host-track"><div class="log-top-host-fill" style="width:${pct}%;background:${color}"></div></div>
-        <span class="log-top-host-count" style="color:${color}">${h.count}</span>
+        <div class="log-top-host-track"><div class="log-top-host-fill" style="width:${pct}%"></div></div>
+        <span class="log-top-host-count">${h.count}</span>
       </div>`;
     });
     hostHTML+='</div></div>';

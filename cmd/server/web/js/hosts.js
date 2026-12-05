@@ -2440,7 +2440,7 @@ async function loadAndRenderCharts() {
     for (let i = samples.length - 1; i >= 0 && Object.keys(latestDisk).length < diskKeys.length; i--) {
       (samples[i].disks || []).forEach(d => { if (d && d.path && !(d.path in latestDisk)) latestDisk[d.path] = d; });
     }
-    const diskColor = idx => ['#f7b23b', '#2fd07a', '#f2545b', '#43b6f0', '#8b5cf6', '#e06c9a'][idx % 6];
+    const diskColor = idx => SERIES_PALETTE[idx % SERIES_PALETTE.length];
     const diskLabel = (path) => {
       const d = latestDisk[path];
       const shortPath = shortenMountPath(path);
@@ -2546,7 +2546,7 @@ async function loadAndRenderCharts() {
     if (hasGPU) {
       const gGPU = group(I18N.t("group.gpu", "GPU"));
       gGPU.isGPU = true; // 该组末尾附"当前 GPU 状态与进程占用"表
-      const gpalette = ['#8b5cf6', '#43b6f0', '#2fd07a', '#f7b23b', '#f2545b', '#e06c9a', '#14b8a6', '#a3e635', '#fb923c', '#94a3b8'];
+      const gpalette = SERIES_PALETTE;
       const gcolor = idx => gpalette[idx % gpalette.length];
       const gpuList = gpuInventory(samples);
       const multi = gpuList.length > 1;
