@@ -930,7 +930,12 @@ const fmtDateTime = ts => {
     return `${Y}-${M}-${D} ${h}:${m}:${s}`;
   }
 };
-const usageColor = p => p >= 90 ? "var(--crit)" : p >= 80 ? "var(--warn)" : p >= 60 ? "var(--info)" : "var(--ok)";
+// Usage bars: one calm colour for the normal range; colour only means something once it
+// needs attention (the old green/blue split made every TOP10 list a rainbow).
+// Categorical colours for multi-series charts (disks, GPUs, sensors): calm and distinct,
+// without the warning orange / critical red that would read as an alert.
+const SERIES_PALETTE = ["#4c8dff", "#22b07d", "#8b5cf6", "#06a8c9", "#d4a017", "#e06c9a", "#14b8a6", "#6f7fa0"];
+const usageColor = p => p >= 90 ? "var(--crit)" : p >= 80 ? "var(--warn)" : "var(--accent)";
 const ago = ts => {
   const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
   return s < 60 ? `${s}${I18N.t("time.ago_sec")}` : s < 3600 ? `${Math.floor(s / 60)}${I18N.t("time.ago_min")}` : s < 86400 ? `${Math.floor(s / 3600)}${I18N.t("time.ago_hour")}` : `${Math.floor(s / 86400)}${I18N.t("time.ago_day")}`;

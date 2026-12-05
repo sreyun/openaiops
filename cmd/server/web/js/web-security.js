@@ -839,8 +839,8 @@ function paintWebSecurity() {
   html += `<div class="sec-metrics">
     <div class="sec-metric"><b>${wsTargets.length}</b><span>${wsEsc(wsT("ws.stat_targets", "目标"))}</span></div>
     <div class="sec-metric"><b>${wsScans.length}</b><span>${wsEsc(wsT("ws.stat_scans", "历史"))}</span></div>
-    <div class="sec-metric crit"><b>${sum.crit}</b><span>${wsEsc(wsT("ws.sev_critical", "危急"))}</span></div>
-    <div class="sec-metric high"><b>${sum.high}</b><span>${wsEsc(wsT("ws.sev_high", "高危"))}</span></div>
+    <div class="sec-metric ${(sum.crit) > 0 ? "crit" : ""}"><b>${sum.crit}</b><span>${wsEsc(wsT("ws.sev_critical", "危急"))}</span></div>
+    <div class="sec-metric ${(sum.high) > 0 ? "high" : ""}"><b>${sum.high}</b><span>${wsEsc(wsT("ws.sev_high", "高危"))}</span></div>
     <div class="sec-metric"><b>${sum.running}</b><span>${wsEsc(wsT("ws.stat_running", "进行中"))}</span></div>
   </div>`;
   wsCapturePick();
@@ -1541,8 +1541,8 @@ function wsPaintDetail(scan) {
   }
   if (rep.executive) html += `<p class="ws-exec">${wsEsc(rep.executive)}</p>`;
   html += `<div class="sec-metrics compact">
-    <div class="sec-metric crit"><b>${counts.critical || 0}</b><span>${wsEsc(wsT("ws.sev_critical", "危急"))}</span></div>
-    <div class="sec-metric high"><b>${counts.high || 0}</b><span>${wsEsc(wsT("ws.sev_high", "高危"))}</span></div>
+    <div class="sec-metric ${(counts.critical || 0) > 0 ? "crit" : ""}"><b>${counts.critical || 0}</b><span>${wsEsc(wsT("ws.sev_critical", "危急"))}</span></div>
+    <div class="sec-metric ${(counts.high || 0) > 0 ? "high" : ""}"><b>${counts.high || 0}</b><span>${wsEsc(wsT("ws.sev_high", "高危"))}</span></div>
     <div class="sec-metric"><b>${counts.medium || 0}</b><span>${wsEsc(wsT("ws.sev_medium", "中危"))}</span></div>
     <div class="sec-metric"><b>${counts.low || 0}</b><span>${wsEsc(wsT("ws.sev_low", "低危"))}</span></div>
     <div class="sec-metric"><b>${counts.info || 0}</b><span>${wsEsc(wsT("ws.sev_info", "信息"))}</span></div>

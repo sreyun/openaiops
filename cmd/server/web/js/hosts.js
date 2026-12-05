@@ -816,9 +816,71 @@ async function refreshHostTreesAuto(opts) {
   });
 }
 
+/* ---- 树里的主机节点：每个分组下直接列出其主机（状态点 + 主机名 + IP），点击打开详情 ---- */
+// 一个分组里主机多于此数时默认折叠（用户展开过则记住），避免大机群把树撑得过长。
+const HOST_TREE_AUTO_COLLAPSE = 30;
+// 单个分组最多渲染的主机行数；超出部分给出"还有 N 台"，请用搜索或右侧列表查看。
+const HOST_TREE_HOST_CAP = 200;
+// 用户手动展开过的大分组（会话内记住）。
+const HOST_TREE_EXPANDED = new Set();
+// 每次渲染树时重建：分组 id / 系统类型 → 主机（按 IP 排序）。
+let HOST_TREE_HMAP = { folder: {}, type: {} };
+
+function buildHostTreeMap() {
+  const folder = {}, type = {};
+  (LAST_HOSTS || []).forEach(h => {
+    const fid = h.folder_id || "__ungrouped__";
+    (folder[fid] = folder[fid] || []).push(h);
+    const tk = hostTypeKey(h);
+    (type[tk] = type[tk] || []).push(h);
+  });
+  Object.values(folder).forEach(list => list.sort(compareHostsByIP));
+  Object.values(type).forEach(list => list.sort(compareHostsByIP));
+  HOST_TREE_HMAP = { folder, type };
+}
+
+function hostMatchesTreeQ(h, q) {
+  if (!q) return true;
+  return [h.hostname, h.ip, h.id].some(v => String(v || "").toLowerCase().includes(q));
+}
+
+function treeHostsFor(kind, id, q) {
+  const list = (HOST_TREE_HMAP[kind] && HOST_TREE_HMAP[kind][id]) || [];
+  return q ? list.filter(h => hostMatchesTreeQ(h, q)) : list;
+}
+
+/** 折叠状态：显式折叠 > 显式展开 > 主机过多时默认折叠。搜索时一律展开。 */
+function hostTreeCollapsed(toggleId, directHosts, q) {
+  if (q) return false;
+  if (HOST_TREE_COLLAPSED.has(toggleId)) return true;
+  if (HOST_TREE_EXPANDED.has(toggleId)) return false;
+  return directHosts > HOST_TREE_AUTO_COLLAPSE;
+}
+
+function hostTreeHostRowsHTML(list) {
+  const shown = list.slice(0, HOST_TREE_HOST_CAP);
+  const rows = shown.map(h => {
+    const name = h.hostname || h.id || "";
+    const ip = h.ip || "";
+    const state = h.online ? I18N.t("ui.online", "在线") : I18N.t("ui.offline", "离线");
+    const tip = [name, ip, state].filter(Boolean).join(" · ");
+    return `<div class="htx-node htx-host is-leaf${h.online ? "" : " is-off"}" data-host-open="${esc(h.id)}" data-host-name="${esc(name)}" role="treeitem" tabindex="0" title="${esc(tip)}">
+      ${hostTreeCaretHTML("", false, false)}
+      <span class="htx-hdot${h.online ? " on" : ""}" aria-hidden="true"></span>
+      <span class="htx-name">${esc(name)}</span>
+      ${ip ? `<span class="htx-ip">${esc(ip)}</span>` : ""}
+    </div>`;
+  }).join("");
+  const more = list.length > shown.length
+    ? `<div class="htx-more">${esc(I18N.t("section.tree_more_hosts", "还有 {n} 台，可在上方搜索主机名 / IP").replace("{n}", String(list.length - shown.length)))}</div>`
+    : "";
+  return rows + more;
+}
+
 function folderMatchesTreeQ(n, q) {
   if (!q) return true;
   if ((n.name || "").toLowerCase().includes(q)) return true;
+  if (treeHostsFor("folder", n.id, q).length) return true;
   return (n.children || []).some(c => folderMatchesTreeQ(c, q));
 }
 
@@ -833,11 +895,14 @@ function hostTreeNodeHTML(n, depth, q) {
   const cnt = (HOST_FOLDERS.counts && HOST_FOLDERS.counts[n.id]) || { total: 0, online: 0 };
   const sel = HOST_TREE_MODE === "folder" && CUR_FOLDER === n.id;
   const fav = HOST_TREE_FAVS.indexOf(n.id) >= 0;
-  const hasKids = (n.children || []).length > 0;
-  const collapsed = !q && HOST_TREE_COLLAPSED.has(n.id);
+  // 名称本身命中搜索词时列出该分组全部主机，否则只列命中的主机
+  const nameHit = q && (n.name || "").toLowerCase().includes(q);
+  const hostsHere = treeHostsFor("folder", n.id, nameHit ? "" : q);
+  const hasKids = (n.children || []).length > 0 || hostsHere.length > 0;
+  const collapsed = hostTreeCollapsed(n.id, hostsHere.length, q);
   let kids = "";
   if (hasKids && !collapsed) {
-    kids = `<div class="htx-children" role="group">${(n.children || []).map(c => hostTreeNodeHTML(c, depth + 1, q)).join("")}</div>`;
+    kids = `<div class="htx-children" role="group">${(n.children || []).map(c => hostTreeNodeHTML(c, depth + 1, q)).join("")}${hostTreeHostRowsHTML(hostsHere)}</div>`;
   }
   return `<div class="htx-folder" data-depth="${depth}">
     <div class="htx-node${sel ? " selected" : ""}${fav ? " has-fav" : ""}${hasKids ? " has-kids" : " is-leaf"}" data-folder-sel="${esc(n.id)}" data-ctx-folder="${esc(n.id)}" role="treeitem" aria-selected="${sel ? "true" : "false"}" tabindex="0">
@@ -866,20 +931,25 @@ function hostTypeTreeHTML(q) {
     if (h.online) map[k].online++;
   });
   const keys = Object.keys(map).sort((a, b) => a.localeCompare(b));
-  const filtered = q ? keys.filter(k => k.toLowerCase().includes(q)) : keys;
+  const filtered = q ? keys.filter(k => k.toLowerCase().includes(q) || treeHostsFor("type", k, q).length) : keys;
   const allCnt = hosts.length;
   const rootId = "__all__";
   const collapsed = !q && HOST_TREE_COLLAPSED.has(rootId);
   const hasKids = filtered.length > 0;
   const rows = filtered.map(k => {
     const sel = CUR_TYPE === k;
-    return `<div class="htx-node is-leaf${sel ? " selected" : ""}" data-type-sel="${esc(k)}" role="treeitem" aria-selected="${sel ? "true" : "false"}" tabindex="0">
-      ${hostTreeCaretHTML("", false, false)}
+    const tid = "type:" + k;
+    const hostsHere = treeHostsFor("type", k, k.toLowerCase().includes(q) ? "" : q);
+    const tCollapsed = hostTreeCollapsed(tid, hostsHere.length, q);
+    const tKids = hostsHere.length && !tCollapsed
+      ? `<div class="htx-children" role="group">${hostTreeHostRowsHTML(hostsHere)}</div>` : "";
+    return `<div class="htx-folder"><div class="htx-node${hostsHere.length ? " has-kids" : " is-leaf"}${sel ? " selected" : ""}" data-type-sel="${esc(k)}" role="treeitem" aria-selected="${sel ? "true" : "false"}" tabindex="0">
+      ${hostTreeCaretHTML(tid, hostsHere.length > 0, tCollapsed)}
       <span class="htx-ico htx-ico-type" aria-hidden="true"></span>
       <span class="htx-name" title="${esc(k)}">${esc(k)}</span>
       <span class="htx-count">${map[k].total}</span>
       <span class="htx-acts" aria-hidden="true"></span>
-    </div>`;
+    </div>${tKids}</div>`;
   }).join("");
   const kids = (!collapsed && hasKids)
     ? `<div class="htx-children" role="group">${rows}</div>`
@@ -906,7 +976,10 @@ function hostAssetTreeHTML(q) {
     || folders.some(n => folderMatchesTreeQ(n, q));
   if (!showRoot) return `<div class="htx-empty">${I18N.t("section.folder_empty_hint")}</div>`;
 
-  const showUngrouped = !q || I18N.t("section.uncategorized").toLowerCase().includes(q);
+  const ugNameHit = !q || I18N.t("section.uncategorized").toLowerCase().includes(q);
+  const ugHosts = treeHostsFor("folder", "__ungrouped__", ugNameHit ? "" : q);
+  const showUngrouped = ugNameHit || ugHosts.length > 0;
+  const ugCollapsed = hostTreeCollapsed("__ungrouped__", ugHosts.length, q);
   const folderHTML = folders.map(n => hostTreeNodeHTML(n, 1, q)).join("");
   const hasKids = showUngrouped || !!folderHTML;
   const collapsed = !q && HOST_TREE_COLLAPSED.has(rootId);
@@ -914,13 +987,13 @@ function hostAssetTreeHTML(q) {
   if (!collapsed && hasKids) {
     // 未分类：系统节点，固定 caret 占位与分组图标列对齐，并与自定义分组用分隔线区分
     const ungrouped = showUngrouped
-      ? `<div class="htx-node htx-ungrouped is-leaf${CUR_FOLDER === "__ungrouped__" ? " selected" : ""}" data-folder-sel="__ungrouped__" data-ctx-folder="__ungrouped__" role="treeitem" aria-selected="${CUR_FOLDER === "__ungrouped__" ? "true" : "false"}" tabindex="0">
-        ${hostTreeCaretHTML("", false, false)}
+      ? `<div class="htx-folder"><div class="htx-node htx-ungrouped${ugHosts.length ? " has-kids" : " is-leaf"}${CUR_FOLDER === "__ungrouped__" ? " selected" : ""}" data-folder-sel="__ungrouped__" data-ctx-folder="__ungrouped__" role="treeitem" aria-selected="${CUR_FOLDER === "__ungrouped__" ? "true" : "false"}" tabindex="0">
+        ${hostTreeCaretHTML("__ungrouped__", ugHosts.length > 0, ugCollapsed)}
         <span class="htx-ico htx-ico-ungrouped" aria-hidden="true"></span>
         <span class="htx-name">${I18N.t("section.uncategorized")}</span>
         <span class="htx-count">${ug.total || 0}</span>
         <span class="htx-acts" aria-hidden="true"></span>
-      </div>`
+      </div>${ugHosts.length && !ugCollapsed ? `<div class="htx-children" role="group">${hostTreeHostRowsHTML(ugHosts)}</div>` : ""}</div>`
       : "";
     const sep = (showUngrouped && folderHTML)
       ? `<div class="htx-branch-sep" role="separator" aria-hidden="true"></div>`
@@ -948,6 +1021,7 @@ function hostAssetTreeHTML(q) {
 function hostTreeHTML() {
   const mode = HOST_TREE_MODE === "type" ? "type" : "folder";
   const q = (HOST_TREE_Q || "").trim().toLowerCase();
+  buildHostTreeMap();
   const body = mode === "type" ? hostTypeTreeHTML(q) : hostAssetTreeHTML(q);
   // 搜索行不再常驻：由工具栏放大镜触发，有筛选词时强制保持展开（否则筛选在暗处生效，用户一脸茫然）。
   const searchOpen = HOST_TREE_SEARCH_OPEN || !!q;
@@ -968,7 +1042,61 @@ function hostTreeHTML() {
       <input type="search" id="hostTreeSearch" class="htx-tree-q" value="${esc(HOST_TREE_Q || "")}"
         placeholder="${esc(mode === "type" ? I18N.t("section.type_search_ph") : I18N.t("section.folder_search_ph"))}" autocomplete="off">
     </div>` : ""}
-    <div class="htx-scroll">${hostFavsHTML()}${body}</div>`;
+    <div class="htx-scroll">${hostFavsHTML()}${body}</div>
+    <div class="htx-resizer" data-tree-resize role="separator" aria-orientation="vertical" title="${esc(I18N.t("section.tree_resize", "拖动调整宽度，双击自动适配"))}"></div>`;
+}
+
+/* ---- 主机树宽度：拖动右缘调整（记住），双击按内容自动适配 ---- */
+const HOST_TREE_W_KEY = "aiops_host_tree_w";
+const HOST_TREE_W_MIN = 200, HOST_TREE_W_MAX = 560;
+function applyHostTreeWidth(w) {
+  const layout = $("hostsLayout");
+  if (!layout) return;
+  if (w) layout.style.setProperty("--htx-tree-w", Math.round(Math.min(HOST_TREE_W_MAX, Math.max(HOST_TREE_W_MIN, w))) + "px");
+  else layout.style.removeProperty("--htx-tree-w");
+}
+function savedHostTreeWidth() {
+  try { const v = parseInt(localStorage.getItem(HOST_TREE_W_KEY) || "", 10); return v > 0 ? v : 0; } catch (e) { return 0; }
+}
+/** 按当前可见节点的完整内容宽度估算树宽（名称 + IP + 缩进 + 计数）。 */
+function fitHostTreeWidth() {
+  const tree = $("hostTree");
+  if (!tree) return;
+  let need = 0;
+  tree.querySelectorAll(".htx-node").forEach(node => {
+    const name = node.querySelector(".htx-name");
+    if (!name) return;
+    const extra = name.scrollWidth - name.clientWidth;
+    need = Math.max(need, node.getBoundingClientRect().width + Math.max(0, extra));
+  });
+  const w = Math.ceil(need + 24);
+  applyHostTreeWidth(w);
+  try { localStorage.setItem(HOST_TREE_W_KEY, String(Math.min(HOST_TREE_W_MAX, Math.max(HOST_TREE_W_MIN, w)))); } catch (e) {}
+}
+function bindHostTreeResizeOnce() {
+  if (window._htxResizeBound) return;
+  window._htxResizeBound = true;
+  document.addEventListener("pointerdown", (e) => {
+    const handle = e.target.closest && e.target.closest("[data-tree-resize]");
+    if (!handle) return;
+    const tree = $("hostTree");
+    if (!tree) return;
+    e.preventDefault();
+    const startX = e.clientX, startW = tree.getBoundingClientRect().width;
+    document.body.classList.add("htx-resizing");
+    const move = ev => applyHostTreeWidth(startW + ev.clientX - startX);
+    const up = () => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", up);
+      document.body.classList.remove("htx-resizing");
+      try { localStorage.setItem(HOST_TREE_W_KEY, String(Math.round(tree.getBoundingClientRect().width))); } catch (err) {}
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", up);
+  });
+  document.addEventListener("dblclick", (e) => {
+    if (e.target.closest && e.target.closest("[data-tree-resize]")) fitHostTreeWidth();
+  });
 }
 
 function renderHostTree() {
@@ -977,6 +1105,8 @@ function renderHostTree() {
   const focusId = document.activeElement && document.activeElement.id === "hostTreeSearch";
   const caret = focusId ? document.activeElement.selectionStart : null;
   el.innerHTML = hostTreeHTML();
+  bindHostTreeResizeOnce();
+  applyHostTreeWidth(savedHostTreeWidth());
   const layout = $("hostsLayout");
   if (layout && window.treeCollapsed) {
     const col = window.treeCollapsed("aiops_host_tree");
@@ -1300,7 +1430,7 @@ function bindHostTreeOnce() {
   // 收藏行是 role=button 的 div：Enter 触发跳转，键盘用户才进得去。
   tree.addEventListener("keydown", (e) => {
     if (e.key !== "Enter") return;
-    const fav = e.target.closest && e.target.closest("[data-fav-sel]");
+    const fav = e.target.closest && e.target.closest("[data-fav-sel], [data-host-open]");
     if (fav) { e.preventDefault(); fav.click(); }
   });
   tree.addEventListener("click", async (e) => {
@@ -1358,10 +1488,17 @@ function bindHostTreeOnce() {
       e.stopPropagation();
       const id = tog.getAttribute("data-folder-toggle");
       if (!id) return;
-      if (HOST_TREE_COLLAPSED.has(id)) HOST_TREE_COLLAPSED.delete(id);
-      else HOST_TREE_COLLAPSED.add(id);
+      const nowCollapsed = tog.getAttribute("aria-expanded") === "false";
+      if (nowCollapsed) { HOST_TREE_COLLAPSED.delete(id); HOST_TREE_EXPANDED.add(id); }
+      else { HOST_TREE_COLLAPSED.add(id); HOST_TREE_EXPANDED.delete(id); }
       persistHostTreeCollapsed();
       renderHostTree();
+      return;
+    }
+    const hostRow = e.target.closest("[data-host-open]");
+    if (hostRow) {
+      e.preventDefault();
+      if (typeof openDetail === "function") openDetail(hostRow.getAttribute("data-host-open"), hostRow.getAttribute("data-host-name") || "");
       return;
     }
     const typeSel = e.target.closest("[data-type-sel]");
@@ -2440,7 +2577,7 @@ async function loadAndRenderCharts() {
     for (let i = samples.length - 1; i >= 0 && Object.keys(latestDisk).length < diskKeys.length; i--) {
       (samples[i].disks || []).forEach(d => { if (d && d.path && !(d.path in latestDisk)) latestDisk[d.path] = d; });
     }
-    const diskColor = idx => ['#f7b23b', '#2fd07a', '#f2545b', '#43b6f0', '#8b5cf6', '#e06c9a'][idx % 6];
+    const diskColor = idx => SERIES_PALETTE[idx % SERIES_PALETTE.length];
     const diskLabel = (path) => {
       const d = latestDisk[path];
       const shortPath = shortenMountPath(path);
@@ -2546,7 +2683,7 @@ async function loadAndRenderCharts() {
     if (hasGPU) {
       const gGPU = group(I18N.t("group.gpu", "GPU"));
       gGPU.isGPU = true; // 该组末尾附"当前 GPU 状态与进程占用"表
-      const gpalette = ['#8b5cf6', '#43b6f0', '#2fd07a', '#f7b23b', '#f2545b', '#e06c9a', '#14b8a6', '#a3e635', '#fb923c', '#94a3b8'];
+      const gpalette = SERIES_PALETTE;
       const gcolor = idx => gpalette[idx % gpalette.length];
       const gpuList = gpuInventory(samples);
       const multi = gpuList.length > 1;

@@ -73,10 +73,10 @@ function paintSecurityOverview() {
   el.innerHTML = `<div class="sec-shell sec-overview-shell">
     <p class="cfg-panel-desc">${esc(secOvT("sec.ov_desc", "跨主机安全与 Web 扫描的开放风险、调度健康与进行中任务一览。点击 KPI 可下钻待处置项。"))}</p>
     <div class="sec-metrics sec-overview-kpis">
-      <button type="button" class="sec-metric crit sec-kpi-btn" data-sec-pending="critical" title="${esc(secOvT("sec.ov_drill_crit", "查看危急待处置"))}">
+      <button type="button" class="sec-metric ${(d.open_critical || 0) > 0 ? "crit" : ""} sec-kpi-btn" data-sec-pending="critical" title="${esc(secOvT("sec.ov_drill_crit", "查看危急待处置"))}">
         <b>${d.open_critical || 0}</b><span>${esc(secOvT("sec.ov_open_crit", "开放危急发现"))}</span>
       </button>
-      <button type="button" class="sec-metric high sec-kpi-btn" data-sec-pending="high" title="${esc(secOvT("sec.ov_drill_high", "查看高危待处置"))}">
+      <button type="button" class="sec-metric ${(d.open_high || 0) > 0 ? "high" : ""} sec-kpi-btn" data-sec-pending="high" title="${esc(secOvT("sec.ov_drill_high", "查看高危待处置"))}">
         <b>${d.open_high || 0}</b><span>${esc(secOvT("sec.ov_open_high", "开放高危发现"))}</span>
       </button>
       <div class="sec-metric ${schedOk ? "ok" : "warn"}"><b>${schedOk ? "✓" : "!"}</b><span>${esc(schedLabel)}</span></div>
