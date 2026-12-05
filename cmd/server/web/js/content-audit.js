@@ -204,7 +204,7 @@ function renderCA(container, events) {
     html += `<td class="nf-mono">${esc(e.src_ip || "")}</td>`;
     const decisionBadge = e.policy_decision ? ` · ${esc(e.policy_decision)}` : "";
     const llmBadge = e.is_llm ? `<div style="margin-top:3px"><span class="nf-proto nf-proto-tcp">LLM · ${esc(e.llm_provider || "compatible")}${e.llm_model ? " · " + esc(e.llm_model) : ""}${decisionBadge}</span></div>` : "";
-    html += `<td class="nf-mono">${esc(e.host || e.dst_ip || "")}${e.dst_port ? `<span style="color:var(--muted)">:${e.dst_port}</span>` : ""}${e.path ? `<div style="color:var(--muted);font-size:11px;word-break:break-all;font-family:ui-monospace,monospace">${esc(e.path)}</div>` : ""}${llmBadge}</td>`;
+    html += `<td class="nf-mono">${esc(e.host || e.dst_ip || "")}${e.dst_port ? `<span style="color:var(--muted)">:${e.dst_port}</span>` : ""}${e.path ? `<div style="color:var(--muted);font-size:11px;word-break:break-all;font-family:var(--font-mono)">${esc(e.path)}</div>` : ""}${llmBadge}</td>`;
     const methodBadge = e.protocol === "tls"
       ? `<span class="nf-proto" style="background:var(--bg3);color:var(--muted)">TLS 元数据</span>`
       : (e.method ? `<span class="nf-proto nf-proto-tcp">${esc(e.method)}</span>` : `<span class="nf-proto" style="background:var(--bg3);color:var(--muted)">仅响应</span>`);

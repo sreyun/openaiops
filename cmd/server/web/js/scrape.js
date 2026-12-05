@@ -36,7 +36,7 @@ function renderScrapes(data) {
           <button class="mini-btn del" data-sact="del" data-id="${esc(t.id)}" title="删除">✕</button>
         </div>
       </div>
-      <div style="padding:10px 16px; color:var(--muted); font-size:12px; font-family:monospace; word-break:break-all">${esc(t.url)} · 每 ${t.interval_sec}s${t.labels && Object.keys(t.labels).length ? " · " + Object.entries(t.labels).map(([k, v]) => esc(k + "=" + v)).join(" ") : ""}</div>
+      <div style="padding:10px 16px; color:var(--muted); font-size:12px; font-family:var(--font-mono); word-break:break-all">${esc(t.url)} · 每 ${t.interval_sec}s${t.labels && Object.keys(t.labels).length ? " · " + Object.entries(t.labels).map(([k, v]) => esc(k + "=" + v)).join(" ") : ""}</div>
     </div>`).join("");
 }
 
@@ -164,7 +164,7 @@ function renderPromRules(rules) {
           <button class="mini-btn del" data-ract="del" data-id="${esc(r.id)}" title="删除">✕</button>
         </div>
       </div>
-      <div style="padding:10px 16px; color:var(--muted); font-size:12px; font-family:monospace; word-break:break-all">${esc(r.expr)}${r.message ? `<span style="color:var(--txt2)"> · 文案：${esc(r.message)}</span>` : ""}</div>
+      <div style="padding:10px 16px; color:var(--muted); font-size:12px; font-family:var(--font-mono); word-break:break-all">${esc(r.expr)}${r.message ? `<span style="color:var(--txt2)"> · 文案：${esc(r.message)}</span>` : ""}</div>
     </div>`).join("");
 }
 

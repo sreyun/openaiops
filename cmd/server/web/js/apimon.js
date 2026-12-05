@@ -910,7 +910,7 @@ function addTxnStepRow(step) {
       <textarea class="st-headers" rows="2" placeholder="请求头，每行 Key: Value，可用 {{变量}}，如 Authorization: Bearer {{token}}">${esc(hdr)}</textarea>
       <textarea class="st-body" rows="2" placeholder="请求体(可用 {{变量}})">${esc((step && step.body) || "")}</textarea>
     </div>
-    <div style="margin-top:8px"><textarea class="st-extract" rows="2" placeholder="提取变量，每行 变量名: JSON路径，如 token: data.token（供后续步骤 {{token}} 引用）" style="width:100%; font-family:monospace; font-size:12px; padding:6px 9px; background:var(--bg3); border:1px solid var(--line2); border-radius:6px; color:var(--txt); box-sizing:border-box; resize:vertical">${esc(ext)}</textarea></div>`;
+    <div style="margin-top:8px"><textarea class="st-extract" rows="2" placeholder="提取变量，每行 变量名: JSON路径，如 token: data.token（供后续步骤 {{token}} 引用）" style="width:100%; font-family:var(--font-mono); font-size:12px; padding:6px 9px; background:var(--bg3); border:1px solid var(--line2); border-radius:6px; color:var(--txt); box-sizing:border-box; resize:vertical">${esc(ext)}</textarea></div>`;
   rows.appendChild(div);
 }
 

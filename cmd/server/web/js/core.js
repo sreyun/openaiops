@@ -24,6 +24,18 @@ const svgIcon = name => `<svg class="ico" aria-hidden="true"><use href="#i-${nam
    作为 aria-label，并随占位符变化同步；自带标签的控件不动。 */
 (function(){
   var SEL = "input:not([type=hidden]):not([type=checkbox]):not([type=radio]),select,textarea";
+  // 纯图标按钮 / 链接：没有可见文字时用 title 作为可访问名称
+  var BTN = "button,a[href],[role=button]";
+  function labelBtn(el){
+    if (el.hasAttribute("aria-labelledby")) return;
+    var auto = el.getAttribute("data-auto-label") === "1";
+    if (!auto && el.hasAttribute("aria-label")) return;
+    if ((el.textContent || "").trim()) { if (auto) { el.removeAttribute("aria-label"); el.removeAttribute("data-auto-label"); } return; }
+    var name = (el.getAttribute("title") || "").trim();
+    if (!name) return;
+    if (el.getAttribute("aria-label") !== name) el.setAttribute("aria-label", name);
+    el.setAttribute("data-auto-label", "1");
+  }
   function label(el){
     if (el.hasAttribute("aria-labelledby")) return;
     var auto = el.getAttribute("data-auto-label") === "1";
@@ -37,13 +49,14 @@ const svgIcon = name => `<svg class="ico" aria-hidden="true"><use href="#i-${nam
   function scan(root){
     if (!root || root.nodeType !== 1) return;
     if (root.matches && root.matches(SEL)) label(root);
-    if (root.querySelectorAll) root.querySelectorAll(SEL).forEach(label);
+    if (root.matches && root.matches(BTN)) labelBtn(root);
+    if (root.querySelectorAll) { root.querySelectorAll(SEL).forEach(label); root.querySelectorAll(BTN).forEach(labelBtn); }
   }
   function start(){
     scan(document.body);
     new MutationObserver(function(muts){
       muts.forEach(function(m){
-        if (m.type === "attributes") { if (m.target.matches && m.target.matches(SEL)) label(m.target); }
+        if (m.type === "attributes") { if (m.target.matches && m.target.matches(SEL)) label(m.target); if (m.target.matches && m.target.matches(BTN)) labelBtn(m.target); }
         else m.addedNodes.forEach(scan);
       });
     }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["placeholder", "title"] });

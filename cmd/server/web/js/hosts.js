@@ -1,7 +1,10 @@
 /* Category/folder badge: CSS ellipsis + full path in title (names are often long). */
 function hostCategoryBadgeHTML(h) {
   const raw = String((h && (h.folder_path || h.category)) || "").trim();
-  const label = raw ? esc(raw) : I18N.t("section.uncategorized");
+  // 徽章只显示末级分组名（最有区分度的部分），完整路径放在悬停提示里；原先显示全路径，
+  // 被截成「生产环境 / …」恰好把末级名截掉。
+  const leaf = raw ? raw.split("/").map(x => x.trim()).filter(Boolean).pop() || raw : "";
+  const label = raw ? esc(leaf) : I18N.t("section.uncategorized");
   const tip = raw
     ? (raw + " · " + I18N.t("section.click_set_folder"))
     : I18N.t("section.click_set_folder");
