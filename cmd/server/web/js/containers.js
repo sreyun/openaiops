@@ -163,7 +163,7 @@ async function loadContainersPanel(opts) {
     renderContainersPanel();
     ctRefocus(opts.focusId);
   } catch (e) {
-    panel.innerHTML = `<div class="empty-state"><h4>${ctEsc(ctT("containers.load_failed", "加载失败"))}</h4><p>${ctEsc(e.message || e)}</p></div>`;
+    panel.innerHTML = `<div class="empty-state"><h3>${ctEsc(ctT("containers.load_failed", "加载失败"))}</h3><p>${ctEsc(e.message || e)}</p></div>`;
   }
 }
 
@@ -214,7 +214,7 @@ function renderContainersPanel() {
   let html = `<div class="ct-shell">`;
   html += `<div class="sec-stat-row">
     <div class="sec-stat"><div class="sec-stat-n">${CT_PAGE.total || 0}</div><div class="sec-stat-l">${ctEsc(ctT("containers.stat_total", "容器总数"))}</div></div>
-    <div class="sec-stat"><div class="sec-stat-n" style="color:var(--ok)">${pageStats.running}</div><div class="sec-stat-l">${ctEsc(ctT("containers.st_running_page", "本页运行"))}</div></div>
+    <div class="sec-stat"><div class="sec-stat-n" style="color:var(--ok-txt)">${pageStats.running}</div><div class="sec-stat-l">${ctEsc(ctT("containers.st_running_page", "本页运行"))}</div></div>
     <div class="sec-stat"><div class="sec-stat-n high">${pageStats.stopped}</div><div class="sec-stat-l">${ctEsc(ctT("containers.st_stopped_page", "本页停止"))}</div></div>
     <div class="sec-stat"><div class="sec-stat-n">${hostOpts.length}</div><div class="sec-stat-l">${ctEsc(ctT("containers.stat_hosts", "主机数"))}</div></div>
   </div>`;
@@ -243,10 +243,10 @@ function renderContainersPanel() {
     <div class="ct-main cfg-panel ct-card">`;
 
   if (!all.length && !(CT_FILTER.host || CT_FILTER.q || CT_FILTER.compose || CT_FILTER.state !== "all")) {
-    html += `<div class="empty-state"><h4>${ctEsc(ctT("containers.empty_title", "暂无容器数据"))}</h4>
+    html += `<div class="empty-state"><h3>${ctEsc(ctT("containers.empty_title", "暂无容器数据"))}</h3>
       <p>${ctEsc(ctT("containers.empty", "请确认主机已安装 Docker/Podman，并更新 Agent 后刷新。"))}</p></div>`;
   } else if (!visible.length) {
-    html += `<div class="empty-state"><h4>${ctEsc(ctT("containers.no_match", "无匹配结果"))}</h4>
+    html += `<div class="empty-state"><h3>${ctEsc(ctT("containers.no_match", "无匹配结果"))}</h3>
       <p>${ctEsc(ctT("containers.no_match_hint", "试试清空搜索，或切换主机/状态/Compose 筛选。"))}</p></div>`;
   } else {
     html += `<div class="nf-table-wrap ct-table-wrap"><table class="data-table ct-table"><thead><tr>
@@ -349,7 +349,7 @@ function ctPaintDetail(row) {
   if (!box) return;
   if (!row) {
     box.innerHTML = `<div class="ct-detail-empty">
-      <h4>${ctEsc(ctT("containers.pick_title", "选择容器查看详情"))}</h4>
+      <h3>${ctEsc(ctT("containers.pick_title", "选择容器查看详情"))}</h3>
       <p>${ctEsc(ctT("containers.pick_hint", "在左侧列表点击一行，查看镜像、端口与运行状态；可用工具栏搜索与筛选。"))}</p>
     </div>`;
     return;
@@ -365,7 +365,7 @@ function ctPaintDetail(row) {
       ${allowWrite ? `<button type="button" class="btn sm primary" data-ct-tty="1" data-host="${ctEsc(row.host_id)}" data-id="${ctEsc(row.id)}" data-name="${ctEsc(row.name)}" data-hostname="${ctEsc(row.host_name)}">${ctEsc(ctT("containers.tty", "交互终端"))}</button>
       <button type="button" class="btn sm" data-ct-exec="1" data-host="${ctEsc(row.host_id)}" data-id="${ctEsc(row.id)}" data-name="${ctEsc(row.name)}">${ctEsc(ctT("containers.exec", "短命令"))}</button>` : ""}
       <button type="button" class="btn sm" data-ct-hostterm="${ctEsc(row.host_id)}" data-ct-hostname="${ctEsc(row.host_name)}">${ctEsc(ctT("containers.host_term", "宿主机终端"))}</button>
-      <button type="button" class="btn sm ai-assist-btn" data-ct-ai="1"><span class="ai-assist-btn-ic">🤖</span>${ctEsc(ctT("ai.analyze", "AI 分析"))}</button>
+      <button type="button" class="btn sm ai-assist-btn" data-ct-ai="1"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${ctEsc(ctT("ai.analyze", "AI 分析"))}</button>
     </div>
     <div class="ct-kv">
       <div><span>${ctEsc(ctT("containers.col_image", "镜像"))}</span><code class="mono">${ctEsc(row.image || "—")}</code></div>

@@ -78,7 +78,7 @@ function renderPlaybooks(pbs) {
           <strong>${esc(pb.name)}</strong>
           ${pb.description ? `<span class="pb-desc">${esc(pb.description)}</span>` : `<span class="pb-desc pb-desc-empty">${I18N.t("sre.pb_no_desc","暂无描述")}</span>`}
         </div>
-        ${sched ? `<span class="pb-sched-badge" title="${I18N.t("playbook.sched_badge_title")}">⏱ ${esc(pbSchedLabel(pb.schedule))}</span>` : ""}
+        ${sched ? `<span class="pb-sched-badge" title="${I18N.t("playbook.sched_badge_title")}"><svg class=ico aria-hidden=true><use href=#i-clock></use></svg> ${esc(pbSchedLabel(pb.schedule))}</span>` : ""}
       </div>
       <div class="pb-card-foot">
         <div class="pb-pills">
@@ -268,7 +268,7 @@ function renderPbSteps(steps) {
         </div>
       </div>
       <div class="pb-mod pb-mod-container_action" style="display:none">
-        <div class="pb-mod-hint" style="color:var(--warn-txt)">⚠ 变更类：启停/重启容器。</div>
+        <div class="pb-mod-hint" style="color:var(--warn-txt)"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> 变更类：启停/重启容器。</div>
         <div class="grid2">
           <div class="field"><label>容器 id/name</label><input type="text" class="pb-arg-ctr-act-id" value="${av('id')||av('name')}" placeholder="my-app"></div>
           <div class="field"><label>action</label><div class="select-wrap"><select class="pb-arg-ctr-act">
@@ -279,7 +279,7 @@ function renderPbSteps(steps) {
         </div>
       </div>
       <div class="pb-mod pb-mod-container_compose" style="display:none">
-        <div class="pb-mod-hint" style="color:var(--warn-txt)">⚠ Compose up/down/pull 等会变更运行态。</div>
+        <div class="pb-mod-hint" style="color:var(--warn-txt)"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> Compose up/down/pull 等会变更运行态。</div>
         <div class="grid2">
           <div class="field"><label>project / file</label><input type="text" class="pb-arg-compose-project" value="${av('project')||av('file')}" placeholder="myproject 或 /path/compose.yml"></div>
           <div class="field"><label>action</label><div class="select-wrap"><select class="pb-arg-compose-act">
@@ -292,7 +292,7 @@ function renderPbSteps(steps) {
         </div>
       </div>
       <div class="pb-mod pb-mod-hyperv_power" style="display:none">
-        <div class="pb-mod-hint" style="color:var(--warn-txt)">⚠ Hyper-V 电源操作（建议 when: {{os}} == windows）。</div>
+        <div class="pb-mod-hint" style="color:var(--warn-txt)"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> Hyper-V 电源操作（建议 when: {{os}} == windows）。</div>
         <div class="grid2">
           <div class="field"><label>vm_id / name</label><input type="text" class="pb-arg-hv-name" value="${av('vm_id')||av('name')}" placeholder="VM 名称或 GUID"></div>
           <div class="field"><label>action</label><div class="select-wrap"><select class="pb-arg-hv-power">
@@ -304,7 +304,7 @@ function renderPbSteps(steps) {
         </div>
       </div>
       <div class="pb-mod pb-mod-hyperv_set" style="display:none">
-        <div class="pb-mod-hint" style="color:var(--warn-txt)">⚠ 调整 Hyper-V CPU/内存（虚拟机宜关机）。</div>
+        <div class="pb-mod-hint" style="color:var(--warn-txt)"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> 调整 Hyper-V CPU/内存（虚拟机宜关机）。</div>
         <div class="field"><label>vm_id / name</label><input type="text" class="pb-arg-hvset-name" value="${av('vm_id')||av('name')}" placeholder="VM 名称或 GUID"></div>
         <div class="grid2">
           <div class="field"><label>processor_count</label><input type="text" class="pb-arg-hvset-cpu mono" value="${av('processor_count')}" placeholder="4"></div>
@@ -332,7 +332,7 @@ function renderPbSteps(steps) {
       </div>
 
       <div class="pb-mod pb-mod-service" style="display:none">
-        <div class="pb-mod-hint" style="color:var(--warn-txt)">⚠ 变更类：会启停/重载服务，可能影响业务。</div>
+        <div class="pb-mod-hint" style="color:var(--warn-txt)"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> 变更类：会启停/重载服务，可能影响业务。</div>
         <div class="grid2">
           <div class="field"><label>${I18N.t("sre.label_service_name","服务名")}</label><input type="text" class="pb-arg-service-name" value="${av('name')}" placeholder="nginx"></div>
           <div class="field"><label>${I18N.t("sre.label_target_state","目标状态")}</label><div class="select-wrap"><select class="pb-arg-service-state">
@@ -350,7 +350,7 @@ function renderPbSteps(steps) {
       </div>
 
       <div class="pb-mod pb-mod-package" style="display:none">
-        <div class="pb-mod-hint" style="color:var(--warn-txt)">⚠ 变更类：会安装/卸载软件包。</div>
+        <div class="pb-mod-hint" style="color:var(--warn-txt)"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> 变更类：会安装/卸载软件包。</div>
         <div class="grid2">
           <div class="field"><label>${I18N.t("sre.label_pkg_name","包名")}</label><input type="text" class="pb-arg-package-name" value="${av('name')}" placeholder="nginx"></div>
           <div class="field"><label>${I18N.t("sre.label_action","操作")}</label><div class="select-wrap"><select class="pb-arg-package-state">
@@ -363,7 +363,7 @@ function renderPbSteps(steps) {
       </div>
 
       <div class="pb-mod pb-mod-copy" style="display:none">
-        <div class="pb-mod-hint" style="color:var(--warn-txt)">⚠ 变更类：会写入目标文件。</div>
+        <div class="pb-mod-hint" style="color:var(--warn-txt)"><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> 变更类：会写入目标文件。</div>
         <div class="grid2">
           <div class="field"><label>${I18N.t("sre.label_dest_path","目标路径")}</label><input type="text" class="pb-arg-copy-dest" value="${av('dest')}" placeholder="/etc/app/config.yml"></div>
           <div class="field"><label>${I18N.t("sre.label_mode_octal","权限（八进制）")}</label><input type="text" class="pb-arg-copy-mode mono" value="${av('mode')}" placeholder="0644" style="width:110px"></div>
@@ -1564,7 +1564,7 @@ const _sevCls = s => s==="critical"?"crit":s==="warning"?"warn":"info";
 const _srcLabel = s => ({alert:I18N.t("sre.src_alert","告警"),slo:"SLO",manual:I18N.t("sre.src_manual","手动")})[s]||esc(s);
 const _incStatus = s => ({open:I18N.t("sre.inc_open","进行中"),acknowledged:I18N.t("sre.inc_acked","已确认"),resolved:I18N.t("sre.inc_resolved","已解决")})[s]||esc(s);
 const _incStatusCls = s => s==="resolved"?"ok":s==="acknowledged"?"warn":"crit";
-const _tlKind = k => ({created:I18N.t("sre.tl_created","创建"),fired:I18N.t("sre.tl_fired","触发"),recovered:I18N.t("sre.tl_recovered","恢复"),acked:I18N.t("sre.tl_acked","确认"),resolved:I18N.t("sre.tl_resolved","解决"),remediation:I18N.t("sre.tl_remediation","自动修复"),comment:I18N.t("sre.tl_comment","评论"),escalated:I18N.t("sre.tl_escalated","升级工单"),note:I18N.t("sre.tl_note","备注"),ai_diagnosis:I18N.t("sre.tl_ai_diagnosis","🤖 AI 诊断"),correlation:I18N.t("sre.tl_correlation","🔗 关联分析"),change_correlation:I18N.t("sre.tl_change_corr","📦 关联变更"),topology_rca:I18N.t("sre.tl_topology_rca","🧭 拓扑 RCA"),ai_analysis:I18N.t("sre.tl_ai_analysis","🤖 AI 分析")})[k]||k;
+const _tlKind = k => ({created:I18N.t("sre.tl_created","创建"),fired:I18N.t("sre.tl_fired","触发"),recovered:I18N.t("sre.tl_recovered","恢复"),acked:I18N.t("sre.tl_acked","确认"),resolved:I18N.t("sre.tl_resolved","解决"),remediation:I18N.t("sre.tl_remediation","自动修复"),comment:I18N.t("sre.tl_comment","评论"),escalated:I18N.t("sre.tl_escalated","升级工单"),note:I18N.t("sre.tl_note","备注"),ai_diagnosis:I18N.t("sre.tl_ai_diagnosis","AI 诊断"),correlation:I18N.t("sre.tl_correlation","关联分析"),change_correlation:I18N.t("sre.tl_change_corr","关联变更"),topology_rca:I18N.t("sre.tl_topology_rca","拓扑 RCA"),ai_analysis:I18N.t("sre.tl_ai_analysis","AI 分析")})[k]||k;
 const _runStatus = s => ({running:I18N.t("sre.run_running","执行中"),success:I18N.t("sre.run_success","成功"),failed:I18N.t("sre.run_failed","失败"),pending_approval:I18N.t("sre.run_pending","待审批"),skipped_cooldown:I18N.t("sre.run_skip_cooldown","冷却跳过"),skipped_ratelimit:I18N.t("sre.run_skip_ratelimit","限频跳过"),skipped_scope:I18N.t("sre.run_skip_scope","范围外跳过"),rejected:I18N.t("sre.run_rejected","已拒绝"),no_playbook:I18N.t("sre.run_no_playbook","无剧本"),dry_run:I18N.t("sre.run_dry_run","演练"),rolling_back:I18N.t("sre.run_rolling_back","回滚中")})[s]||s;
 const _runCls = s => s==="success"?"ok":(s==="failed"||s==="no_playbook")?"crit":s==="pending_approval"?"warn":s.indexOf("skipped")===0||s==="rejected"?"warn":"info";
 // 批准修复运行：服务端对「提案人自批」做职责分离拦截；管理员可确认后以 break-glass 强制批准（记入审计）。
@@ -1653,25 +1653,25 @@ async function openIncidentDetail(id){
       <span class="badge ${_sevCls(inc.severity)}">${esc(inc.severity)}</span>
       <span class="badge ${_incStatusCls(inc.status)}">${_incStatus(inc.status)}</span>
       <span class="mono" style="color:var(--muted)">${_srcLabel(inc.source)}${inc.hostname?" · "+esc(inc.hostname):""}</span>
-      ${inc.ticket_id?`<span class="mono" style="color:var(--muted)">🎫 ${I18N.t("sre.ticket","工单")} #${inc.ticket_id}</span>`:""}
-      ${(inc.links&&inc.links.length)?`<span class="mono" style="color:var(--muted)">🔗 ${(inc.links||[]).slice(0,6).map(l=>esc(l.type)+":"+esc(l.id)).join(" · ")}</span>`:""}</div>
+      ${inc.ticket_id?`<span class="mono" style="color:var(--muted)"><svg class=ico aria-hidden=true><use href=#i-ticket></use></svg> ${I18N.t("sre.ticket","工单")} #${inc.ticket_id}</span>`:""}
+      ${(inc.links&&inc.links.length)?`<span class="mono" style="color:var(--muted)"><svg class=ico aria-hidden=true><use href=#i-link></use></svg> ${(inc.links||[]).slice(0,6).map(l=>esc(l.type)+":"+esc(l.id)).join(" · ")}</span>`:""}</div>
       <div id="incLoopStrip" class="inc-loop-strip"><div class="empty-line">${I18N.t("sre.loop_loading","加载闭环状态…")}</div></div>
       <div class="subhead">${I18N.t("sre.timeline","时间线")}</div><div class="timeline">${tl||`<div class="empty-line">—</div>`}</div>
-      <div class="subhead" style="margin-top:12px">📦 ${I18N.t("sre.related_changes","关联变更")}</div>
+      <div class="subhead" style="margin-top:12px"><svg class=ico aria-hidden=true><use href=#i-box></use></svg> ${I18N.t("sre.related_changes","关联变更")}</div>
       <div id="incRelatedChanges" class="sre-list"><div class="empty-line">加载中…</div></div>
-      <div class="subhead" style="margin-top:16px">🤖 ${I18N.t("sre.ai_diag_chat","AI 诊断对话")}</div>
+      <div class="subhead" style="margin-top:16px"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg> ${I18N.t("sre.ai_diag_chat","AI 诊断对话")}</div>
       <div id="incDiagnosisChat" class="ai-diagnosis-chat"></div>
       <div id="incDiagAttach" style="display:none;flex-wrap:wrap;gap:4px;padding:4px 0"></div>
       <div class="ai-diagnosis-input">
         <textarea id="incDiagInput" rows="2" placeholder="${I18N.t("sre.diag_input_ph","追问 AI 细节、反驳结论、要求进一步排查…")}"></textarea>
-        <button class="btn sm" id="incDiagAttachBtn" title="${I18N.t("sre.upload_img_file","上传图片或文件")}" style="padding:4px 8px">📎</button>
+        <button class="btn sm" id="incDiagAttachBtn" title="${I18N.t("sre.upload_img_file","上传图片或文件")}" style="padding:4px 8px"><svg class=ico aria-hidden=true><use href=#i-paperclip></use></svg></button>
         <button class="btn primary" id="incDiagSendBtn">${I18N.t("sre.send","发送")}</button>
         <input type="file" id="incDiagFile" multiple hidden>
       </div>
       <label class="ai-term-toggle" id="incTermToggle" style="margin-top:4px;font-size:12px;color:var(--muted);cursor:pointer;display:flex;align-items:center;gap:4px;user-select:none"><input type="checkbox" id="incTermCheck"> ${I18N.t("sre.include_term_ctx","包含终端操作上下文（分段摘要）")}</label>`;
     window._curIncident = inc; // 供「转自动化规则」等操作取用完整事件（含时间线诊断）
     const acts=[];
-    // AI 能力收入单一下拉，避免底栏「🤖」按钮连排
+    // AI 能力收入单一下拉，避免底栏「」按钮连排
     let aiItems=`<button type="button" role="menuitem" data-iact="diagnose">${I18N.t("sre.ai_diagnose","AI 诊断")}</button>
       <button type="button" role="menuitem" data-iact="ai-chat" title="${I18N.t("sre.ai_chat_incident_title","带着这个事件的上下文开对话，结论可一键转成工单/自愈/变更关联")}">${I18N.t("sre.ai_chat_incident","AI 对话（本事件）")}</button>
       <button type="button" role="menuitem" data-iact="analysis-board" title="${I18N.t("sre.gen_analysis_board_title","AI 按此事件生成排障分析看板")}">${I18N.t("sre.gen_analysis_board","AI 分析看板")}</button>`;
@@ -1680,16 +1680,16 @@ async function openIncidentDetail(id){
         <button type="button" role="menuitem" data-iact="propose-fix" title="${I18N.t("sre.propose_fix_title","根据诊断生成一次性修复剧本草稿，审批后在本事件主机执行")}">${I18N.t("sre.propose_fix","生成修复提案")}</button>
         <button type="button" role="menuitem" data-iact="draft-rule" title="${I18N.t("sre.to_auto_rule_title","把诊断建议转成自动修复规则草稿，人工审核后启用")}">${I18N.t("sre.to_auto_rule","转自动化规则")}</button>`;
     }
-    acts.push(`<div class="act-menu act-menu-ai drop-up"><button type="button" class="btn sm ai-assist-btn act-menu-trigger" aria-haspopup="true" aria-expanded="false"><span class="ai-assist-btn-ic">🤖</span>AI<span class="act-menu-caret">▾</span></button><div class="act-menu-panel" hidden role="menu">${aiItems}</div></div>`);
+    acts.push(`<div class="act-menu act-menu-ai drop-up"><button type="button" class="btn sm ai-assist-btn act-menu-trigger" aria-haspopup="true" aria-expanded="false"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>AI<span class="act-menu-caret">▾</span></button><div class="act-menu-panel" hidden role="menu">${aiItems}</div></div>`);
     if (inc.host_id) {
-      acts.push(`<button class="btn sm" data-iact="topo-rca" title="查看依赖拓扑与变更关联 RCA">🧭 RCA</button>`);
+      acts.push(`<button class="btn sm" data-iact="topo-rca" title="查看依赖拓扑与变更关联 RCA"><svg class=ico aria-hidden=true><use href=#i-compass></use></svg> RCA</button>`);
     }
     if (inc.status!=="resolved"){ acts.push(`<button class="btn sm" data-iact="ack">${I18N.t("sre.inc_ack_btn","确认")}</button>`); acts.push(`<button class="btn sm" data-iact="resolve">${I18N.t("sre.inc_resolve_btn","解决")}</button>`); }
     if (!inc.ticket_id) acts.push(`<button class="btn sm" data-iact="escalate">${I18N.t("sre.inc_escalate_btn","升级工单")}</button>`);
-    else acts.push(`<button class="btn sm" data-iact="open-ticket">🎫 ${I18N.t("sre.open_ticket","打开工单")} #${inc.ticket_id}</button>`);
+    else acts.push(`<button class="btn sm" data-iact="open-ticket"><svg class=ico aria-hidden=true><use href=#i-ticket></use></svg> ${I18N.t("sre.open_ticket","打开工单")} #${inc.ticket_id}</button>`);
     acts.push(`<button class="btn sm" data-iact="emergency-change">应急变更</button>`);
     acts.push(`<button class="btn sm" data-iact="link-sr">关联服务请求</button>`);
-    acts.push(`<div class="inc-comment-bar"><div id="incCommentAttach" class="attach-chips" style="display:none"></div><button type="button" class="btn sm" data-iact="comment-attach" title="${I18N.t("sre.upload_img_file","上传图片或文件")}">📎</button><input type="file" id="incCommentFile" multiple hidden accept="${typeof ATTACH_FILE_ACCEPT!=="undefined"?ATTACH_FILE_ACCEPT:"image/*,.txt,.log,.pdf,.docx,.xlsx"}"><input type="text" id="incCommentInput" placeholder="${I18N.t("sre.add_comment_ph","添加评论…")}"><button class="btn primary sm" data-iact="comment">${I18N.t("sre.send","发送")}</button></div>`);
+    acts.push(`<div class="inc-comment-bar"><div id="incCommentAttach" class="attach-chips" style="display:none"></div><button type="button" class="btn sm" data-iact="comment-attach" title="${I18N.t("sre.upload_img_file","上传图片或文件")}"><svg class=ico aria-hidden=true><use href=#i-paperclip></use></svg></button><input type="file" id="incCommentFile" multiple hidden accept="${typeof ATTACH_FILE_ACCEPT!=="undefined"?ATTACH_FILE_ACCEPT:"image/*,.txt,.log,.pdf,.docx,.xlsx"}"><input type="text" id="incCommentInput" placeholder="${I18N.t("sre.add_comment_ph","添加评论…")}"><button class="btn primary sm" data-iact="comment">${I18N.t("sre.send","发送")}</button></div>`);
     const foot=$("incidentDetailFoot"); foot.innerHTML=acts.join("");
     window._INC_COMMENT_ATTACHMENTS = [];
     const refreshIncCommentAtt = ()=>renderAttachBox($("incCommentAttach"), window._INC_COMMENT_ATTACHMENTS, i=>{
@@ -1756,26 +1756,26 @@ async function loadIncidentLoopStrip(inc){
     if(page){
       const next=page.next_escalate_at?fmtDateTime(page.next_escalate_at):"—";
       const notified=(page.notified||[]).slice(0,6).join(", ")||"—";
-      rows.push(`<div class="inc-loop-row"><b>📞 ${I18N.t("sre.oncall_page","值班升级")}</b>
+      rows.push(`<div class="inc-loop-row"><b><svg class=ico aria-hidden=true><use href=#i-phone></use></svg> ${I18N.t("sre.oncall_page","值班升级")}</b>
         <span>${I18N.t("sre.oncall_step","阶梯")} ${Number(page.step)||0}</span>
         <span class="badge info">${esc(page.status||"pending")}</span>
         <span>${I18N.t("sre.oncall_notified","已通知")}：${esc(notified)}</span>
         <span>${I18N.t("sre.oncall_next","下次升级")}：${esc(next)}</span></div>`);
     } else {
-      rows.push(`<div class="inc-loop-row"><b>📞 ${I18N.t("sre.oncall_page","值班升级")}</b><span class="hint">${I18N.t("sre.oncall_none","暂无进行中的升级页")}</span></div>`);
+      rows.push(`<div class="inc-loop-row"><b><svg class=ico aria-hidden=true><use href=#i-phone></use></svg> ${I18N.t("sre.oncall_page","值班升级")}</b><span class="hint">${I18N.t("sre.oncall_none","暂无进行中的升级页")}</span></div>`);
     }
     if(tk){
-      rows.push(`<div class="inc-loop-row"><b>🎫 ${I18N.t("sre.ticket","工单")}</b>
+      rows.push(`<div class="inc-loop-row"><b><svg class=ico aria-hidden=true><use href=#i-ticket></use></svg> ${I18N.t("sre.ticket","工单")}</b>
         <span>#${tk.id}</span><span class="badge ${_tkStatusCls(tk.status)}">${esc(tk.status)}</span>
         ${tk.assignee?`<span>@${esc(tk.assignee)}</span>`:""}
         <div class="inc-loop-acts"><button class="btn sm" data-loop="open-ticket">${I18N.t("sre.open_ticket","打开工单")}</button>
         ${(tk.status!=="resolved"&&tk.status!=="closed")?`<button class="btn sm primary" data-loop="close-ticket">${I18N.t("sre.close_ticket","关闭工单")}</button>`:""}</div></div>`);
     } else {
-      rows.push(`<div class="inc-loop-row"><b>🎫 ${I18N.t("sre.ticket","工单")}</b><span class="hint">${I18N.t("sre.ticket_none","尚未升级工单")}</span>
+      rows.push(`<div class="inc-loop-row"><b><svg class=ico aria-hidden=true><use href=#i-ticket></use></svg> ${I18N.t("sre.ticket","工单")}</b><span class="hint">${I18N.t("sre.ticket_none","尚未升级工单")}</span>
         <div class="inc-loop-acts"><button class="btn sm" data-loop="escalate">${I18N.t("sre.inc_escalate_btn","升级工单")}</button></div></div>`);
     }
     if(pending.length){
-      rows.push(`<div class="inc-loop-row"><b>🛠 ${I18N.t("sre.pending_fix","待审修复")}</b>
+      rows.push(`<div class="inc-loop-row"><b><svg class=ico aria-hidden=true><use href=#i-wrench></use></svg> ${I18N.t("sre.pending_fix","待审修复")}</b>
         ${pending.map(r=>{
           const freeze=/变更冻结/.test(String(r.reason||""));
           return `<span>${esc(r.rule_name||r.playbook_name||r.id)}${freeze?` <span class="badge freeze">${I18N.t("sre.freeze_badge","冻结中")}</span>`:""}
@@ -1783,7 +1783,7 @@ async function loadIncidentLoopStrip(inc){
             <button class="btn danger sm" data-loop-reject="${r.id}">${I18N.t("sre.reject","拒绝")}</button></span>`;
         }).join(" · ")}</div>`);
     } else {
-      rows.push(`<div class="inc-loop-row"><b>🛠 ${I18N.t("sre.pending_fix","待审修复")}</b><span class="hint">${I18N.t("sre.pending_fix_none","无待审批项（可先生成修复提案）")}</span></div>`);
+      rows.push(`<div class="inc-loop-row"><b><svg class=ico aria-hidden=true><use href=#i-wrench></use></svg> ${I18N.t("sre.pending_fix","待审修复")}</b><span class="hint">${I18N.t("sre.pending_fix_none","无待审批项（可先生成修复提案）")}</span></div>`);
     }
     el.innerHTML=rows.join("");
     el.querySelectorAll("[data-loop]").forEach(b=>b.onclick=()=>incidentAction(inc.id,b.dataset.loop));
@@ -1954,8 +1954,8 @@ async function streamIncidentDiagnose(id){
   const aiMsg={role:"assistant",content:"",_streaming:true,_loading:true};
   window._incDiagHistory.push(aiMsg);
   renderDiagnosisChat();
-  const stageLabel={context:"🔍 整理上下文",rag:"📊 检索案例",moa:"🧠 多模型研判",generate:"🤖 生成结论",verify:"🔎 自我校验",done:"✅ 完成"};
-  const loadingPhrases=["🔍 "+I18N.t("sre.diag_phase_ctx","正在分析事件上下文…"),"📊 "+I18N.t("sre.diag_phase_similar","检索历史相似案例…"),"🤖 "+I18N.t("sre.diag_phase_think","AI 正在思考…")];
+  const stageLabel={context:"整理上下文",rag:"检索案例",moa:"多模型研判",generate:"生成结论",verify:"自我校验",done:"完成"};
+  const loadingPhrases=[""+I18N.t("sre.diag_phase_ctx","正在分析事件上下文…"),""+I18N.t("sre.diag_phase_similar","检索历史相似案例…"),""+I18N.t("sre.diag_phase_think","AI 正在思考…")];
   let loadingIdx=0;
   const loadingTimer=setInterval(()=>{
     loadingIdx=(loadingIdx+1)%loadingPhrases.length;
@@ -1991,7 +1991,7 @@ async function streamIncidentDiagnose(id){
       },
       (err)=>{
         clearInterval(loadingTimer); aiMsg._loading=false; aiMsg._streaming=false;
-        aiMsg.content="❌ "+err;
+        aiMsg.content=""+err;
         if(/AI 未配置|未启用/.test(String(err||""))) promptOpenAIConfig(err);
         renderDiagnosisChat();
       },
@@ -2022,7 +2022,7 @@ async function streamIncidentDiagnose(id){
   } catch(e){
     clearInterval(loadingTimer);
     aiMsg._loading=false; aiMsg._streaming=false;
-    aiMsg.content="❌ "+I18N.t("toast.network_error","网络错误")+": "+e;
+    aiMsg.content=""+I18N.t("toast.network_error","网络错误")+": "+e;
     renderDiagnosisChat();
   }
   // 保留本地流式会话内容；仅刷新列表/角标（勿 openIncidentDetail，否则会清掉刚写入的聊天）
@@ -2054,7 +2054,7 @@ function applyRAGMetaHint(meta, containerId){
   if(meta.weknora_degraded && meta.weknora_tip){
     text = text ? (text+" · "+meta.weknora_tip) : meta.weknora_tip;
   }
-  if(hits.length) text = (text? text+" · ":"") + "📚 "+hits.join(" · ");
+  if(hits.length) text = (text? text+" · ":"") + ""+hits.join(" · ");
   const host=containerId?document.getElementById(containerId):null;
   if(host){
     if(text){
@@ -2094,7 +2094,7 @@ function draftRemediationFromIncident(inc){
   let diag="";
   const tl=inc.timeline||[];
   for(let i=tl.length-1;i>=0;i--){ if(tl[i].kind==="ai_diagnosis" && tl[i].text){ diag=tl[i].text; break; } }
-  if(!diag){ toast(I18N.t("sre.need_diag_first","请先运行「🤖 AI 诊断」，有诊断结论后再转规则"),"err"); return; }
+  if(!diag){ toast(I18N.t("sre.need_diag_first","请先运行「AI 诊断」，有诊断结论后再转规则"),"err"); return; }
   const pbs=(SRE_PLAYBOOKS||[]).map(p=>`- id=${p.id} 名称=${p.name}${p.description?" 用途="+p.description:""}`).join("\n")||"（暂无已保存剧本，请新建）";
   const ctx=`事件：${inc.title}\n告警类型：${inc.type||"(未知)"}\n级别：${inc.severity}\n主机：${inc.hostname||"(未知)"}\n\nAI 诊断结论：\n${diag}\n\n【可用剧本】\n${pbs}`;
   openAIAssist({
@@ -2118,7 +2118,7 @@ function proposeRemediationFromIncident(inc, diagOverride){
     const tl=inc.timeline||[];
     for(let i=tl.length-1;i>=0;i--){ if(tl[i].kind==="ai_diagnosis" && tl[i].text){ diag=tl[i].text; break; } }
   }
-  if(!diag){ toast(I18N.t("sre.need_diag_first","请先运行「🤖 AI 诊断」，有诊断结论后再生成提案"),"err"); return; }
+  if(!diag){ toast(I18N.t("sre.need_diag_first","请先运行「AI 诊断」，有诊断结论后再生成提案"),"err"); return; }
   const pbs=(SRE_PLAYBOOKS||[]).map(p=>`- id=${p.id} 名称=${p.name}${p.description?" 用途="+p.description:""}`).join("\n")||"（暂无已保存剧本，请新建）";
   const ctx=`事件ID：${inc.id}\n事件：${inc.title}\n告警类型：${inc.type||"(未知)"}\n级别：${inc.severity}\n主机：${(typeof HostPicker!=="undefined"&&HostPicker.hostTitle)?HostPicker.hostTitle({hostname:inc.hostname,ip:inc.ip,id:inc.host_id}):(inc.hostname||"未知主机")}\n\nAI 诊断结论：\n${diag}\n\n【可用剧本】\n${pbs}`;
   openAIAssist({
@@ -2144,7 +2144,7 @@ async function applyRemediationProposal(incidentId, text){
     const r=await fetch(`${API}/incidents/${incidentId}/remediation-propose`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
     if(!r.ok||!j.ok) throw new Error(j.error||I18N.t("sre.propose_failed","提交提案失败"));
-    toast("✅ "+I18N.t("sre.propose_ok","已提交修复提案，请在「自动修复」执行记录中批准后执行"),"ok");
+    toast(""+I18N.t("sre.propose_ok","已提交修复提案，请在「自动修复」执行记录中批准后执行"),"ok");
     try{ SRE_PLAYBOOKS=(await fetch(`${API}/playbooks`).then(r=>r.json()))||SRE_PLAYBOOKS; }catch(e){}
     const m=$("incidentDetailMask"); if(m) m.classList.remove("show");
     if(typeof closeAIAssist==="function") closeAIAssist();
@@ -2162,7 +2162,7 @@ async function showIncidentTopoRCA(inc){
     if(body){
       let box=body.querySelector(".topo-rca-box");
       if(!box){ box=document.createElement("div"); box.className="topo-rca-box"; body.prepend(box); }
-      box.innerHTML=`<div class="subhead">🧭 ${I18N.t("sre.topo_rca","拓扑 RCA")}</div><pre class="skill-steps" style="white-space:pre-wrap;margin:0 0 12px">${esc(text)}</pre>`;
+      box.innerHTML=`<div class="subhead"><svg class=ico aria-hidden=true><use href=#i-compass></use></svg> ${I18N.t("sre.topo_rca","拓扑 RCA")}</div><pre class="skill-steps" style="white-space:pre-wrap;margin:0 0 12px">${esc(text)}</pre>`;
       box.scrollIntoView({behavior:"smooth",block:"nearest"});
     } else toast(text.slice(0,200),"ok");
   }catch(e){ toast("加载 RCA 失败："+e,"err"); }
@@ -2190,7 +2190,7 @@ async function applyRemediationDraft(text){
     const rr=await fetch(`${API}/remediation/rules`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(rule)});
     const rj=await rr.json().catch(()=>({}));
     if(!rr.ok) throw new Error(rj.error||I18N.t("sre.create_rule_failed","创建规则失败"));
-    toast("✅ "+I18N.t("sre.draft_rule_created","已创建『停用』草稿规则，请在「自动修复」审核命令与匹配条件后再启用"),"ok");
+    toast(""+I18N.t("sre.draft_rule_created","已创建『停用』草稿规则，请在「自动修复」审核命令与匹配条件后再启用"),"ok");
     const m=$("incidentDetailMask"); if(m) m.classList.remove("show");
     if(typeof switchSRETab==="function"){ switchSRETab("remediation"); }
     else if(typeof loadRemediation==="function"){ loadRemediation(); }
@@ -2256,12 +2256,12 @@ async function readSSEStream(resp,onDelta,onError,onDone,onResult,onMeta,onTool,
   if(onDone) onDone(fullText);
   return fullText;
 }
-// 渲染「🧠 思考过程」可折叠区块：默认折叠、暗色弱化，与正文答案视觉分离。
+// 渲染「思考过程」可折叠区块：默认折叠、暗色弱化，与正文答案视觉分离。
 // streaming=true 时自动展开并显示光标，便于用户实时看到推理；完成后可手动收起。
 function renderReasoningBlock(reasoning,streaming){
   if(!reasoning) return "";
   const cursor=streaming?'<span class="ai-stream-cursor">▍</span>':"";
-  return `<details class="ai-reasoning"${streaming?" open":""}><summary class="ai-reasoning-sum">🧠 ${I18N.t("sre.thinking_process","思考过程")}</summary>`
+  return `<details class="ai-reasoning"${streaming?" open":""}><summary class="ai-reasoning-sum"><svg class=ico aria-hidden=true><use href=#i-brain></use></svg> ${I18N.t("sre.thinking_process","思考过程")}</summary>`
     +`<div class="ai-reasoning-body">${esc(reasoning)}${cursor}</div></details>`;
 }
 async function loadDiagnosisChatHistory(incidentId){
@@ -2276,7 +2276,7 @@ async function loadDiagnosisChatHistory(incidentId){
 function renderDiagnosisChat(){
   const el=$("incDiagnosisChat"); if(!el) return;
   const hist=window._incDiagHistory||[];
-  if(!hist.length){ el.innerHTML=`<div class="empty-line" style="padding:12px">${I18N.t("sre.diag_chat_empty","点击下方「🤖 AI 诊断」获取初步研判，然后在此追问细节。")}</div>`; return; }
+  if(!hist.length){ el.innerHTML=`<div class="empty-line" style="padding:12px">${I18N.t("sre.diag_chat_empty","点击下方「AI 诊断」获取初步研判，然后在此追问细节。")}</div>`; return; }
   el.innerHTML=hist.map((m,i)=>{
     const cls=m.role==="user"?"me":m.role==="assistant"?"ai":"sys";
     // 思维链折叠区（推理模型）：流式中展开、完成后收起；无思维链时返回空串
@@ -2290,7 +2290,7 @@ function renderDiagnosisChat(){
     } else if(m.role==="assistant" && m._streaming){
       // 流式中：显示纯文本 + 闪烁光标，避免未完成 Markdown 导致渲染抖动
       body=rb+`<span class="ai-stream-text">${esc(m.content||"")}</span><span class="ai-stream-cursor">▍</span>`+cites;
-    } else if(m.role==="assistant" && m.content!=="思考中…" && !m.content.startsWith("❌")){
+    } else if(m.role==="assistant" && m.content!=="思考中…" && !m.content.startsWith("")){
       body=rb+renderAIMarkdown(filterDisplayContent(m.content||""))+cites;
     } else {
       body=esc(m.content)+cites;
@@ -2298,8 +2298,8 @@ function renderDiagnosisChat(){
     let fb="";
     if(m.role==="assistant" && m.content!=="思考中…" && !m._streaming){
       fb=m._feedback
-        ? `<div class="ai-chat-fb"><span class="badge ok">${m._feedback==="helpful"?"👍 "+I18N.t("sre.helpful","有用"):"👎 "+I18N.t("sre.unhelpful","无用")}</span></div>`
-        : `<div class="ai-chat-fb"><button class="btn-tiny" data-fb="helpful" data-idx="${i}" title="${I18N.t("sre.helpful","有用")}">👍</button><button class="btn-tiny" data-fb="unhelpful" data-idx="${i}" title="${I18N.t("sre.unhelpful","无用")}">👎</button></div>`;
+        ? `<div class="ai-chat-fb"><span class="badge ok">${m._feedback==="helpful"?""+I18N.t("sre.helpful","有用"):""+I18N.t("sre.unhelpful","无用")}</span></div>`
+        : `<div class="ai-chat-fb"><button class="btn-tiny" data-fb="helpful" data-idx="${i}" title="${I18N.t("sre.helpful","有用")}"><svg class=ico aria-hidden=true><use href=#i-thumb-up></use></svg></button><button class="btn-tiny" data-fb="unhelpful" data-idx="${i}" title="${I18N.t("sre.unhelpful","无用")}"><svg class=ico aria-hidden=true><use href=#i-thumb-down></use></svg></button></div>`;
     }
     return `<div class="ai-chat-msg ${cls}">${body}${fb}</div>`;
   }).join("");
@@ -2335,7 +2335,7 @@ async function sendDiagnosisFeedback(idx,helpful){
     renderDiagnosisChat();
     const learned=j.learning_queued!==false;
     toast(learned
-      ? (helpful?I18N.t("sre.marked_helpful","已标记为有用 👍"):I18N.t("sre.marked_unhelpful","已标记为无用 👎"))
+      ? (helpful?I18N.t("sre.marked_helpful","已标记为有用 "):I18N.t("sre.marked_unhelpful","已标记为无用 "))
       : I18N.t("assist.fb_recorded_no_memory","反馈已记录；持久记忆不可用，本次未进入跨会话学习"), learned?"ok":"warn");
   } catch(e){
     toast(I18N.t("sre.feedback_not_saved","反馈未保存，请检查网络后重试"),"err");
@@ -2349,7 +2349,7 @@ async function sendDiagnosisChatMsg(){
   const chat=$("incDiagnosisChat");
   // Show user message immediately (with attachment note)
   const imgN=atts.filter(a=>a.kind==="image").length, fileN=atts.filter(a=>a.kind==="file").length;
-  const attNote=atts.length?` 📎 ${imgN?imgN+" "+I18N.t("sre.unit_images","图")+" ":""}${fileN?fileN+" "+I18N.t("sre.unit_files","文件"):""}`:"";
+  const attNote=atts.length?` ${imgN?imgN+" "+I18N.t("sre.unit_images","图")+" ":""}${fileN?fileN+" "+I18N.t("sre.unit_files","文件"):""}`:"";
   window._incDiagHistory.push({role:"user",content:msg||(I18N.t("sre.attachment_only","（附件）")+attNote)});
   renderDiagnosisChat();
   el.value=""; el.disabled=true; $("incDiagSendBtn").disabled=true;
@@ -2359,7 +2359,7 @@ async function sendDiagnosisChatMsg(){
   window._incDiagHistory.push(aiMsg);
   renderDiagnosisChat();
   // 动画加载提示
-  const loadingPhrases=["🔍 "+I18N.t("sre.diag_phase_ctx","正在分析事件上下文…"),"📊 "+I18N.t("sre.diag_phase_similar","检索历史相似案例…"),"🤖 "+I18N.t("sre.diag_phase_think","AI 正在思考…")];
+  const loadingPhrases=[""+I18N.t("sre.diag_phase_ctx","正在分析事件上下文…"),""+I18N.t("sre.diag_phase_similar","检索历史相似案例…"),""+I18N.t("sre.diag_phase_think","AI 正在思考…")];
   let loadingIdx=0;
   const loadingTimer=setInterval(()=>{
     loadingIdx=(loadingIdx+1)%loadingPhrases.length;
@@ -2391,7 +2391,7 @@ async function sendDiagnosisChatMsg(){
       },
       (err)=>{
         clearInterval(loadingTimer); aiMsg._loading=false; aiMsg._streaming=false;
-        aiMsg.content="❌ "+err;
+        aiMsg.content=""+err;
         if(/AI 未配置|未启用/.test(String(err||""))) promptOpenAIConfig(err);
         renderDiagnosisChat();
       },
@@ -2414,7 +2414,7 @@ async function sendDiagnosisChatMsg(){
   } catch(e){
     clearInterval(loadingTimer);
     aiMsg._loading=false; aiMsg._streaming=false;
-    aiMsg.content="❌ "+I18N.t("toast.network_error","网络错误")+": "+e;
+    aiMsg.content=""+I18N.t("toast.network_error","网络错误")+": "+e;
     renderDiagnosisChat();
   }
   el.disabled=false; $("incDiagSendBtn").disabled=false; el.focus();
@@ -2425,7 +2425,7 @@ function renderDiagAttachments(){
   const atts=window._INC_DIAG_ATTACHMENTS||[];
   if(!atts.length){ box.innerHTML=""; box.style.display="none"; return; }
   box.style.display="flex";
-  box.innerHTML=atts.map((a,i)=>`<span class="ai-attach-chip">${a.kind==="image"?"🖼️":"📄"} ${esc(a.name)}<button data-datt="${i}" title="${I18N.t("sre.remove","移除")}">✕</button></span>`).join("");
+  box.innerHTML=atts.map((a,i)=>`<span class="ai-attach-chip">${a.kind==="image"?"":""} ${esc(a.name)}<button data-datt="${i}" title="${I18N.t("sre.remove","移除")}">✕</button></span>`).join("");
   box.querySelectorAll("[data-datt]").forEach(b=>b.onclick=()=>{ window._INC_DIAG_ATTACHMENTS.splice(parseInt(b.dataset.datt),1); renderDiagAttachments(); });
 }
 function onDiagChatFiles(ev){
@@ -2789,7 +2789,7 @@ function renderSLOs(list){
         <span class="badge ${s.breaching?"crit":"ok"}">SLI ${s.sli.toFixed(2)}%</span></div>
       <div class="slo-budget"><div class="slo-budget-bar"><div class="slo-budget-fill ${bCls}" style="width:${Math.max(0,Math.min(100,s.error_budget))}%"></div></div>
         <div class="slo-budget-txt">${I18N.t("sre.slo_error_budget","错误预算")} ${s.error_budget.toFixed(0)}% · ${I18N.t("sre.slo_burn","燃尽")} ${s.burn_rate.toFixed(2)}× · ${I18N.t("sre.slo_good","达标")} ${s.good_events}/${s.total_events}</div></div>
-      <div class="pb-card-foot"><div class="pb-pills">${s.breaching?`<span class="badge crit">${I18N.t("sre.slo_breach","超标")}</span>`:`<span class="badge ok">${I18N.t("sre.slo_healthy","健康")}</span>`}${s.burn_state==="fast"?`<span class="badge crit">🔥${I18N.t("sre.slo_burn_fast","快烧")}</span>`:s.burn_state==="slow"?`<span class="badge warn">${I18N.t("sre.slo_burn_slow","慢烧")}</span>`:""}${s.enabled?"":`<span class="badge">${I18N.t("sre.badge_disabled","停用")}</span>`}</div>
+      <div class="pb-card-foot"><div class="pb-pills">${s.breaching?`<span class="badge crit">${I18N.t("sre.slo_breach","超标")}</span>`:`<span class="badge ok">${I18N.t("sre.slo_healthy","健康")}</span>`}${s.burn_state==="fast"?`<span class="badge crit"><svg class=ico aria-hidden=true><use href=#i-flame></use></svg>${I18N.t("sre.slo_burn_fast","快烧")}</span>`:s.burn_state==="slow"?`<span class="badge warn">${I18N.t("sre.slo_burn_slow","慢烧")}</span>`:""}${s.enabled?"":`<span class="badge">${I18N.t("sre.badge_disabled","停用")}</span>`}</div>
         <div class="fwd-actions"><button class="btn sm" data-sloact="trend">${I18N.t("sre.slo_trend","趋势")}</button><button class="btn sm" data-sloact="edit">${I18N.t("ui.edit","编辑")}</button><button class="btn danger sm" data-sloact="del">${I18N.t("ui.delete","删除")}</button></div></div></div>`;
   }).join("");
   el.querySelectorAll("[data-slo]").forEach(card=>card.querySelectorAll("[data-sloact]").forEach(b=>b.onclick=e=>{ e.stopPropagation();
@@ -2940,7 +2940,7 @@ function renderTickets(list){
   el.innerHTML=page.map(t=>`<div class="sre-row" data-ticket="${t.id}">
     <span class="badge ${_prioCls(t.priority)}">${esc((t.priority||"p3").toUpperCase())}</span>
     <div class="sre-row-main"><div class="sre-row-title">${esc(t.title)}</div>
-      <div class="sre-row-sub">#${t.id} · ${esc(kindLabel(t.kind))}${t.catalog_item?" · "+esc(t.catalog_item):""}${t.assignee?" · @"+esc(t.assignee):""}${t.incident_id?" · 🔗"+I18N.t("sre.event","事件")+"#"+t.incident_id:""}${(t.links&&t.links.length)?" · 🔗×"+t.links.length:""}${t.comment_count?" · 💬"+t.comment_count:""} · ${fmtDateTime(t.updated_at)}</div></div>
+      <div class="sre-row-sub">#${t.id} · ${esc(kindLabel(t.kind))}${t.catalog_item?" · "+esc(t.catalog_item):""}${t.assignee?" · @"+esc(t.assignee):""}${t.incident_id?" · "+I18N.t("sre.event","事件")+"#"+t.incident_id:""}${(t.links&&t.links.length)?" · ×"+t.links.length:""}${t.comment_count?" · "+t.comment_count:""} · ${fmtDateTime(t.updated_at)}</div></div>
     <span class="badge ${_tkStatusCls(t.status)}">${esc(t.status)}</span></div>`).join("")
     + (total>TK_SIZE ? tblPager(total,TK_PAGE,TK_SIZE) : "");
   el.querySelectorAll("[data-ticket]").forEach(row=>row.onclick=()=>openTicketByID(row.dataset.ticket));
@@ -3015,11 +3015,11 @@ async function openTicketModal(t){
   };
   if(t && t.incident){
     const inc=t.incident;
-    incInfo.innerHTML=`<div class="hint" style="margin-bottom:8px">🔗 ${I18N.t("sre.linked_incident","关联事件")}：<a href="#" data-inc-id="${inc.id}" style="font-weight:600">#${inc.id} ${esc(inc.title)}</a> · <span class="badge ${_sevCls(inc.severity)}">${esc(inc.severity)}</span> · ${esc(inc.hostname||"")} · ${fmtDateTime(inc.created_at)}</div>`;
+    incInfo.innerHTML=`<div class="hint" style="margin-bottom:8px"><svg class=ico aria-hidden=true><use href=#i-link></use></svg> ${I18N.t("sre.linked_incident","关联事件")}：<a href="#" data-inc-id="${inc.id}" style="font-weight:600">#${inc.id} ${esc(inc.title)}</a> · <span class="badge ${_sevCls(inc.severity)}">${esc(inc.severity)}</span> · ${esc(inc.hostname||"")} · ${fmtDateTime(inc.created_at)}</div>`;
     incInfo.style.display="";
     bindIncLink();
   } else if(t && t.incident_id){
-    incInfo.innerHTML=`<div class="hint" style="margin-bottom:8px">🔗 ${I18N.t("sre.linked_incident","关联事件")}：<a href="#" data-inc-id="${t.incident_id}" style="font-weight:600">#${t.incident_id}</a></div>`;
+    incInfo.innerHTML=`<div class="hint" style="margin-bottom:8px"><svg class=ico aria-hidden=true><use href=#i-link></use></svg> ${I18N.t("sre.linked_incident","关联事件")}：<a href="#" data-inc-id="${t.incident_id}" style="font-weight:600">#${t.incident_id}</a></div>`;
     incInfo.style.display="";
     bindIncLink();
   } else { incInfo.style.display="none"; }
@@ -3639,7 +3639,7 @@ async function searchLogs(page){
       <span class="log-lvl ${_logLvlCls(l.level)}">${esc(l.level)}</span>
       <span class="log-host">${esc(l.hostname)}</span>
       <span class="log-msg">${esc(l.message)}</span>
-      ${(l.level==="error"||l.level==="warn")?`<button class="log-diag-btn" data-log='${esc(JSON.stringify({ts:l.ts,hostname:l.hostname,host_id:l.host_id||"",level:l.level,message:l.message}))}' title="${I18N.t("sre.submit_diag","提交诊断")}">🔍</button>`:""}
+      ${(l.level==="error"||l.level==="warn")?`<button class="log-diag-btn" data-log='${esc(JSON.stringify({ts:l.ts,hostname:l.hostname,host_id:l.host_id||"",level:l.level,message:l.message}))}' title="${I18N.t("sre.submit_diag","提交诊断")}"><svg class=ico aria-hidden=true><use href=#i-search></use></svg></button>`:""}
     </div>`).join("");
 
     // 绑定单条日志诊断按钮
@@ -3699,7 +3699,7 @@ function renderLogStats(stats, total){
   const errCount=byLvl["error"]||0;
   const sinceVal=$("logSince").value;
   const showDiag=errCount>=10 && (sinceVal==="15"||sinceVal==="30"||sinceVal==="60"||!sinceVal||sinceVal==="0");
-  const diagBtn=showDiag ? `<button class="btn warn sm" id="logDiagBtn" style="margin-left:auto">⚡ ${I18N.t("sre.one_click_diag","一键诊断")}（${errCount} ${I18N.t("sre.errors_unit","条错误")}）</button>` : "";
+  const diagBtn=showDiag ? `<button class="btn warn sm" id="logDiagBtn" style="margin-left:auto"><svg class=ico aria-hidden=true><use href=#i-bolt></use></svg> ${I18N.t("sre.one_click_diag","一键诊断")}（${errCount} ${I18N.t("sre.errors_unit","条错误")}）</button>` : "";
 
   panel.innerHTML=`<div class="log-stats-bar">
     <div class="log-stats-left">
@@ -3822,7 +3822,7 @@ function showDiagnosisResult(rep){
   const srcCls=rep.source==="ai"?"info":"";
   const findings=(rep.findings||[]).map(f=>`<div class="ai-finding"><span class="badge ${f.severity==="critical"?"crit":"warn"}">${esc(f.severity)}</span><div class="ai-f-body"><div class="ai-f-title">${esc(f.title)}</div>${f.detail?`<div class="ai-f-detail">${esc(f.detail)}</div>`:""}</div></div>`).join("");
   panel.innerHTML=`<div class="log-diag-card">
-    <div class="log-diag-head"><span>🔍 ${I18N.t("sre.diag_result","诊断结果")}</span><span class="badge ${srcCls}" style="margin-left:8px">${esc(src)}${rep.model?" · "+esc(rep.model):""}</span><button class="log-diag-close" title="${I18N.t("assist.close","关闭")}">✕</button></div>
+    <div class="log-diag-head"><span><svg class=ico aria-hidden=true><use href=#i-search></use></svg> ${I18N.t("sre.diag_result","诊断结果")}</span><span class="badge ${srcCls}" style="margin-left:8px">${esc(src)}${rep.model?" · "+esc(rep.model):""}</span><button class="log-diag-close" title="${I18N.t("assist.close","关闭")}">✕</button></div>
     <div class="log-diag-summary">${esc(rep.summary||"")}</div>
     ${findings?`<div class="ai-findings">${findings}</div>`:""}
     ${rep.context?`<div class="log-diag-ctx">${esc(rep.context)}</div>`:""}
@@ -3974,21 +3974,21 @@ async function loadCopilot(){
     body.innerHTML=`
       <div class="grid2" style="gap:12px">
         <div>
-          <h4 style="margin:0 0 8px">未决事件（${incs.length}）</h4>
+          <h3 style="margin:0 0 8px">未决事件（${incs.length}）</h3>
           ${incs.length?`<div class="skill-list">${incs.map(i=>`<div class="skill-card">
             <div class="skill-head"><b>#${i.id} [${esc(i.severity)}]</b>
               <button class="btn sm ai-assist-btn" data-copilot-diag="${i.id}">AI 诊断</button></div>
             <div class="skill-trigger">${esc(i.title||"")} · ${esc(i.host||"-")} · ${esc(i.status||"")}</div>
           </div>`).join("")}</div>`:`<div class="empty-line">暂无未决事件</div>`}
-          <h4 style="margin:16px 0 8px">待审批修复（${rem.length}）</h4>
+          <h3 style="margin:16px 0 8px">待审批修复（${rem.length}）</h3>
           ${rem.length?`<ul style="margin:0;padding-left:18px;font-size:13px">${rem.map(r=>`<li>${esc(r.rule||"")} → ${esc(r.playbook||"")}（${esc(r.host||"")}）</li>`).join("")}</ul>`:`<div class="empty-line">无待审批项</div>`}
         </div>
         <div>
-          <h4 style="margin:0 0 8px">建议动作</h4>
+          <h3 style="margin:0 0 8px">建议动作</h3>
           <ul style="margin:0;padding-left:18px;font-size:13px">${sug.map(s=>`<li>${esc(s)}</li>`).join("")}</ul>
-          <h4 style="margin:16px 0 8px">相关技能提示</h4>
+          <h3 style="margin:16px 0 8px">相关技能提示</h3>
           ${hints.length?`<div class="skill-tags">${hints.map(h=>esc(h.name||"")).join(" · ")}</div>`:`<div class="empty-line">暂无命中技能</div>`}
-          <h4 style="margin:16px 0 8px">行业知识包</h4>
+          <h3 style="margin:16px 0 8px">行业知识包</h3>
           <div class="skill-list">${packs.map(p=>`<div class="skill-card"><div class="skill-head"><b>${esc(p.name||p.id)}</b>
             <button class="btn sm" data-pack-import="${esc(p.id)}">导入</button></div>
             <div class="skill-trigger">v${esc(p.version||"")} · ${p.skill_count||0} 条</div></div>`).join("")}</div>
@@ -4260,7 +4260,7 @@ async function genDutyReport(){
   catch(e){ toast(I18N.t("sre.duty_ctx_failed","获取运维态势失败")+"："+e,"err"); return; }
   openAIAssist({
     task:"duty_report",
-    title:"🌅 "+I18N.t("sre.duty_report_title","AI 值班晨报"),
+    title:""+I18N.t("sre.duty_report_title","AI 值班晨报"),
     mode:"analyze",
     context:(j&&j.context)?j.context:"（当前无态势数据）",
     hint:(j&&j.notable===false)?I18N.t("sre.duty_calm","当前态势平静，无未决事件/SLO超标/待审批修复。"):I18N.t("sre.duty_summarizing","正在汇总今日运维态势…")
@@ -5375,7 +5375,7 @@ function renderAIMarkdown(raw){
     if(/^\s*(?:<[^>]+>|[*>\s])*置信度\s*[:：]/.test(line)){
       const cm=line.match(/置信度\s*[:：]\s*(?:<[^>]+>|[*\s])*(高|中|低)/);
       if(cm){ close(); const lv=cm[1]; const cls=lv==="高"?"high":(lv==="低"?"low":"mid");
-        html+=`<div class="ai-confidence ${cls}"><span class="ai-conf-badge">🎯 置信度 ${lv}</span></div>`; continue; }
+        html+=`<div class="ai-confidence ${cls}"><span class="ai-conf-badge"><svg class=ico aria-hidden=true><use href=#i-target></use></svg> 置信度 ${lv}</span></div>`; continue; }
     }
     const ul=line.match(/^\s*[-*•·]\s+(.+)$/);
     const ol=line.match(/^\s*\d+[.)]\s+(.+)$/);
@@ -5396,7 +5396,7 @@ function aiChatToBottom(){ const log=$("aiChatLog"); if(log) log.scrollTop=log.s
 let AI_CHAT_SESSION=0;   // Sreyun 服务端会话 id（0=新会话）
 let AI_CHAT_INCIDENT=0;  // 本轮对话关联的事件 id（0=未关联）：决定回答下方给哪些闭环动作
 let AI_CHAT_HISTORY=[];  // 前端侧会话历史 {role,content,actions?}：兜底传后端 + 本地记忆
-const AI_CHAT_INTRO=`<div class="ai-welcome"><div class="ai-welcome-icon">🤖</div><div class="ai-welcome-title">${I18N.t("sre.chat_intro_title","AI 运维助手已就绪")}</div><div class="ai-welcome-sub">${I18N.t("sre.chat_intro_sub","全局 AI 入口：看板组件调用、任意界面调度、趋势图表与指标下钻、安全自动防御、自我进化与记忆优化、诊断加固、报告导出——一句话即可调度。也可上传 📄 文档 / 🔗 网页辅助分析。")}</div><div class="ai-cap-chips"><span class="ai-cap-chip">看板组件</span><span class="ai-cap-chip">界面调度</span><span class="ai-cap-chip">安全防御</span><span class="ai-cap-chip">自我进化</span><span class="ai-cap-chip">趋势图表</span><span class="ai-cap-chip">导出报告</span></div></div><div id="aiChatSuggest" class="ai-suggest"></div>`;
+const AI_CHAT_INTRO=`<div class="ai-welcome"><div class="ai-welcome-icon"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></div><div class="ai-welcome-title">${I18N.t("sre.chat_intro_title","AI 运维助手已就绪")}</div><div class="ai-welcome-sub">${I18N.t("sre.chat_intro_sub","全局 AI 入口：看板组件调用、任意界面调度、趋势图表与指标下钻、安全自动防御、自我进化与记忆优化、诊断加固、报告导出——一句话即可调度。也可上传 文档 / 网页辅助分析。")}</div><div class="ai-cap-chips"><span class="ai-cap-chip">看板组件</span><span class="ai-cap-chip">界面调度</span><span class="ai-cap-chip">安全防御</span><span class="ai-cap-chip">自我进化</span><span class="ai-cap-chip">趋势图表</span><span class="ai-cap-chip">导出报告</span></div></div><div id="aiChatSuggest" class="ai-suggest"></div>`;
 
 function aiChatActionKey(a){
   return (a.type||"")+"|"+(a.id||"")+"|"+(a.title||"")+"|"+(a.label||"");
@@ -5755,7 +5755,7 @@ function pickAIFollowupOption(title, options){
     const wrap=document.createElement("div");
     wrap.className="mask show";
     wrap.style.zIndex="13000";
-    wrap.innerHTML=`<div class="modal" style="max-width:520px;width:92vw"><div class="modal-head"><h3>${esc(title)}</h3><button class="btn ghost close" type="button">✕</button></div>`+
+    wrap.innerHTML=`<div class="modal" style="max-width:520px;width:92vw"><div class="modal-head"><h2>${esc(title)}</h2><button class="btn ghost close" type="button">✕</button></div>`+
       `<div class="modal-body" style="display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto">`+
       options.map(o=>`<button type="button" class="btn" data-opt="${esc(o.id)}" style="justify-content:flex-start;text-align:left">${esc(o.label)}</button>`).join("")+
       `</div></div>`;
@@ -5784,14 +5784,14 @@ async function handleAIFollowupAction(a, el){
       if(title===null) return;
       const j=await postAIFollowup({run_id:runId,action:"create_ticket",incident_id:incId,title:title||""});
       const tid=(j.ticket&&j.ticket.id)||"";
-      toast("✅ "+I18N.t("sre.followup_ticket_ok","已建工单")+(tid?" #"+tid:""),"ok");
+      toast(""+I18N.t("sre.followup_ticket_ok","已建工单")+(tid?" #"+tid:""),"ok");
       return;
     }
     if(a.type==="add_incident_note"){
       if(!incId){ toast(I18N.t("sre.followup_need_incident","该会话未关联事件"),"err"); return; }
       if(!confirm(I18N.t("sre.followup_note_confirm","将这条 AI 结论记入事件时间线？"))) return;
       await postAIFollowup({run_id:runId,action:"add_incident_note",incident_id:incId});
-      toast("✅ "+I18N.t("sre.followup_note_ok","已记入事件时间线"),"ok");
+      toast(""+I18N.t("sre.followup_note_ok","已记入事件时间线"),"ok");
       return;
     }
     if(a.type==="link_change"){
@@ -5802,7 +5802,7 @@ async function handleAIFollowupAction(a, el){
         list.map(c=>({id:String(c.id), label:`#${c.id} ${c.title||""} · ${c.status||""} · ${typeof fmtDateTime==="function"?fmtDateTime(c.started_at):""}`})));
       if(!cid) return;
       await postAIFollowup({run_id:runId,action:"link_change",incident_id:incId,change_id:Number(cid)});
-      toast("✅ "+I18N.t("sre.followup_link_ok","已关联变更")+" #"+cid,"ok");
+      toast(""+I18N.t("sre.followup_link_ok","已关联变更")+" #"+cid,"ok");
       return;
     }
     if(a.type==="propose_remediation"){
@@ -6004,7 +6004,7 @@ function pickAIExportFormat(){
     const wrap=document.createElement("div");
     wrap.className="mask show";
     wrap.style.zIndex="13000";
-    wrap.innerHTML=`<div class="modal" style="max-width:420px;width:90vw"><div class="modal-head"><h3>${I18N.t("sre.export_format","选择导出格式")}</h3><button class="btn ghost close" type="button">✕</button></div><div class="modal-body" style="display:flex;flex-direction:column;gap:8px">${formats.map(f=>`<button type="button" class="btn" data-fmt="${f.id}" style="justify-content:flex-start">${f.label}</button>`).join("")}</div></div>`;
+    wrap.innerHTML=`<div class="modal" style="max-width:420px;width:90vw"><div class="modal-head"><h2>${I18N.t("sre.export_format","选择导出格式")}</h2><button class="btn ghost close" type="button">✕</button></div><div class="modal-body" style="display:flex;flex-direction:column;gap:8px">${formats.map(f=>`<button type="button" class="btn" data-fmt="${f.id}" style="justify-content:flex-start">${f.label}</button>`).join("")}</div></div>`;
     const done=(v)=>{ try{wrap.remove();}catch(e){} resolve(v); };
     wrap.querySelector(".close").onclick=()=>done(null);
     wrap.addEventListener("click",e=>{ if(e.target===wrap) done(null); });
@@ -6040,7 +6040,7 @@ function renderAIChatScope(inc){
   const chip=document.createElement("div");
   chip.className="ai-chat-scope hint";
   chip.style.margin="0 0 8px";
-  chip.textContent=`🔗 ${I18N.t("sre.ai_chat_scope","本轮对话已关联事件")} #${AI_CHAT_INCIDENT}${inc&&inc.title?" · "+inc.title:""}`;
+  chip.textContent=`${I18N.t("sre.ai_chat_scope","本轮对话已关联事件")} #${AI_CHAT_INCIDENT}${inc&&inc.title?" · "+inc.title:""}`;
   log.insertBefore(chip, log.firstChild);
 }
 // 开新会话：清空会话 id / 历史 / 消息区
@@ -6071,7 +6071,7 @@ function renderAISuggest(){
   const items=dyn.concat(cur);
   if(!items.length){ box.style.display="none"; return; }
   box.style.display="";
-  box.innerHTML=`<div class="ai-suggest-head"><span>💡 ${I18N.t("sre.try_questions","试试这些问题")}</span><button class="ai-suggest-refresh" title="${I18N.t("sre.refresh_suggest_title","换一批推荐")}">↻ ${I18N.t("sre.refresh_batch","换一批")}</button></div>`+
+  box.innerHTML=`<div class="ai-suggest-head"><span><svg class=ico aria-hidden=true><use href=#i-bulb></use></svg> ${I18N.t("sre.try_questions","试试这些问题")}</span><button class="ai-suggest-refresh" title="${I18N.t("sre.refresh_suggest_title","换一批推荐")}">↻ ${I18N.t("sre.refresh_batch","换一批")}</button></div>`+
     `<div class="ai-suggest-chips">`+items.map(q=>`<button class="ai-suggest-chip" data-q="${esc(q)}">${esc(q)}</button>`).join("")+`</div>`;
   const rf=box.querySelector(".ai-suggest-refresh"); if(rf) rf.onclick=renderAISuggest;
   box.querySelectorAll(".ai-suggest-chip").forEach(b=>b.onclick=()=>{ const inp=$("aiChatInput"); if(inp) inp.value=b.dataset.q; sendAIChat(); });
@@ -6158,7 +6158,7 @@ function setAIChatBusyUI(busy){
 function autoGrowAIInput(){ const t=$("aiChatInput"); if(!t) return; t.style.height="auto"; t.style.height=Math.min(t.scrollHeight,168)+"px"; }
 function renderQueueHint(){
   const el=$("aiChatQueue"); if(!el) return;
-  el.textContent=AI_CHAT_QUEUE.length?`⏳ ${I18N.t("sre.queued","已排队")} ${AI_CHAT_QUEUE.length} ${I18N.t("sre.queued_suffix","条，将在当前回复完成后依次发送")}`:"";
+  el.textContent=AI_CHAT_QUEUE.length?`${I18N.t("sre.queued","已排队")} ${AI_CHAT_QUEUE.length} ${I18N.t("sre.queued_suffix","条，将在当前回复完成后依次发送")}`:"";
 }
 async function sendAIChat(){
   const inp=$("aiChatInput"); if(!inp) return;
@@ -6181,7 +6181,7 @@ async function sendAIChat(){
   _aiChatBusy=true; _aiChatAborted=false; setAIChatBusyUI(true);
   _aiChatAbort=(typeof AbortController!=="undefined")?new AbortController():null;
   const imgN=atts.filter(a=>a.kind==="image").length, fileN=atts.filter(a=>a.kind==="file").length;
-  const attNote=atts.length?`　<span class="ai-att-note">📎 ${imgN?imgN+" "+I18N.t("sre.unit_images","图")+" ":""}${fileN?fileN+" "+I18N.t("sre.unit_files","文件"):""}</span>`:"";
+  const attNote=atts.length?`　<span class="ai-att-note"><svg class=ico aria-hidden=true><use href=#i-paperclip></use></svg> ${imgN?imgN+" "+I18N.t("sre.unit_images","图")+" ":""}${fileN?fileN+" "+I18N.t("sre.unit_files","文件"):""}</span>`:"";
   const log=$("aiChatLog");
   if(log){ const d=document.createElement("div"); d.className="ai-chat-msg me"; d.innerHTML=esc(msg||I18N.t("sre.attachment_only","（附件）"))+attNote; log.appendChild(d); log.scrollTop=log.scrollHeight; }
   AI_CHAT_HISTORY.push({role:"user",content:msg||I18N.t("sre.attachment_only","（附件）")});
@@ -6293,7 +6293,7 @@ async function sendAIChat(){
     }
     refreshAISessionsSoon();
   }catch(e){
-    if(_aiChatAborted || (e&&e.name==="AbortError")){ if(pending){ pending.textContent="⏹ "+I18N.t("sre.aborted","已终止"); pending.className="ai-chat-msg sys"; } }
+    if(_aiChatAborted || (e&&e.name==="AbortError")){ if(pending){ pending.textContent=""+I18N.t("sre.aborted","已终止"); pending.className="ai-chat-msg sys"; } }
     else {
       const msg=String(e);
       if(pending){ pending.textContent="✗ "+I18N.t("sre.request_failed","请求失败")+"："+msg; pending.classList.add("err"); }
@@ -6340,7 +6340,7 @@ function copyText(t,opts){
   _fallbackCopy(t); done();
 }
 function _fallbackCopy(t){ const ta=document.createElement("textarea"); ta.value=t; ta.style.position="fixed"; ta.style.opacity="0"; document.body.appendChild(ta); ta.select(); try{document.execCommand("copy");}catch(e){} ta.remove(); }
-// 给一条 AI 回复挂上图标化操作栏（朗读 / 复制 / 导出 / 重答 / 👍👎），低频文案全部收进 title
+// 给一条 AI 回复挂上图标化操作栏（朗读 / 复制 / 导出 / 重答 / ），低频文案全部收进 title
 function addCopyTool(div,rawText,opts){
   if(!div) return;
   opts=opts||{};
@@ -6377,8 +6377,8 @@ function addCopyTool(div,rawText,opts){
   }
   if(opts.feedback===false){ div.appendChild(bar); return; }
   // 无 run_id 时仍展示按钮，但提交时提示（避免假反馈污染）
-  const up=document.createElement("button"); up.type="button"; up.textContent="👍"; up.title=I18N.t("sre.helpful","有用");
-  const down=document.createElement("button"); down.type="button"; down.textContent="👎"; down.title=I18N.t("sre.unhelpful","无用");
+  const up=document.createElement("button"); up.type="button"; up.innerHTML=svgIcon("thumb-up"); up.title=I18N.t("sre.helpful","有用"); up.setAttribute("aria-label", up.title);
+  const down=document.createElement("button"); down.type="button"; down.innerHTML=svgIcon("thumb-down"); down.title=I18N.t("sre.unhelpful","无用"); down.setAttribute("aria-label", down.title);
   const sendFb=async (action)=>{
     const runId=opts.runId||div.dataset.runId||"";
     if(!runId){
@@ -6410,7 +6410,7 @@ function addCopyTool(div,rawText,opts){
     if(typeof toast==="function"){
       const learned=!!(feedbackResult&&feedbackResult.learning_queued);
       toast(learned
-        ? (action==="helpful"?I18N.t("sre.marked_helpful","已标记为有用 👍"):I18N.t("sre.marked_unhelpful","已标记为无用 👎"))
+        ? (action==="helpful"?I18N.t("sre.marked_helpful","已标记为有用 "):I18N.t("sre.marked_unhelpful","已标记为无用 "))
         : I18N.t("assist.fb_recorded_no_memory","反馈已记录；持久记忆不可用，本次未进入跨会话学习"),learned?"ok":"warn");
     }
   };
@@ -6437,7 +6437,7 @@ function renderAttachments(){
       const src=`data:${a.mime||"image/png"};base64,${a.data}`;
       return `<span class="ai-attach-chip ai-attach-image" title="${esc(a.name)}"><img src="${src}" alt="${esc(a.name)}" data-att-preview="${i}"><span class="ai-attach-name" data-att-preview="${i}">${esc(a.name)}</span><button data-att="${i}" title="${I18N.t("sre.remove","移除")}">✕</button></span>`;
     }
-    const icon=/\.pdf$/i.test(a.name)?"📕":(/\.(docx?|xlsx?)$/i.test(a.name)?"📘":"📄");
+    const icon=/\.pdf$/i.test(a.name)?"":(/\.(docx?|xlsx?)$/i.test(a.name)?"":"");
     const status=a.text===I18N.t("sre.parsing","（解析中…）")||a.text===I18N.t("sre.fetching_web","（抓取中…）")?" parsing":"";
     return `<span class="ai-attach-chip${status}" title="${esc(a.name)}"><button type="button" class="ai-attach-open" data-att-preview="${i}">${icon} ${esc(a.name)}</button><button data-att="${i}" title="${I18N.t("sre.remove","移除")}">✕</button></span>`;
   }).join("");

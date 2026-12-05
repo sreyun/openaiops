@@ -164,7 +164,7 @@ function renderAPIMon(data) {
       const dot = !ep.checked_at ? '<span class="sdot idle"></span>' : (ep.ok ? '<span class="sdot ok"></span>' : '<span class="sdot crit"></span>');
       const statusText = !ep.checked_at ? "未探测" : (ep.ok ? "正常" : "异常");
       return `<tr class="${ep.down ? "row-down" : ""}">
-        <td><div class="api-ep-name">${esc(ep.name)}${ep.protocol && ep.protocol !== "http" ? ` <span class="tag" style="font-size:10px">${ep.protocol === "graphql" ? "GraphQL" : "WS"}</span>` : ""}</div><div class="api-ep-url">${esc(ep.protocol === "websocket" ? "WS" : (ep.method || "GET"))} ${esc(ep.url)}</div></td>
+        <td><div class="api-ep-name">${esc(ep.name)}${ep.protocol && ep.protocol !== "http" ? ` <span class="tag" style="font-size:11px">${ep.protocol === "graphql" ? "GraphQL" : "WS"}</span>` : ""}</div><div class="api-ep-url">${esc(ep.protocol === "websocket" ? "WS" : (ep.method || "GET"))} ${esc(ep.url)}</div></td>
         <td>${dot}${statusText}${ep.status_code ? ` <span class="muted">${ep.status_code}</span>` : ""}</td>
         <td>${apiFmtMs(ep.latency_ms)}</td>
         <td>${apiFmtMs(ep.avg_ms)}</td>
@@ -178,7 +178,7 @@ function renderAPIMon(data) {
     }).join("") : `<tr><td colspan="10" class="muted">该业务系统暂无接口，点「编辑」添加。</td></tr>`;
     return `<div class="api-sys-card" data-sys="${esc(sys.id)}">
       <div class="api-sys-head">
-        <div class="api-sys-title">${esc(sys.name)} ${sys.env ? `<span class="tag env-${esc(sys.env)}">${esc(envLabel(sys.env))}</span>` : ""}${sys.maint_until && sys.maint_until * 1000 > Date.now() ? '<span class="tag warn">🔧 维护中</span>' : ""}<span class="tag">${eps.length} 接口 · 每 ${sys.interval_sec}s</span>${downCount ? `<span class="tag crit">${downCount} 异常</span>` : ""}${!sys.enabled ? '<span class="tag">已停用</span>' : ""}</div>
+        <div class="api-sys-title">${esc(sys.name)} ${sys.env ? `<span class="tag env-${esc(sys.env)}">${esc(envLabel(sys.env))}</span>` : ""}${sys.maint_until && sys.maint_until * 1000 > Date.now() ? '<span class="tag warn"><svg class=ico aria-hidden=true><use href=#i-wrench></use></svg> 维护中</span>' : ""}<span class="tag">${eps.length} 接口 · 每 ${sys.interval_sec}s</span>${downCount ? `<span class="tag crit">${downCount} 异常</span>` : ""}${!sys.enabled ? '<span class="tag">已停用</span>' : ""}</div>
         <div class="api-sys-actions">
           ${(sys.host_ids && sys.host_ids.length) ? `<button class="mini-btn" data-aact="hosts" data-sys="${esc(sys.id)}" data-name="${esc(sys.name)}" title="承载主机"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="1"/><rect x="3" y="13" width="18" height="7" rx="1"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></button>` : ""}
           <button class="mini-btn" data-aact="run" data-sys="${esc(sys.id)}" title="立即探测">▶</button>
@@ -817,7 +817,7 @@ function apimonToText() {
   return (head + lines.join("\n")).slice(0, 12000);
 }
 
-// 「🤖 AI 分析」：对当前所有业务系统接口的可用率/时延/异常做整体研判，结果自动进入 RAG 记忆闭环
+// 「AI 分析」：对当前所有业务系统接口的可用率/时延/异常做整体研判，结果自动进入 RAG 记忆闭环
 safeAddEventListener("apimonAIBtn", "click", () => {
   if (typeof openAIAssist !== "function") { if (typeof toast === "function") toast(I18N.t("assist.unavailable", "AI 面板未就绪"), "err"); return; }
   openAIAssist({ task: "apimon_diagnosis", mode: "analyze", title: I18N.t("assist.title_apimon", "AI · 可靠性保障分析"), context: apimonToText() });
@@ -910,7 +910,7 @@ function addTxnStepRow(step) {
       <textarea class="st-headers" rows="2" placeholder="请求头，每行 Key: Value，可用 {{变量}}，如 Authorization: Bearer {{token}}">${esc(hdr)}</textarea>
       <textarea class="st-body" rows="2" placeholder="请求体(可用 {{变量}})">${esc((step && step.body) || "")}</textarea>
     </div>
-    <div style="margin-top:8px"><textarea class="st-extract" rows="2" placeholder="提取变量，每行 变量名: JSON路径，如 token: data.token（供后续步骤 {{token}} 引用）" style="width:100%; font-family:monospace; font-size:12px; padding:6px 9px; background:var(--bg3); border:1px solid var(--line2); border-radius:6px; color:var(--txt); box-sizing:border-box; resize:vertical">${esc(ext)}</textarea></div>`;
+    <div style="margin-top:8px"><textarea class="st-extract" rows="2" placeholder="提取变量，每行 变量名: JSON路径，如 token: data.token（供后续步骤 {{token}} 引用）" style="width:100%; font-family:var(--font-mono); font-size:12px; padding:6px 9px; background:var(--bg3); border:1px solid var(--line2); border-radius:6px; color:var(--txt); box-sizing:border-box; resize:vertical">${esc(ext)}</textarea></div>`;
   rows.appendChild(div);
 }
 

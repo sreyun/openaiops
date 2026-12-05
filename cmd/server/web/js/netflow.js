@@ -68,7 +68,7 @@ function renderNetFlowPanel() {
   });
   html += `</select>`;
   html += `<button class="nf-btn" data-nfact="refresh">${I18N.t("common.refresh", "刷新")}</button>`;
-  html += `<button class="nf-btn nf-ai-btn" data-nfact="ai" title="${esc(I18N.t("netflow.ai_hint", "AI 分析该主机流量并沉淀记忆"))}">🤖 ${esc(I18N.t("ai.analyze", "AI 分析"))}</button>`;
+  html += `<button class="nf-btn nf-ai-btn" data-nfact="ai" title="${esc(I18N.t("netflow.ai_hint", "AI 分析该主机流量并沉淀记忆"))}"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg> ${esc(I18N.t("ai.analyze", "AI 分析"))}</button>`;
   html += `</div>`;
 
   if (nfTrafficHosts.length === 0) {
@@ -83,8 +83,8 @@ function renderNetFlowPanel() {
   }
 
   html += `<div id="nfContent" class="nf-content">`;
-  html += `<div id="nfSummary" class="nf-section"><h3>${I18N.t("netflow.top_talkers", "流量排行")}</h3><div id="nfSummaryBody"></div></div>`;
-  html += `<div id="nfFlows" class="nf-section"><h3>${I18N.t("netflow.flow_detail", "Flow 明细")}</h3><div id="nfFlowsBody"></div></div>`;
+  html += `<div id="nfSummary" class="nf-section"><h2>${I18N.t("netflow.top_talkers", "流量排行")}</h2><div id="nfSummaryBody"></div></div>`;
+  html += `<div id="nfFlows" class="nf-section"><h2>${I18N.t("netflow.flow_detail", "Flow 明细")}</h2><div id="nfFlowsBody"></div></div>`;
   html += `</div>`;
 
   container.innerHTML = html;
@@ -389,9 +389,9 @@ function nfOpenIPHistory(ip, dimension, keepRange) {
 }
 
 function nfDrillList(title, rows, kind) {
-  if (!rows || !rows.length) return `<div class="nf-drill-card"><h4>${esc(title)}</h4><div class="sn-dim">—</div></div>`;
+  if (!rows || !rows.length) return `<div class="nf-drill-card"><h3>${esc(title)}</h3><div class="sn-dim">—</div></div>`;
   const max = Number(rows[0].bytes) || 1;
-  return `<div class="nf-drill-card"><h4>${esc(title)}</h4>${rows.map(r => {
+  return `<div class="nf-drill-card"><h3>${esc(title)}</h3>${rows.map(r => {
     const key = kind === "protocol" ? protoNameMap(Number(r.key)) : r.key;
     const en = r.enrich ? nfEnrichText(r.enrich) : "";
     const attrs = kind === "peer" ? ` data-nf-peer="${esc(r.key)}"` : "";

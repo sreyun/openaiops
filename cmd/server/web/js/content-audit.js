@@ -36,7 +36,7 @@ function renderContentAuditPanel() {
       })
       .catch(e => {
         caDataHosts = [];
-        container.innerHTML = `<div class="sec-shell">${caNoticeHTML()}<div class="sec-empty slim"><h4>${esc(caT("ca.load_fail", "加载失败"))}</h4><p>${esc(String(e.message || e))}</p></div></div>`;
+        container.innerHTML = `<div class="sec-shell">${caNoticeHTML()}<div class="sec-empty slim"><h3>${esc(caT("ca.load_fail", "加载失败"))}</h3><p>${esc(String(e.message || e))}</p></div></div>`;
       });
     return;
   }
@@ -48,7 +48,7 @@ function renderContentAuditPanel() {
   let html = `<div class="sec-shell">${caNoticeHTML()}`;
   if (caDataHosts.length === 0) {
     html += `<div class="sec-empty"><div class="sec-empty-ico" aria-hidden="true"></div>
-      <h4>${esc(caT("ca.no_hosts_title", "暂无内容审计数据"))}</h4>
+      <h3>${esc(caT("ca.no_hosts_title", "暂无内容审计数据"))}</h3>
       <p>${esc(caT("ca.no_hosts", "需启用 Agent 内容审计并产生匹配白名单的 HTTP 流量后，主机才会出现在此。"))}</p>
     </div></div>`;
     container.innerHTML = html;
@@ -149,7 +149,7 @@ function renderCA(container, events) {
   if (!container) return;
   if (caSensOnly) events = events.filter(e => e.sensitive); // 客户端"只看敏感"过滤
   if (events.length === 0) {
-    container.innerHTML = `<div class="sec-empty slim"><h4>${esc(caSensOnly ? caT("ca.no_sens", "无命中敏感数据的记录") : caT("ca.empty_title", "暂无记录"))}</h4>
+    container.innerHTML = `<div class="sec-empty slim"><h3>${esc(caSensOnly ? caT("ca.no_sens", "无命中敏感数据的记录") : caT("ca.empty_title", "暂无记录"))}</h3>
       <p>${esc(caSensOnly ? caT("ca.no_sens_help", "可取消「只看敏感」查看全部事件。") : caT("ca.empty", "请检查采集后端、权限、端口及域名白名单。"))}</p></div>`;
     return;
   }
@@ -204,11 +204,11 @@ function renderCA(container, events) {
     html += `<td class="nf-mono">${esc(e.src_ip || "")}</td>`;
     const decisionBadge = e.policy_decision ? ` · ${esc(e.policy_decision)}` : "";
     const llmBadge = e.is_llm ? `<div style="margin-top:3px"><span class="nf-proto nf-proto-tcp">LLM · ${esc(e.llm_provider || "compatible")}${e.llm_model ? " · " + esc(e.llm_model) : ""}${decisionBadge}</span></div>` : "";
-    html += `<td class="nf-mono">${esc(e.host || e.dst_ip || "")}${e.dst_port ? `<span style="color:var(--muted)">:${e.dst_port}</span>` : ""}${e.path ? `<div style="color:var(--muted);font-size:11px;word-break:break-all;font-family:ui-monospace,monospace">${esc(e.path)}</div>` : ""}${llmBadge}</td>`;
+    html += `<td class="nf-mono">${esc(e.host || e.dst_ip || "")}${e.dst_port ? `<span style="color:var(--muted)">:${e.dst_port}</span>` : ""}${e.path ? `<div style="color:var(--muted);font-size:11px;word-break:break-all;font-family:var(--font-mono)">${esc(e.path)}</div>` : ""}${llmBadge}</td>`;
     const methodBadge = e.protocol === "tls"
       ? `<span class="nf-proto" style="background:var(--bg3);color:var(--muted)">TLS 元数据</span>`
       : (e.method ? `<span class="nf-proto nf-proto-tcp">${esc(e.method)}</span>` : `<span class="nf-proto" style="background:var(--bg3);color:var(--muted)">仅响应</span>`);
-    html += `<td>${methodBadge}<div style="margin-top:3px;color:var(--muted);font-size:10px">${esc(e.capture_backend || "legacy")} · ${esc(e.body_mode || "legacy")}</div></td>`;
+    html += `<td>${methodBadge}<div style="margin-top:3px;color:var(--muted);font-size:11px">${esc(e.capture_backend || "legacy")} · ${esc(e.body_mode || "legacy")}</div></td>`;
     html += `<td class="nf-num">${e.status ? esc(String(e.status)) : "—"}</td>`;
     html += `<td>${promptCell(e)}</td>`;
     html += `<td>${responseCell(e)}</td>`;
@@ -318,7 +318,7 @@ function caToText() {
   const fullBody = typeof isAdmin === "function" && isAdmin();
   const lines = [`主机：${hn}　内容审计记录 ${evs.length} 条（其中敏感命中 ${sensN} 条）。${fullBody ? "含正文摘要。" : "正文已脱敏（仅元数据）。"}`];
   evs.slice(0, 30).forEach((e, i) => {
-    lines.push(`\n[${i + 1}] ${e.src_ip || "?"} → ${e.host || e.dst_ip || "?"}${e.path || ""} ${e.method || ""} ${e.status || ""}${e.sensitive ? `　⚠敏感命中: ${e.sensitive}` : ""}`);
+    lines.push(`\n[${i + 1}] ${e.src_ip || "?"} → ${e.host || e.dst_ip || "?"}${e.path || ""} ${e.method || ""} ${e.status || ""}${e.sensitive ? `　敏感命中: ${e.sensitive}` : ""}`);
     if (fullBody) {
       if (e.body) lines.push(`  请求: ${String(e.body).slice(0, 400)}`);
       if (e.resp_body) lines.push(`  响应: ${String(e.resp_body).slice(0, 400)}`);

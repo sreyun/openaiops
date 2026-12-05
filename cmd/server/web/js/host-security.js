@@ -689,7 +689,7 @@ async function renderHostSecurity() {
     paintHostSecurity();
     hsMaybePoll();
   } catch (err) {
-    el.innerHTML = `<div class="empty-state"><h4>${hsEsc(hsT("hs.load_failed", "加载失败"))}</h4><p>${hsEsc(err.message || err)}</p></div>`;
+    el.innerHTML = `<div class="empty-state"><h3>${hsEsc(hsT("hs.load_failed", "加载失败"))}</h3><p>${hsEsc(err.message || err)}</p></div>`;
   }
 }
 
@@ -811,7 +811,7 @@ function paintHostSecurity() {
   if (!hsSummary.length) {
     html += `<div class="sec-empty">
       <div class="sec-empty-ico" aria-hidden="true"></div>
-      <h4>${hsEsc(hsT("hs.summary_empty_title", "暂无扫描结果"))}</h4>
+      <h3>${hsEsc(hsT("hs.summary_empty_title", "暂无扫描结果"))}</h3>
       <p>${hsEsc(hsT("hs.summary_empty", "选择在线主机后点击「扫描选中」，结果将出现在此。"))}</p>
     </div>`;
   } else {
@@ -922,7 +922,7 @@ function paintHostSecurity() {
     if (box) {
       box.innerHTML = `<div class="sec-empty hs-detail-empty">
         <div class="sec-empty-ico" aria-hidden="true"></div>
-        <h4>${hsEsc(hsT("hs.pick_scan_title", "选择一条扫描记录"))}</h4>
+        <h3>${hsEsc(hsT("hs.pick_scan_title", "选择一条扫描记录"))}</h3>
         <p>${hsEsc(hsT("hs.pick_scan_hint", "点击左侧主机或历史批次，查看防火墙、开放端口与风险明细，并导出报告。"))}</p>
       </div>`;
     }

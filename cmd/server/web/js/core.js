@@ -15,6 +15,55 @@
    ============================================================ */
 "use strict";
 
+/** 线性 SVG 图标（index.html 内联 sprite #iconSprite，1.5px 线宽，跟随文字颜色）。 */
+const svgIcon = name => `<svg class="ico" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+
+/* ===== 表单控件可访问名称兜底 =====
+   大量搜索框 / 筛选框只有占位符（不少由脚本动态生成，且占位符随语言切换），读屏软件读不出用途。
+   对没有 <label>、aria-label、aria-labelledby 的 input / select / textarea，用占位符（无则 title）
+   作为 aria-label，并随占位符变化同步；自带标签的控件不动。 */
+(function(){
+  var SEL = "input:not([type=hidden]):not([type=checkbox]):not([type=radio]),select,textarea";
+  // 纯图标按钮 / 链接：没有可见文字时用 title 作为可访问名称
+  var BTN = "button,a[href],[role=button]";
+  function labelBtn(el){
+    if (el.hasAttribute("aria-labelledby")) return;
+    var auto = el.getAttribute("data-auto-label") === "1";
+    if (!auto && el.hasAttribute("aria-label")) return;
+    if ((el.textContent || "").trim()) { if (auto) { el.removeAttribute("aria-label"); el.removeAttribute("data-auto-label"); } return; }
+    var name = (el.getAttribute("title") || "").trim();
+    if (!name) return;
+    if (el.getAttribute("aria-label") !== name) el.setAttribute("aria-label", name);
+    el.setAttribute("data-auto-label", "1");
+  }
+  function label(el){
+    if (el.hasAttribute("aria-labelledby")) return;
+    var auto = el.getAttribute("data-auto-label") === "1";
+    if (!auto && el.hasAttribute("aria-label")) return;
+    if (!auto && el.labels && el.labels.length) return;
+    var name = (el.getAttribute("placeholder") || el.getAttribute("title") || "").trim();
+    if (!name) return;
+    if (el.getAttribute("aria-label") !== name) el.setAttribute("aria-label", name);
+    el.setAttribute("data-auto-label", "1");
+  }
+  function scan(root){
+    if (!root || root.nodeType !== 1) return;
+    if (root.matches && root.matches(SEL)) label(root);
+    if (root.matches && root.matches(BTN)) labelBtn(root);
+    if (root.querySelectorAll) { root.querySelectorAll(SEL).forEach(label); root.querySelectorAll(BTN).forEach(labelBtn); }
+  }
+  function start(){
+    scan(document.body);
+    new MutationObserver(function(muts){
+      muts.forEach(function(m){
+        if (m.type === "attributes") { if (m.target.matches && m.target.matches(SEL)) label(m.target); if (m.target.matches && m.target.matches(BTN)) labelBtn(m.target); }
+        else m.addedNodes.forEach(scan);
+      });
+    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["placeholder", "title"] });
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start); else start();
+})();
+
 /* ===== 树折叠：硬件/虚拟机等「左树 + 右详情」布局，一键收起左树给右侧内容腾空间 =====
    约定：容器加 .tree-wrap，左树加 .tree-pane，中间放一个 [data-tree-toggle="<存储键>"] 把手。
    折叠态记忆到 localStorage，跨视图/刷新保持。样式与点击逻辑集中在此，各视图只需按约定出 DOM。*/
@@ -672,7 +721,7 @@ function showManualCopyDialog(text) {
   mask.innerHTML = `
     <div class="htx-dlg" role="dialog" aria-modal="true" aria-labelledby="manualCopyTitle">
       <div class="htx-dlg-head">
-        <h3 id="manualCopyTitle">${esc(I18N.t("copy.manual_title", "手动复制"))}</h3>
+        <h2 id="manualCopyTitle">${esc(I18N.t("copy.manual_title", "手动复制"))}</h2>
         <button type="button" class="htx-dlg-x" data-manual-copy="close" aria-label="${esc(I18N.t("ui.close", "关闭"))}">✕</button>
       </div>
       <div class="htx-dlg-body">

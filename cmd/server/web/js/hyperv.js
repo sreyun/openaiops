@@ -132,7 +132,7 @@ async function loadHyperVPanel() {
 function hvDupBannerHTML() {
   if (!HV_STALE_TOTAL) return "";
   return `<div class="hw-dup-bar">
-    <span>⚠ ${esc(hvT("hyperv.dup_found", "检测到重复宿主机清单"))}
+    <span>${esc(hvT("hyperv.dup_found", "检测到重复宿主机清单"))}
       ${HV_STALE_TOTAL} ${esc(hvT("hyperv.dup_stale_hint", "条可清理（Agent 重装会换主机 ID，旧 Hyper-V 清单会残留）"))}</span>
     <button class="btn sm danger" data-hvcleanup="1">${esc(hvT("hyperv.dup_clean", "清理"))}</button>
   </div>`;
@@ -256,7 +256,7 @@ function hvToolbar(totalHosts, totalVMs, totalBad) {
       <option value="abnormal"${HV_FILTER.status === "abnormal" ? " selected" : ""}>${esc(hvT("hyperv.attention", "需关注"))}</option>
     </select>
     <button data-hvrefresh="1" class="btn sm" title="${esc(hvT("hyperv.refresh", "刷新"))}">↻</button>
-    <button type="button" class="btn sm ai-assist-btn" data-hvai-fleet="1" title="${esc(hvT("hyperv.ai_fleet_title", "AI 分析整体 Hyper-V 清单"))}"><span class="ai-assist-btn-ic">🤖</span>${esc(hvT("hyperv.ai_diag", "AI 诊断"))}</button>
+    <button type="button" class="btn sm ai-assist-btn" data-hvai-fleet="1" title="${esc(hvT("hyperv.ai_fleet_title", "AI 分析整体 Hyper-V 清单"))}"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(hvT("hyperv.ai_diag", "AI 诊断"))}</button>
     <span class="rtx-count">${hvT("hyperv.summary", "宿主机")} ${totalHosts} · ${hvT("hyperv.vm", "虚拟机")} ${totalVMs}${totalBad ? ` · ${hvT("hyperv.attention", "需关注")} ${totalBad}` : ""}</span>
   </div>
   ${hvDupBannerHTML()}`;
@@ -325,14 +325,14 @@ function hvOverviewCard(inv, g) {
     kv.push(hvKv(hvT("hyperv.ov_integration", "集成服务"), esc(g.integration_state)));
   }
   if (g.repl_state && g.repl_state !== "Disabled") kv.push(hvKv(hvT("hyperv.ov_repl", "复制"), esc(g.repl_state + " / " + (g.repl_health || ""))));
-  return `<div class="hv-card"><h4>${hvT("hyperv.overview", "概览")}</h4>${kv.join("")}</div>`;
+  return `<div class="hv-card"><h3>${hvT("hyperv.overview", "概览")}</h3>${kv.join("")}</div>`;
 }
 
 function hvCpuCard(g) {
   const running = g.state === "Running";
   const cpuHost = running ? (+g.cpu_usage || 0) : 0;              // 占整机 CPU 比例
   const cpuGuest = running ? (+g.cpu_guest_pct || 0) : 0;         // 占该 VM 自身 vCPU 比例(0~100)
-  return `<div class="hv-card"><h4>CPU</h4>
+  return `<div class="hv-card"><h3>CPU</h3>
     ${bar(hvT("hyperv.cpu_guest", "客户机 CPU 利用率"), Math.round(cpuGuest), running ? cpuGuest.toFixed(1) + "%" : "—")}
     ${hvKv(hvT("hyperv.cpu_host", "占宿主 CPU"), running ? cpuHost.toFixed(1) + "%" : "—")}
     ${hvKv(hvT("hyperv.vcpu", "vCPU 数"), g.processor_count || "—")}
@@ -349,7 +349,7 @@ function hvMemCard(g) {
   const rangeKv = g.dynamic_mem_enabled
     ? hvKv(hvT("hyperv.mem_range", "动态范围"), `${Math.round(g.mem_min_mb || 0)} ~ ${Math.round(g.mem_max_mb || 0)} MB`)
     : hvKv(hvT("hyperv.mem_type", "内存类型"), hvT("hyperv.mem_static", "静态"));
-  return `<div class="hv-card"><h4>${hvT("hyperv.memory", "内存")}</h4>
+  return `<div class="hv-card"><h3>${hvT("hyperv.memory", "内存")}</h3>
     ${barHtml}
     ${hvKv(hvT("hyperv.mem_assigned", "已分配"), running ? Math.round(asg) + " MB" : "—")}
     ${hvKv(hvT("hyperv.mem_demand", "需求"), running ? Math.round(dem) + " MB" : "—")}
@@ -369,7 +369,7 @@ function hvDiskCard(g) {
       esc((d.controller_type || "") + (d.controller_number != null ? ` ${d.controller_number}:${d.controller_location || 0}` : "")),
       d.file_size_gb ? esc(hvFmtGB(d.file_size_gb)) : "—",
     ]));
-  return `<div class="hv-card hv-full"><h4>${hvT("hyperv.disk", "硬盘")} · ${disks.length || (g.vhd_count || 0)}</h4>${body}</div>`;
+  return `<div class="hv-card hv-full"><h3>${hvT("hyperv.disk", "硬盘")} · ${disks.length || (g.vhd_count || 0)}</h3>${body}</div>`;
 }
 
 function hvNetCard(g) {
@@ -390,7 +390,7 @@ function hvNetCard(g) {
       esc((n.ip_addresses || []).join(", ") || "—"),
     ]));
   const count = nics.length || ((g.ip_addresses || []).length ? 1 : 0);
-  return `<div class="hv-card hv-full"><h4>${hvT("hyperv.network", "网络")} · ${count}</h4>${body}</div>`;
+  return `<div class="hv-card hv-full"><h3>${hvT("hyperv.network", "网络")} · ${count}</h3>${body}</div>`;
 }
 
 function hvCheckpointCard(g) {
@@ -399,7 +399,7 @@ function hvCheckpointCard(g) {
   const body = hvMiniTable(
     [hvT("hyperv.cp_name", "检查点"), hvT("hyperv.cp_created", "创建时间")],
     cps.map(c => [esc(c.name || "—"), esc((c.created || "").replace("T", " "))]));
-  return `<div class="hv-card hv-full"><h4>${hvT("hyperv.checkpoints", "检查点")} · ${cps.length}</h4>${body}</div>`;
+  return `<div class="hv-card hv-full"><h3>${hvT("hyperv.checkpoints", "检查点")} · ${cps.length}</h3>${body}</div>`;
 }
 
 // hvQuickStats renders an at-a-glance chip row under the detail title.
@@ -440,7 +440,7 @@ function hvDetailFor(inv, g) {
     <span class="hv-dot ${hvDotClass(g)}"></span>
     <span class="title">${esc(g.name)}</span>
     ${hvStateBadge(g)}
-    <button type="button" class="btn sm ai-assist-btn" data-hvai="1" title="${esc(hvT("hyperv.ai_vm_title", "AI 分析该虚拟机运行状态"))}" style="margin-left:8px"><span class="ai-assist-btn-ic">🤖</span>${esc(hvT("hyperv.ai_diag", "AI 诊断"))}</button>
+    <button type="button" class="btn sm ai-assist-btn" data-hvai="1" title="${esc(hvT("hyperv.ai_vm_title", "AI 分析该虚拟机运行状态"))}" style="margin-left:8px"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(hvT("hyperv.ai_diag", "AI 诊断"))}</button>
     ${termBtn}
     ${g.linked_host_id ? `<a class="hv-link" data-hvjump="${esc(g.linked_host_id)}" data-hvname="${esc(g.linked_host_name || g.name)}" style="margin-left:auto">${esc(hvT("hyperv.open_host", "打开纳管主机"))} ↗</a>` : ""}
   </div>${ops}`;
@@ -493,7 +493,7 @@ function hvOpenConfigModal() {
   const dyn = !!g.dynamic_mem_enabled;
   mask.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
     <div class="modal-head">
-      <h3>${esc(hvT("hyperv.cfg_title", "编辑虚拟机配置"))} · ${esc(g.name || "")}</h3>
+      <h2>${esc(hvT("hyperv.cfg_title", "编辑虚拟机配置"))} · ${esc(g.name || "")}</h2>
       <button type="button" class="btn ghost close" data-close-btn aria-label="关闭">✕</button>
     </div>
     <div class="modal-body">
@@ -693,7 +693,7 @@ function hvOpenSelectedAI() {
   if (typeof openAIAssist !== "function") { toast(hvT("hyperv.ai_unavailable", "AI 面板未就绪"), "err"); return; }
   openAIAssist({
     task: "hyperv_ops_plan",
-    title: "🤖 AI Hyper-V 运维 · " + (sel.g.name || "VM"),
+    title: "AI Hyper-V 运维 · " + (sel.g.name || "VM"),
     mode: "analyze",
     context: hvVmToText(sel.inv, sel.g).slice(0, 14000),
     hint: hvT("hyperv.ai_hint", "正在分析该虚拟机并生成可执行动作…"),
@@ -710,7 +710,7 @@ function hvOpenFleetAI() {
   if (typeof openAIAssist !== "function") { toast(hvT("hyperv.ai_unavailable", "AI 面板未就绪"), "err"); return; }
   openAIAssist({
     task: "hyperv_ops_plan",
-    title: "🤖 AI Hyper-V 清单运维",
+    title: "AI Hyper-V 清单运维",
     mode: "analyze",
     context: hvFleetToText(),
     hint: hvT("hyperv.ai_fleet_hint", "正在分析整体虚拟化面并生成可执行动作…"),

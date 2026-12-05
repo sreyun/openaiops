@@ -391,12 +391,12 @@ function wsCfgPanelHTML() {
     </div></div>
     <div class="ws-cfg-grid">
       <div class="ws-cfg-card">
-        <h4>${wsEsc(wsT("ws.cfg_sev_title", "关注的风险等级"))}</h4>
+        <h3>${wsEsc(wsT("ws.cfg_sev_title", "关注的风险等级"))}</h3>
         <p class="ws-help">${wsEsc(wsT("ws.cfg_sev_help", "勾选要纳入报告的严重度。建议保留「信息」，便于发现指纹与弱配置。"))}</p>
         <div class="ws-chips" id="wsSevChips">${wsChipGroup(WS_SEV_OPTS, wsSevPick, "wssev")}</div>
       </div>
       <div class="ws-cfg-card">
-        <h4>${wsEsc(wsT("ws.cfg_limit_title", "速度与时限"))}</h4>
+        <h3>${wsEsc(wsT("ws.cfg_limit_title", "速度与时限"))}</h3>
         <p class="ws-help">${wsEsc(wsT("ws.cfg_limit_help", "超时：单次扫描最长等待；速率：每秒最大请求数；模板并发：Nuclei 内部并行；任务并发：同时扫描几个目标。标准/深度含 CVE 包时建议超时≥900s。"))}</p>
         <div class="cfg-form-row">
           <div class="field"><label>${wsEsc(wsT("ws.cfg_timeout", "超时（秒）"))}</label>
@@ -412,7 +412,7 @@ function wsCfgPanelHTML() {
         </div>
       </div>
       <div class="ws-cfg-card">
-        <h4>${wsEsc(wsT("ws.cfg_adv_title", "高级选项"))}</h4>
+        <h3>${wsEsc(wsT("ws.cfg_adv_title", "高级选项"))}</h3>
         <p class="ws-help">${wsEsc(wsT("ws.cfg_path_help", "一般无需修改引擎路径；私网扫描有 SSRF 风险，仅内网资产评估时开启。"))}</p>
         <div class="field"><label>${wsEsc(wsT("ws.cfg_path", "引擎命令"))}</label>
           <input id="wsCfgPath" class="mono" value="${wsEsc(wsCfg.nuclei_path || "nuclei")}"></div>
@@ -647,7 +647,7 @@ function wsTargetsHTML() {
   if (!wsTargets.length) {
     html += `<div class="sec-empty">
       <div class="sec-empty-ico" aria-hidden="true"></div>
-      <h4>${wsEsc(wsT("ws.no_targets_title", "暂无目标"))}</h4>
+      <h3>${wsEsc(wsT("ws.no_targets_title", "暂无目标"))}</h3>
       <p>${wsEsc(wsT("ws.no_targets", "添加公网 https 站点即可开始；也可用 example.com 验证引擎。"))}</p>
     </div>`;
   } else {
@@ -824,7 +824,7 @@ async function renderWebSecurity() {
     paintWebSecurity();
     wsMaybePoll();
   } catch (err) {
-    el.innerHTML = `<div class="empty-state"><h4>${wsEsc(wsT("ws.load_failed", "加载失败"))}</h4><p>${wsEsc(err.message || err)}</p></div>`;
+    el.innerHTML = `<div class="empty-state"><h3>${wsEsc(wsT("ws.load_failed", "加载失败"))}</h3><p>${wsEsc(err.message || err)}</p></div>`;
   }
 }
 
@@ -1070,7 +1070,7 @@ function wsPaintDetailEmpty() {
   if (!box) return;
   box.innerHTML = `<div class="sec-empty ws-detail-empty">
     <div class="sec-empty-ico" aria-hidden="true"></div>
-    <h4>${wsEsc(wsT("ws.pick_scan", "选择一条扫描记录"))}</h4>
+    <h3>${wsEsc(wsT("ws.pick_scan", "选择一条扫描记录"))}</h3>
     <p>${wsEsc(wsT("ws.pick_scan_hint", "在上方勾选目标后「扫描选中」，或在左侧历史中点击批次，即可查看命中并导出报告。"))}</p>
   </div>`;
 }
@@ -1551,7 +1551,7 @@ function wsPaintDetail(scan) {
   const findings = scan.findings || [];
   if (!findings.length) {
     html += `<div class="sec-empty slim">
-      <h4>${wsEsc(scan.status === "failed" ? wsT("ws.scan_failed_title", "扫描未成功") : wsT("ws.no_findings", "未命中当前模板集"))}</h4>
+      <h3>${wsEsc(scan.status === "failed" ? wsT("ws.scan_failed_title", "扫描未成功") : wsT("ws.no_findings", "未命中当前模板集"))}</h3>
       <p>${wsEsc(wsT("ws.no_findings_help", "可尝试：扩大模板范围（标准/深度）、勾选「信息」级、确认目标可从服务端访问。0 命中不代表绝对无风险。"))}</p>
     </div>`;
   } else {
@@ -1562,7 +1562,7 @@ function wsPaintDetail(scan) {
       shown.push({ f, idx });
     });
     if (filterLevel && !shown.length) {
-      html += `<div class="ws-empty-findings"><h4>${wsEsc(wsT("ws.no_filtered", "当前筛选下无待处置项"))}</h4></div>`;
+      html += `<div class="ws-empty-findings"><h3>${wsEsc(wsT("ws.no_filtered", "当前筛选下无待处置项"))}</h3></div>`;
     } else {
       html += `<div class="ws-findings">`;
       shown.forEach(({ f, idx }) => {

@@ -441,7 +441,7 @@ function expPrintHTML(model) {
       if (/^\s*```/.test(line)) { inCode = !inCode; return ""; }
       if (inCode) return `<pre>${expEscXml(line)}</pre>`;
       const heading = line.match(/^\s*(#{1,6})\s+(.+)$/);
-      if (heading) return `<h3>${expEscXml(heading[2])}</h3>`;
+      if (heading) return `<h2>${expEscXml(heading[2])}</h2>`;
       const li = line.match(/^\s*[-*]\s+(.+)$/);
       if (li) return `<div class="n-li">• ${expEscXml(li[1])}</div>`;
       return line.trim() ? `<p>${expEscXml(line)}</p>` : "";

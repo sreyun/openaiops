@@ -152,7 +152,7 @@ function sfPanelHTML() {
     </div>
     <div class="sf-sources">
       <div class="sf-sources-head">
-        <h4>${sfEsc(sfT("sf.sources", "情报源"))}</h4>
+        <h3>${sfEsc(sfT("sf.sources", "情报源"))}</h3>
         <span class="ws-help">${sfEsc(sfT("sf.sources_help", "「可执行模板」直接参与扫描；「检测特征库」被内置引擎解析（如 sqlmap 报错指纹用于报错型注入检测）；「知识库」仅作为研判与复现参考，不产生告警。"))}</span>
       </div>
       <div class="sf-list">${(SF_STATE.sources || []).map(s => sfSourceRowHTML(s, admin)).join("") || `<div class="muted">${sfEsc(sfT("sf.no_sources", "暂无可用情报源"))}</div>`}</div>
@@ -181,7 +181,7 @@ function sfNetworkCardHTML(cfg) {
       : `<span class="sf-test err">${sfEsc(test.error || (sfT("sf.test_fail", "连接失败") + " HTTP " + (test.status || "?")))}</span>`;
   }
   return `<div class="ws-cfg-card">
-    <h4>${sfEsc(sfT("sf.net_title", "下载通道"))}</h4>
+    <h3>${sfEsc(sfT("sf.net_title", "下载通道"))}</h3>
     <p class="ws-help">${sfEsc(sfT("sf.net_help", "服务端无法直连 GitHub 时，配置企业代理或加速镜像即可恢复更新。留空则沿用进程的 HTTP_PROXY 环境变量。"))}</p>
     ${SF_STATE.proxy_from_env ? `<p class="ws-help sf-env">${sfEsc(sfT("sf.env_proxy", "已检测到环境变量代理："))}<code>${sfEsc(SF_STATE.proxy_from_env)}</code></p>` : ""}
     <div class="field"><label>${sfEsc(sfT("sf.proxy", "代理地址"))}</label>
@@ -203,7 +203,7 @@ function sfNetworkCardHTML(cfg) {
 
 function sfAutoCardHTML(cfg) {
   return `<div class="ws-cfg-card">
-    <h4>${sfEsc(sfT("sf.auto_title", "自动更新"))}</h4>
+    <h3>${sfEsc(sfT("sf.auto_title", "自动更新"))}</h3>
     <p class="ws-help">${sfEsc(sfT("sf.auto_help", "按周期在后台增量更新已启用的源。模板库体积较大，建议放在业务低峰期，并确保下载通道稳定。"))}</p>
     <label class="switch cfg-enable"><input type="checkbox" id="sfAuto"${cfg.auto_update ? " checked" : ""}>
       <span>${sfEsc(sfT("sf.auto_enable", "启用定期自动更新"))}</span></label>

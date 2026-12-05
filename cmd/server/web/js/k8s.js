@@ -214,7 +214,7 @@ function k8sUnreachableHTML(errMsg) {
   ];
   return `<div class="empty-state k8s-empty k8s-unreachable">
     <div class="sec-empty-ico" aria-hidden="true"></div>
-    <h4>${esc(k8sT("k8s.status_err", "连接失败"))}</h4>
+    <h3>${esc(k8sT("k8s.status_err", "连接失败"))}</h3>
     <p class="k8s-err-msg">${esc(errMsg || k8sT("k8s.unreachable_generic", "无法连接 Kubernetes API"))}</p>
     <ul class="k8s-tip-list">${tips.map(t => `<li>${esc(t)}</li>`).join("")}</ul>
     <div class="k8s-unreachable-actions">
@@ -280,7 +280,7 @@ function switchK8sTab(tab) {
 
 function k8sTable(headers, rows, htmlCells) {
   if (!rows.length) {
-    return `<div class="empty-state k8s-empty"><h4>${esc(k8sT("k8s.empty", "暂无数据"))}</h4>
+    return `<div class="empty-state k8s-empty"><h3>${esc(k8sT("k8s.empty", "暂无数据"))}</h3>
       <p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
   }
   const th = headers.map(h => `<th>${esc(h)}</th>`).join("");
@@ -301,7 +301,7 @@ function paintK8sNodes() {
   });
   let body;
   if (!items.length) {
-    body = `<div class="empty-state k8s-empty"><h4>${esc(k8sT("k8s.empty", "暂无数据"))}</h4><p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
+    body = `<div class="empty-state k8s-empty"><h3>${esc(k8sT("k8s.empty", "暂无数据"))}</h3><p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
   } else {
     const th = [k8sT("k8s.col_name", "名称"), k8sT("k8s.col_ready", "状态"), k8sT("k8s.col_ip", "IP"), k8sT("k8s.col_linked_host", "关联主机")]
       .map(h => `<th>${esc(h)}</th>`).join("");
@@ -331,7 +331,7 @@ function paintK8sPods() {
     .map(h => `<th>${esc(h)}</th>`).join("");
   let body;
   if (!items.length) {
-    body = `<div class="empty-state k8s-empty"><h4>${esc(k8sT("k8s.empty", "暂无数据"))}</h4><p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
+    body = `<div class="empty-state k8s-empty"><h3>${esc(k8sT("k8s.empty", "暂无数据"))}</h3><p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
   } else {
     const allowMutate = (typeof canWrite === "function" && canWrite()) || (typeof isAdmin === "function" && isAdmin());
     const tr = items.map(p => {
@@ -354,7 +354,7 @@ function paintK8sPods() {
   }
   const id = k8sClusterId();
   panel.innerHTML = k8sToolbarHTML({ phase: true, count: `${items.length}/${K8S_CACHE.pods.length}` }) +
-    `<div style="margin:0 0 10px"><button type="button" class="btn sm ai-assist-btn" id="k8sPodsAI"><span class="ai-assist-btn-ic">🤖</span>${esc(k8sT("ai.analyze", "AI 分析"))}</button></div>` +
+    `<div style="margin:0 0 10px"><button type="button" class="btn sm ai-assist-btn" id="k8sPodsAI"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(k8sT("ai.analyze", "AI 分析"))}</button></div>` +
     body + k8sPagerHTML("pods");
   k8sWireToolbar(paintK8sPods);
   k8sWirePager("pods");
@@ -407,7 +407,7 @@ function paintK8sDeployments() {
     k8sT("k8s.col_available", "Available"), k8sT("k8s.col_actions", "操作")].map(h => `<th>${esc(h)}</th>`).join("");
   let body;
   if (!items.length) {
-    body = `<div class="empty-state k8s-empty"><h4>${esc(k8sT("k8s.empty", "暂无数据"))}</h4><p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
+    body = `<div class="empty-state k8s-empty"><h3>${esc(k8sT("k8s.empty", "暂无数据"))}</h3><p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
   } else {
     const tr = items.map(d => {
       const ready = d.ready || 0, desired = d.replicas || 0;
@@ -506,7 +506,7 @@ function paintK8sEvents() {
     .map(h => `<th>${esc(h)}</th>`).join("");
   let body;
   if (!items.length) {
-    body = `<div class="empty-state k8s-empty"><h4>${esc(k8sT("k8s.empty", "暂无数据"))}</h4><p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
+    body = `<div class="empty-state k8s-empty"><h3>${esc(k8sT("k8s.empty", "暂无数据"))}</h3><p>${esc(k8sT("k8s.empty_hint", "尝试切换命名空间，或清空搜索条件。"))}</p></div>`;
   } else {
     const tr = items.map(e => `<tr>
       <td class="mono">${esc(e.namespace || "—")}</td>
@@ -528,7 +528,7 @@ async function renderK8sPanel(pageReq) {
   const seq = k8sBeginFetch();
   const id = k8sClusterId();
   if (!id) {
-    panel.innerHTML = `<div class="empty-state k8s-empty"><h4>${esc(k8sT("k8s.no_cluster", "尚未配置集群"))}</h4>
+    panel.innerHTML = `<div class="empty-state k8s-empty"><h3>${esc(k8sT("k8s.no_cluster", "尚未配置集群"))}</h3>
       <p>${esc(k8sT("k8s.hint_add", "请管理员在「集群配置」中添加 Kubernetes 集群（API Server + Token 或 kubeconfig）。"))}</p></div>`;
     k8sSetStatus(k8sT("k8s.status_none", "未选择集群"), "warn");
     if (K8S_TAB === "config" && typeof isAdmin === "function" && isAdmin()) {
@@ -570,7 +570,7 @@ async function renderK8sPanel(pageReq) {
         <div class="sec-stat"><div class="sec-stat-n">${esc(String(nodes.ready || 0))}<span class="k8s-kpi-den">/${esc(String(nodes.total || 0))}</span></div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_nodes", "节点 Ready"))}</div></div>
         <div class="sec-stat"><div class="sec-stat-n">${esc(String(pods.running || 0))}<span class="k8s-kpi-den">/${esc(String(pods.total || 0))}</span></div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_pods", "Pod Running"))}</div></div>
         <div class="sec-stat"><div class="sec-stat-n">${esc(String(deps.total || 0))}</div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_deployments", "Deployments"))}</div></div>
-        <div class="sec-stat"><div class="sec-stat-n mono" style="font-size:15px">${esc(String(ver))}</div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_version", "版本"))}</div></div>
+        <div class="sec-stat"><div class="sec-stat-n mono" style="font-size:16px">${esc(String(ver))}</div><div class="sec-stat-l">${esc(k8sT("k8s.kpi_version", "版本"))}</div></div>
       </div>
       <p class="ws-help" style="margin-top:4px">${esc(k8sT("k8s.overview_hint", "使用上方命名空间筛选，并在 Pods / Deployments / Events 标签中搜索与操作。"))}</p>`;
       return;
@@ -800,7 +800,7 @@ function k8sWireSecretPlaceholders() {
 
 function renderK8sConfigForm() {
   if (typeof isAdmin === "function" && !isAdmin()) {
-    return `<div class="empty-state k8s-empty"><h4>${esc(k8sT("toast.admin_only", "仅管理员可操作"))}</h4>
+    return `<div class="empty-state k8s-empty"><h3>${esc(k8sT("toast.admin_only", "仅管理员可操作"))}</h3>
       <p>${esc(k8sT("k8s.cfg_admin_hint", "集群配置仅管理员可查看与修改。"))}</p></div>`;
   }
   const list = K8S_CLUSTERS.map(c => {

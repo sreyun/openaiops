@@ -78,7 +78,7 @@ async function loadHardwarePanel() {
 
 function hwHealthMeta(health) {
   if (health === "OK") return { cls: "ok", icon: "✓", label: hwHealthText(health) };
-  if (health === "Warning") return { cls: "warn", icon: "⚠", label: hwHealthText(health) };
+  if (health === "Warning") return { cls: "warn", icon: "!", label: hwHealthText(health) };
   if (health === "Critical") return { cls: "crit", icon: "✕", label: hwHealthText(health) };
   return { cls: "unknown", icon: "?", label: hwHealthText(health) };
 }
@@ -109,7 +109,7 @@ function hwBadParts(sd) {
     if (hwIsBad(d.health) || d.smart_warn) {
       const nm = d.location ? `${d.name} (${d.location})` : d.name;
       push(hwT("hardware.storage", "存储"), nm,
-        d.smart_warn ? hwT("hardware.smart_fail", "⚠ 预测故障") : `${(d.capacity_gb || 0).toFixed(0)}GB`,
+        d.smart_warn ? hwT("hardware.smart_fail", "预测故障") : `${(d.capacity_gb || 0).toFixed(0)}GB`,
         d.smart_warn ? "Critical" : d.health);
     }
   });
@@ -424,7 +424,7 @@ function hwDetailHeadHTML(it, m) {
     </div>
     <span class="badge ${badgeCls}">${esc(m.label)}</span>
     <span style="flex:1"></span>
-    <button class="btn sm ai-assist-btn" data-hwai="1" title="${esc(hwT("hardware.ai_diag_title", "AI 分析设备运行状态；人工反馈或采纳后再学习"))}"><span class="ai-assist-btn-ic">🤖</span>${esc(hwT("hardware.ai_diag", "AI 诊断"))}</button>
+    <button class="btn sm ai-assist-btn" data-hwai="1" title="${esc(hwT("hardware.ai_diag_title", "AI 分析设备运行状态；人工反馈或采纳后再学习"))}"><span class="ai-assist-btn-ic"><svg class=ico aria-hidden=true><use href=#i-bot></use></svg></span>${esc(hwT("hardware.ai_diag", "AI 诊断"))}</button>
     <div class="exp-dd hwx-dd">
       <button class="btn sm" data-hwexpbtn="1" aria-haspopup="true">${esc(hwT("hardware.export", "导出"))}</button>
       <div class="exp-dd-menu" data-hwexpmenu="1" role="menu">
@@ -462,7 +462,7 @@ function hwRenderDetail() {
 // 空表头会让人误以为是采集坏了。
 function hwSection(title, count, bodyHTML) {
   return `<div class="hw-sec">
-    <div class="hw-sec-head"><h4>${esc(title)}</h4>${count !== null ? `<span class="hw-sec-count">${count}</span>` : ""}</div>
+    <div class="hw-sec-head"><h3>${esc(title)}</h3>${count !== null ? `<span class="hw-sec-count">${count}</span>` : ""}</div>
     ${bodyHTML || `<div class="hw-sec-empty">${esc(hwT("hardware.no_parts", "该机型未上报此类部件"))}</div>`}
   </div>`;
 }
@@ -533,7 +533,7 @@ function hwDetailHTML(it, sd, m) {
   // ── 异常项置顶（重点突出，明确到具体部件）──
   if (s.bads.length) {
     // 计数用半角括号：全角括号在英文界面里是突兀的中文标点
-    html += `<div class="hw-bad-box"><h4>⚠ ${esc(hwT("hardware.needs_attention", "需要关注"))} (${s.bads.length})</h4>` +
+    html += `<div class="hw-bad-box"><h3><svg class=ico aria-hidden=true><use href=#i-alert></use></svg> ${esc(hwT("hardware.needs_attention", "需要关注"))} (${s.bads.length})</h3>` +
       hwTable([hwT("hardware.part", "部件"), hwT("hardware.name", "名称"), hwT("hardware.reading", "读数"), hwT("hardware.status", "状态")],
         s.bads.map(b => `<tr class="${hwBadCls(b.status)}"><td>${esc(b.kind)}</td><td>${esc(b.name)}</td><td>${esc(b.reading)}</td><td>${hwSevChip(b.status)}</td></tr>`)) +
       `</div>`;
@@ -558,7 +558,7 @@ function hwDetailHTML(it, sd, m) {
   // ── 历史曲线 ──
   const wrap = id => `<div class="chart-wrap"><canvas id="${id}" width="1000" height="200"></canvas>
     <button class="chart-enlarge" data-hwchart="${id}" title="${esc(hwT("ui.zoom_preview", "放大预览"))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></button></div>`;
-  html += `<div class="hw-sec"><div class="hw-sec-head"><h4>${esc(hwT("hardware.history", "历史曲线"))}</h4></div>
+  html += `<div class="hw-sec"><div class="hw-sec-head"><h3>${esc(hwT("hardware.history", "历史曲线"))}</h3></div>
     <div class="chart-controls">${["1h", "6h", "24h", "7d"].map(r =>
       `<button class="chip-btn ${HW_HIST_RANGE === r ? "active" : ""}" data-hwrange="${r}">${r}</button>`).join("")}
       ${typeof forecastChipHTML === "function" ? forecastChipHTML("hardware") : ""}</div>
@@ -567,7 +567,7 @@ function hwDetailHTML(it, sd, m) {
   html += hwDetailPartsHTML(sd);
 
   // ── 平台侧记录的状态变化（异步填充）──
-  html += `<div class="hw-sec"><div class="hw-sec-head"><h4>${esc(hwT("hardware.events_local", "监控记录的状态变化"))}</h4></div>
+  html += `<div class="hw-sec"><div class="hw-sec-head"><h3>${esc(hwT("hardware.events_local", "监控记录的状态变化"))}</h3></div>
     <div id="hwLocalEvents"><div class="hw-sec-empty">${esc(hwT("hardware.loading", "加载中…"))}</div></div></div>`;
 
   // ── 元信息 ──
@@ -631,7 +631,7 @@ function hwDetailPartsHTML(sd) {
           <td>${esc(hwDash(media))}</td><td>${(d.capacity_gb || 0).toFixed(0)}GB</td>
           <td class="mono">${esc(hwDash(d.serial_number))}</td><td class="mono">${esc(hwDash(d.revision))}</td>
           <td class="${lifeCls}">${life}</td>
-          <td>${d.smart_warn ? `<span class="hw-sev hw-crit">${esc(hwT("hardware.smart_fail", "⚠ 预测故障"))}</span>`
+          <td>${d.smart_warn ? `<span class="hw-sev hw-crit">${esc(hwT("hardware.smart_fail", "预测故障"))}</span>`
                              : `<span class="hw-sev hw-ok">${esc(hwT("hardware.smart_ok", "正常"))}</span>`}</td>
           <td>${hwSevChip(d.health)}</td></tr>`;
       })));
@@ -839,7 +839,7 @@ function hwExportModel(it) {
     (sd.storage || []).map(d => [D(d.location), d.name, D(d.model),
       D([d.media_type, d.protocol].filter(Boolean).join(" / ")), (d.capacity_gb || 0).toFixed(0) + "GB",
       D(d.serial_number), D(d.revision), (d.life_left_pct >= 0) ? d.life_left_pct.toFixed(0) + "%" : "-",
-      d.smart_warn ? hwT("hardware.smart_fail", "⚠ 预测故障") : hwT("hardware.smart_ok", "正常"),
+      d.smart_warn ? hwT("hardware.smart_fail", "预测故障") : hwT("hardware.smart_ok", "正常"),
       hwHealthText(d.health)]));
 
   add(hwT("hardware.enclosure", "磁盘框"),
@@ -1072,7 +1072,7 @@ safeAddEventListener("hardwarePanel", "click", e => {
     const model = hwExportModel(HW_CUR);
     openAIAssist({
       task: "hardware_diagnosis",
-      title: "🤖 AI 硬件诊断 · " + (model.title || "设备"),
+      title: "AI 硬件诊断 · " + (model.title || "设备"),
       mode: "analyze",
       context: hwModelToText(model).slice(0, 14000),
     });
@@ -1165,7 +1165,7 @@ safeAddEventListener("hwAIBtn", "click", () => {
   const model = hwExportModel(HW_CUR);
   openAIAssist({
     task: "hardware_diagnosis",
-    title: "🤖 AI 硬件诊断 · " + (model.title || "设备"),
+    title: "AI 硬件诊断 · " + (model.title || "设备"),
     mode: "analyze",
     context: hwModelToText(model).slice(0, 14000)
   });
