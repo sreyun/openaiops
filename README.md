@@ -5,7 +5,7 @@
 **一个开源、可私有化的主机监控与 SRE 运维平台**  
 观测 · 告警 · 自愈 · 远程运维 · Agent OTA · AI 诊断 —— 收敛进一个你完全掌控的二进制。
 
-[![Version](https://img.shields.io/badge/Version-v0.20.49-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)
+[![Version](https://img.shields.io/badge/Version-v0.20.55-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20HarmonyOS-lightgrey)]()
@@ -13,7 +13,7 @@
 
 **[简体中文](README.md) · [繁體中文](docs/i18n/zh-TW.md) · [English](docs/i18n/en.md) · [日本語](docs/i18n/ja.md) · [한국어](docs/i18n/ko.md) · [Français](docs/i18n/fr.md) · [Deutsch](docs/i18n/de.md) · [Español](docs/i18n/es.md) · [Português](docs/i18n/pt-BR.md) · [Русский](docs/i18n/ru.md)**
 
-[快速开始](#-3-分钟上手) · [默认凭据](#-默认登录凭据) · [核心能力](#-核心能力) · [文档中心](docs/README.md) · [变更日志](CHANGELOG.md) · [Releases](https://github.com/sreyun/openaiops/releases)
+[在线演示](https://aiops.demo.sreyun.com) · [快速开始](#-3-分钟上手) · [默认凭据](#-默认登录凭据) · [核心能力](#-核心能力) · [文档中心](docs/README.md) · [变更日志](CHANGELOG.md) · [Releases](https://github.com/sreyun/openaiops/releases)
 
 </div>
 
@@ -49,6 +49,8 @@ AIOps 把高频路径收敛为 **一个可自托管的平台**：
 | **首次登录** | 强制修改密码（`MustChangePassword`），改密后方可正常使用 |
 
 > **安全提醒**：生产环境部署后请**立即修改默认密码**并启用 MFA（多因素认证）。如忘记密码，可通过服务端命令行工具重置：`./aiops-server -reset-admin`。
+
+**在线演示**：<https://aiops.demo.sreyun.com>，演示账号 `demo` / `Demo@2026`（登录页已展示，可一键填入）。演示环境内置 42 台模拟主机与 7 天历史数据，演示账号为操作员权限，不能修改密码与系统设置；自行搭建演示环境见 [deploy/demo/README.md](deploy/demo/README.md)。
 
 ---
 
@@ -109,13 +111,15 @@ AIOps 把高频路径收敛为 **一个可自托管的平台**：
 - **全链路可观测**：任务状态 `running → pending_verify → success/failed`；Windows / Linux / macOS 均有独立升级助手与日志，控制台可拉取现场证据。
 - **部署注意**：OTA 走 Agent **反向长连接**（与远程终端相同）；Nginx 反代须关闭双向缓冲并放行 WebSocket，否则会出现「指标正常、升级永远失败」——见 [deploy/nginx-aiops.conf](deploy/nginx-aiops.conf) 与 [docs/getting-started/deploy.md](docs/getting-started/deploy.md)。
 
-当前版本 **[v0.20.49](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)** · 镜像 [GitHub](https://github.com/sreyun/openaiops) / [Gitee](https://gitee.com/bigdatasafe/openaiops)
+当前版本 **[v0.20.55](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)** · 镜像 [GitHub](https://github.com/sreyun/openaiops) / [Gitee](https://gitee.com/bigdatasafe/openaiops)
 
 ---
 
 ## 📸 产品截图
 
 ### Web 控制台
+
+> 概览、主机、Agent 安装、剧本编排、SRE 中枢、AI 设置截图取自 v0.20.55 [在线演示环境](https://aiops.demo.sreyun.com)（模拟数据）；远程终端、远程桌面、硬件、容器、AI 诊断与告警设置需真实环境，为早期版本截图。
 
 <table>
   <tr>
@@ -189,7 +193,7 @@ export AIOPS_VM_URL="http://127.0.0.1:8428"
 go build ./cmd/server ./cmd/agent   # 需 Go 1.26+
 ```
 
-完整步骤 → **[docs/getting-started/install.md](docs/getting-started/install.md)** · 生产加固 → **[docs/getting-started/deploy.md](docs/getting-started/deploy.md)**
+完整步骤 → **[docs/getting-started/install.md](docs/getting-started/install.md)** · 生产加固 → **[docs/getting-started/deploy.md](docs/getting-started/deploy.md)** · 演示环境（演示账号 + 模拟数据）→ **[deploy/demo/README.md](deploy/demo/README.md)**
 
 ---
 

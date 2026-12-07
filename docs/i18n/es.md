@@ -5,7 +5,7 @@
 **Plataforma open-source autoalojada de monitorización de hosts y SRE**  
 Observar · Alertar · Remediar · Ops remotas · Agent OTA · Diagnóstico IA — un binario bajo tu control.
 
-[![Version](https://img.shields.io/badge/Version-v0.20.49-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)
+[![Version](https://img.shields.io/badge/Version-v0.20.55-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](../../LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20HarmonyOS-lightgrey)]()
@@ -60,7 +60,9 @@ Siete pilares — no una lista interminable :
 6. **Entrega segura** — RBAC, MFA, huella del agente, cifrado AES-256-GCM; consola Web; Android / HarmonyOS por separado.
 7. **Agent OTA** — Tras actualizar el servidor, los agents en línea rezagados se encolan solos (ON por defecto); push por lotes en consola o `POST /api/v1/agents/update`; descarga `/dl/` con SHA-256, rollback `.bak`.
 
-Versión actual **[v0.20.49](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)** · Espejos: [GitHub](https://github.com/sreyun/openaiops) / [Gitee](https://gitee.com/bigdatasafe/openaiops)
+Versión actual **[v0.20.55](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)** · Espejos: [GitHub](https://github.com/sreyun/openaiops) / [Gitee](https://gitee.com/bigdatasafe/openaiops)
+
+Demo en línea: <https://aiops.demo.sreyun.com> — cuenta `demo` / `Demo@2026` (rol de operador, datos simulados).
 
 ---
 

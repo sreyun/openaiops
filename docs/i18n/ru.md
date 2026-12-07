@@ -5,7 +5,7 @@
 **Открытая self-hosted платформа мониторинга хостов и SRE**  
 Наблюдение · Алерты · Автовосстановление · Удалённые ops · Agent OTA · ИИ-диагностика — один бинарник под вашим контролем.
 
-[![Version](https://img.shields.io/badge/Version-v0.20.49-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)
+[![Version](https://img.shields.io/badge/Version-v0.20.55-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](../../LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20HarmonyOS-lightgrey)]()
@@ -60,7 +60,9 @@ AIOps сводит обычный путь в **одну self-hosted платф�
 6. **Безопасная поставка** — RBAC, MFA, fingerprint агента, AES-256-GCM; веб-консоль; Android / HarmonyOS отдельно.
 7. **Agent OTA** — после обновления сервера отстающие online-агенты автоматически ставятся в очередь (по умолчанию ВКЛ); пакетный push из консоли или `POST /api/v1/agents/update`; загрузка `/dl/` с SHA-256, rollback `.bak`.
 
-Текущий релиз **[v0.20.49](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)** · Зеркала: [GitHub](https://github.com/sreyun/openaiops) / [Gitee](https://gitee.com/bigdatasafe/openaiops)
+Текущий релиз **[v0.20.55](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)** · Зеркала: [GitHub](https://github.com/sreyun/openaiops) / [Gitee](https://gitee.com/bigdatasafe/openaiops)
+
+Онлайн-демо: <https://aiops.demo.sreyun.com> — учётная запись `demo` / `Demo@2026` (роль оператора, имитационные данные).
 
 ---
 

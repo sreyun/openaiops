@@ -5,7 +5,7 @@
 **開源、可私有化的主機監控與 SRE 運維平台**  
 觀測 · 告警 · 自癒 · 遠端運維 · Agent OTA · AI 診斷 —— 收斂進一個你完全掌控的二進位。
 
-[![Version](https://img.shields.io/badge/Version-v0.20.49-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)
+[![Version](https://img.shields.io/badge/Version-v0.20.55-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](../../LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20HarmonyOS-lightgrey)]()
@@ -60,7 +60,9 @@ AIOps 把高頻路徑收斂為 **一個可自託管的平台**：
 6. **安全與交付** — RBAC、MFA、Agent 指紋、AES-256-GCM；Android／HarmonyOS 獨立分發。
 7. **Agent OTA** — 服務端升級後，落後的線上 Agent 預設自動入隊；也可在控制台批量推送或呼叫 `POST /api/v1/agents/update`；從 `/dl/` 下載並 SHA-256 校驗，失敗回滾 `.bak`；支援維護窗、豁免名單與跳過原因查詢。
 
-目前版本 **[v0.20.49](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)** · 鏡像 [GitHub](https://github.com/sreyun/openaiops)／[Gitee](https://gitee.com/bigdatasafe/openaiops)
+目前版本 **[v0.20.55](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)** · 鏡像 [GitHub](https://github.com/sreyun/openaiops)／[Gitee](https://gitee.com/bigdatasafe/openaiops)
+
+線上示範：<https://aiops.demo.sreyun.com>，示範帳號 `demo` / `Demo@2026`（操作員權限、模擬資料）。
 
 ---
 

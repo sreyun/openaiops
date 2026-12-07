@@ -5,7 +5,7 @@
 **オープンソースのセルフホスト型ホスト監視 & SRE プラットフォーム**  
 観測 · アラート · 自動修復 · リモート運用 · Agent OTA · AI 診断 — 完全に自分で制御できる 1 バイナリへ。
 
-[![Version](https://img.shields.io/badge/Version-v0.20.49-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)
+[![Version](https://img.shields.io/badge/Version-v0.20.55-blue)](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)
 [![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%203.0-blue.svg)](../../LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android%20%7C%20HarmonyOS-lightgrey)]()
@@ -60,7 +60,9 @@ AIOps はよく使う経路を **1 つのセルフホスト基盤** にまとめ
 6. **セキュアな提供** — RBAC、MFA、Agent 指紋、AES-256-GCM；Android／HarmonyOS は別配布。
 7. **Agent OTA** — サーバー更新後、遅れているオンライン Agent を自動キュー（デフォルト ON）；コンソール一括 push または `POST /api/v1/agents/update`；`/dl/` から SHA-256 検証付きダウンロード、`.bak` ロールバック。
 
-現行リリース **[v0.20.49](https://github.com/sreyun/openaiops/releases/tag/v0.20.49)** · [GitHub](https://github.com/sreyun/openaiops)／[Gitee](https://gitee.com/bigdatasafe/openaiops)
+現行リリース **[v0.20.55](https://github.com/sreyun/openaiops/releases/tag/v0.20.55)** · [GitHub](https://github.com/sreyun/openaiops)／[Gitee](https://gitee.com/bigdatasafe/openaiops)
+
+オンラインデモ：<https://aiops.demo.sreyun.com>（アカウント `demo` / `Demo@2026`、オペレーター権限・模擬データ）。
 
 ---
 
