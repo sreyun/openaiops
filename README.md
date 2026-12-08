@@ -15,6 +15,8 @@
 
 [在线演示](https://aiops.demo.sreyun.com) · [快速开始](#-3-分钟上手) · [默认凭据](#-默认登录凭据) · [核心能力](#-核心能力) · [文档中心](docs/README.md) · [变更日志](CHANGELOG.md) · [Releases](https://github.com/sreyun/openaiops/releases)
 
+[在线演示](https://aiops.demo.sreyun.com) · [产品主页](https://www.sreyun.com/product/openaiops.html) · 由 [思锐云 SREYUN](https://www.sreyun.com) 出品
+
 </div>
 
 ---
