@@ -33,6 +33,14 @@
 
 ---
 
+## [v0.20.56] — 2026-12-08
+
+### 修复构建
+
+- Windows 2012 兼容版 Agent 的构建阶段（`win2012-builder`）把 `GOPROXY` 写死为 `proxy.golang.org,goproxy.cn,direct`：逗号只在代理返回 404/410 时才换下一个，在访问不了 proxy.golang.org 的环境（如国内的 arm64 构建机）里 `go mod download` 直接超时失败，多架构镜像出不来。改为 `ARG GOPROXY`（默认 `proxy.golang.org|goproxy.cn|direct`，「|」在网络不通时也会换下一个），可用 `--build-arg GOPROXY=…` 覆盖。`Dockerfile.dev` 同步修改。
+
+---
+
 ## [v0.20.55] — 2026-12-06
 
 按设计规范逐层（UX → UI → 配色 → 细节）修正控制台界面。

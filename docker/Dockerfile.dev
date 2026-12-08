@@ -38,7 +38,10 @@ RUN set -e; LD="-s -w -X main.appVersion=${VERSION}"; \
 FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.20-bullseye AS win2012-builder
 WORKDIR /src
 ARG VERSION=dev
-ENV GOPROXY=https://proxy.golang.org,https://goproxy.cn,direct
+# 「|」分隔：前一个代理网络不通（如国内访问 proxy.golang.org 超时）时也会换下一个；「,」只在 404/410 时才换。
+# 可用 --build-arg GOPROXY=… 覆盖
+ARG GOPROXY=https://proxy.golang.org|https://goproxy.cn|direct
+ENV GOPROXY=${GOPROXY}
 COPY shared/ shared/
 COPY cmd/agent/ cmd/agent/
 COPY config.example.yaml cmd/agent/config_example.yaml
