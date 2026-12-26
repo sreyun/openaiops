@@ -61,17 +61,19 @@ var (
 )
 
 type licenseClaims struct {
-	Customer  string         `json:"customer"`
-	Product   string         `json:"product,omitempty"`
-	Serial    string         `json:"serial,omitempty"`
-	Edition   string         `json:"edition,omitempty"`
-	Plan      string         `json:"plan,omitempty"`
-	Alg       string         `json:"alg,omitempty"`
-	ExpiresAt string         `json:"expires_at,omitempty"`
-	Expires   string         `json:"expires,omitempty"`
-	GraceDays int            `json:"grace_days,omitempty"`
-	Perpetual bool           `json:"perpetual,omitempty"`
-	Limits    map[string]int `json:"limits,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Customer  string          `json:"customer"`
+	Product   string          `json:"product,omitempty"`
+	Serial    string          `json:"serial,omitempty"`
+	Edition   string          `json:"edition,omitempty"`
+	Plan      string          `json:"plan,omitempty"`
+	Alg       string          `json:"alg,omitempty"`
+	MaxHosts  int             `json:"max_hosts,omitempty"`
+	ExpiresAt json.RawMessage `json:"expires_at,omitempty"`
+	Expires   string          `json:"expires,omitempty"`
+	GraceDays int             `json:"grace_days,omitempty"`
+	Perpetual bool            `json:"perpetual,omitempty"`
+	Limits    map[string]int  `json:"limits,omitempty"`
 }
 
 type licenseStatus struct {
@@ -138,6 +140,22 @@ func parseLicenseTime(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func parseLicenseTimeRaw(raw json.RawMessage, fallback string) (time.Time, bool) {
+	if len(raw) > 0 {
+		var unix int64
+		if json.Unmarshal(raw, &unix) == nil && unix > 0 {
+			return time.Unix(unix, 0).UTC(), true
+		}
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			if t, ok := parseLicenseTime(s); ok {
+				return t, true
+			}
+		}
+	}
+	return parseLicenseTime(fallback)
+}
+
 func verifyHubLicenseToken(keys []ed25519.PublicKey, token string, now time.Time) licenseStatus {
 	buyBase := licenseHubURL()
 	if buyBase == "" {
@@ -154,11 +172,15 @@ func verifyHubLicenseToken(keys []ed25519.PublicKey, token string, now time.Time
 	if clean == "" {
 		return base
 	}
-	payloadStr, sigStr, ok := strings.Cut(clean, ".")
-	if !ok {
+	parts := strings.Split(clean, ".")
+	if len(parts) == 3 && strings.Contains(strings.ToUpper(parts[0]), "-LIC") {
+		parts = parts[1:]
+	}
+	if len(parts) != 2 {
 		base.State, base.Reason = "invalid", "License 格式无效"
 		return base
 	}
+	payloadStr, sigStr := parts[0], parts[1]
 	body, err1 := base64.RawURLEncoding.DecodeString(payloadStr)
 	sig, err2 := base64.RawURLEncoding.DecodeString(sigStr)
 	if err1 != nil || err2 != nil || len(sig) != ed25519.SignatureSize {
@@ -208,16 +230,18 @@ func verifyHubLicenseToken(keys []ed25519.PublicKey, token string, now time.Time
 		}
 	}
 
+	if c.Serial == "" {
+		c.Serial = c.ID
+	}
+	if c.MaxHosts > 0 && edition == "pro" {
+		limits.MaxHosts = c.MaxHosts
+	}
 	base.Serial = c.Serial
 	base.Customer = c.Customer
 	base.Perpetual = c.Perpetual
 
-	expRaw := c.ExpiresAt
-	if expRaw == "" {
-		expRaw = c.Expires
-	}
 	if !c.Perpetual {
-		if exp, ok := parseLicenseTime(expRaw); ok {
+		if exp, ok := parseLicenseTimeRaw(c.ExpiresAt, c.Expires); ok {
 			base.ExpiresAt = exp.Format(time.RFC3339)
 			grace := c.GraceDays
 			if grace <= 0 {

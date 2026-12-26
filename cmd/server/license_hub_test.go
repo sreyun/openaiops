@@ -33,15 +33,16 @@ func TestOpenAIOpsLicenseHub(t *testing.T) {
 
 	// 2. Valid Pro monthly license -> 50 hosts + AI + Playbook unlocked
 	tok := signTestLicense(t, priv, licenseClaims{
+		ID:        "AIOPS-2026-001",
 		Product:   "openaiops",
 		Edition:   "pro",
 		Plan:      "pro-month",
 		Customer:  "Acme Ops",
-		Serial:    "AIOPS-2026-001",
-		ExpiresAt: now.Add(30 * 24 * time.Hour).Format(time.RFC3339),
+		MaxHosts:  50,
+		ExpiresAt: json.RawMessage(`1783641600`),
 		GraceDays: 7,
 	})
-	st2 := verifyHubLicenseToken([]ed25519.PublicKey{pub}, tok, now)
+	st2 := verifyHubLicenseToken([]ed25519.PublicKey{pub}, "AIOPS-LIC1."+tok, now)
 	if st2.State != "valid" || st2.Edition != "pro" || st2.Limits.MaxHosts != 50 || !st2.Limits.AllowAI || !st2.Limits.AllowPlaybook {
 		t.Fatalf("unexpected pro status: %+v", st2)
 	}
@@ -50,7 +51,7 @@ func TestOpenAIOpsLicenseHub(t *testing.T) {
 	expired := signTestLicense(t, priv, licenseClaims{
 		Product:   "openaiops",
 		Edition:   "pro",
-		ExpiresAt: now.Add(-10 * 24 * time.Hour).Format(time.RFC3339),
+		ExpiresAt: json.RawMessage(`"` + now.Add(-10*24*time.Hour).Format(time.RFC3339) + `"`),
 		GraceDays: 7,
 	})
 	st3 := verifyHubLicenseToken([]ed25519.PublicKey{pub}, expired, now)
