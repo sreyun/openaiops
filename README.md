@@ -277,3 +277,15 @@ flowchart LR
   <b>AIOps · 把运维的复杂度，收敛进一个你完全掌控的平台。</b><br/>
   <sub>Star ⭐ · Fork · 提 Issue · 一起把自托管运维做扎实</sub>
 </p>
+
+<!-- SREYUN_WECHAT_QR:START -->
+---
+
+## 关注思锐云公众号
+
+扫码关注 **思锐云 SREYUN** 微信公众号，获取版本发布通知、私有化部署实践与商业支持咨询：
+
+<p align="center">
+  <img src="https://www.sreyun.com/static/site/img/wechat-qr.jpg" alt="思锐云微信公众号" width="160" />
+</p>
+<!-- SREYUN_WECHAT_QR:END -->
