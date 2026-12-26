@@ -382,7 +382,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/dashboards/var-values", s.handleDashboardVarValues)
 	mux.HandleFunc("POST /api/v1/dashboards/import-grafana", s.handleImportGrafana)
 	// 仪表盘 AI 闭环：自然语言生成 / 按事件生成分析看板 / 实时摘要 / 研判转工单
-	mux.HandleFunc("POST /api/v1/dashboards/ai-create", s.handleAICreateDashboard)
+	mux.HandleFunc("POST /api/v1/dashboards/ai-create", s.requirePro("AI 自动生成看板", s.handleAICreateDashboard))
 	// 使用 ai/jobs（多一段字面量），避免与 {id}/digest 在 ServeMux 下交叉冲突
 	mux.HandleFunc("GET /api/v1/dashboards/ai/jobs/{id}", s.handleGetDashboardAIJob)
 	mux.HandleFunc("POST /api/v1/dashboards/ai-from-incident", s.handleAIDashboardFromIncident)
@@ -401,7 +401,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/playbooks/{id}/revisions/diff", s.handleDiffPlaybookRevisions)
 	mux.HandleFunc("POST /api/v1/playbooks/{id}/revisions/{rev}/restore", s.handleRestorePlaybookRevision)
 	mux.HandleFunc("GET /api/v1/playbooks/{id}/preflight", s.handlePlaybookPreflight)
-	mux.HandleFunc("POST /api/v1/playbooks/{id}/execute", s.handleExecutePlaybook)
+	mux.HandleFunc("POST /api/v1/playbooks/{id}/execute", s.requirePro("自动化编排剧本执行", s.handleExecutePlaybook))
 	mux.HandleFunc("GET /api/v1/playbooks/executions", s.handleListExecutions)
 	// 使用 executions/by-id（多一段字面量），避免与 {id}/preflight 在 ServeMux 下交叉冲突
 	mux.HandleFunc("GET /api/v1/playbooks/executions/by-id/{id}", s.handleGetExecution)
@@ -500,8 +500,11 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/support-bundle", s.handleSupportBundle)
 	// License card (settings page): the open-source build reports "no gate".
 	mux.HandleFunc("GET /api/v1/license", s.handleLicense)
-	mux.HandleFunc("POST /api/v1/admin/license", s.handleLicenseUnsupported)
-	mux.HandleFunc("DELETE /api/v1/admin/license", s.handleLicenseUnsupported)
+	mux.HandleFunc("GET /upgrade", s.handleUpgradePage)
+	mux.HandleFunc("GET /api/v1/admin/license", s.handleGetAdminLicense)
+	mux.HandleFunc("POST /api/v1/admin/license", s.handleSetAdminLicense)
+	mux.HandleFunc("POST /api/v1/admin/license/activate", s.handleActivateAdminLicense)
+	mux.HandleFunc("DELETE /api/v1/admin/license", s.handleDeleteAdminLicense)
 	mux.HandleFunc("GET /api/v1/admin/cmd-policy", s.handleGetCmdPolicy)
 	mux.HandleFunc("POST /api/v1/admin/cmd-policy", s.handleSetCmdPolicy)
 	mux.HandleFunc("GET /api/v1/admin/ai/billing-reconcile", s.handleAIBillingReconcile)
@@ -553,12 +556,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/ai/mcp-clients/test", s.handleTestMCPClient)
 	mux.HandleFunc("POST /api/v1/ai/mcp-clients/sync", s.handleSyncMCPClient)
 	mux.HandleFunc("POST /api/v1/ai/terminal-access", s.handleAITerminalAccess)
-	mux.HandleFunc("POST /api/v1/ai/chat", s.handleAIChat)
+	mux.HandleFunc("POST /api/v1/ai/chat", s.requirePro("AI 智能运维对话", s.handleAIChat))
 	// docs/INSTALL_EN.md 的「app-aligned public endpoints」表里写的是 POST /api/v1/chat
 	// （注明"兼容旧的 /ai/chat"），但这条路由一直没注册——照文档接的客户端拿到的是 404。
 	// 两个路径指向同一个 handler，文档与实现就都成立了。
-	mux.HandleFunc("POST /api/v1/chat", s.handleAIChat)
-	mux.HandleFunc("POST /api/v1/ai/assist", s.handleAIAssist)                     // 全站「AI 辅助」按钮统一入口（任务化 SSE）
+	mux.HandleFunc("POST /api/v1/chat", s.requirePro("AI 智能运维对话", s.handleAIChat))
+	mux.HandleFunc("POST /api/v1/ai/assist", s.requirePro("AI 辅助诊断", s.handleAIAssist))                     // 全站「AI 辅助」按钮统一入口（任务化 SSE）
 	mux.HandleFunc("POST /api/v1/ai/assist/feedback", s.handleAIAssistFeedback)    // 采纳/评价 AI 辅助结果 → 学习闭环强化
 	mux.HandleFunc("POST /api/v1/ai/write-approval", s.handleIssueAIWriteApproval) // 写工具 per-action 审批令牌
 	mux.HandleFunc("POST /api/v1/ai/followup", s.handleAIFollowup)                 // AI 结论一键转动作（建工单/记时间线/关联变更）

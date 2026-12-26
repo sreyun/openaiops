@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -157,6 +158,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	allowFPRebind := false
 	if existing, existed := s.store.GetHost(hostID); !existed {
 		isNew = true
+		if lic := s.currentLicenseStatus(); lic.Limits.MaxHosts > 0 && len(s.store.ListHosts()) >= lic.Limits.MaxHosts {
+			writeJSON(w, http.StatusPaymentRequired, map[string]any{
+				"error":   fmt.Sprintf("开源社区版最多纳管 %d 台主机，请前往 %s 订阅 openaiops Pro（¥59.9/月，至多 50 台）并在本机 /upgrade 激活", lic.Limits.MaxHosts, lic.BuyURL),
+				"code":    "host_limit_reached",
+				"buy_url": lic.BuyURL,
+			})
+			return
+		}
 		// 只约束**新**登记的 id：库里已有的历史 id 不论长什么样都照常放行，免得一次
 		// 收紧把老主机挡在门外。
 		if !validAgentHostID(hostID) {
