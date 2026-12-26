@@ -19,6 +19,16 @@
 
 ---
 
+<!--  -->
+## 在线演示与最新版本（v0.20.56）
+
+- **在线体验**：https://openaiops.demo.sreyun.com （演示账号：`demo` / 密码：`Demo@2026`（别名：`https://aiops.demo.sreyun.com`，含实时模拟探针））
+- **产品官网**：https://www.sreyun.com/product/openaiops.html · **全部产品演示中心**：https://index.demo.sreyun.com
+- **近期迭代亮点**：
+- `v0.20.56` 优化 Docker 多环境构建与代理自动回退（含 Windows Server 2012 兼容构建）
+- `v0.20.55` 完成全站 UI/UX 设计规范逐层修正：统一字体令牌、键盘焦点可访问性、分组徽章与等宽数字展示
+<!--  -->
+
 ## 为什么选 AIOps
 
 运维工具越堆越多：监控一套、告警一套、终端一套、剧本又一套；商业产品还按主机/模块计费，数据却在别人的云上。
