@@ -22,8 +22,8 @@
 <!--  -->
 ## 在线演示与最新版本（v0.20.56）
 
-- **在线体验**：https://openaiops.demo.sreyun.com （演示账号：`demo` / 密码：`Demo@2026`（别名：`https://aiops.demo.sreyun.com`，含实时模拟探针））
-- **产品官网**：https://www.sreyun.com/product/openaiops.html · **全部产品演示中心**：https://index.demo.sreyun.com
+- **在线体验**：https://openaiops.demo.sreyun.com （演示账号：`demo` / 密码：`sreyun.com@2026`（别名：`https://aiops.demo.sreyun.com`，含实时模拟探针））
+- **思锐云官网**：https://www.sreyun.com · **全部产品演示中心**：https://index.demo.sreyun.com
 - **近期迭代亮点**：
 - `v0.20.56` 优化 Docker 多环境构建与代理自动回退（含 Windows Server 2012 兼容构建）
 - `v0.20.55` 完成全站 UI/UX 设计规范逐层修正：统一字体令牌、键盘焦点可访问性、分组徽章与等宽数字展示
@@ -60,7 +60,7 @@ AIOps 把高频路径收敛为 **一个可自托管的平台**：
 
 > **安全提醒**：生产环境部署后请**立即修改默认密码**并启用 MFA（多因素认证）。如忘记密码，可通过服务端命令行工具重置：`./aiops-server -reset-admin`。
 
-**在线演示**：<https://aiops.demo.sreyun.com>，演示账号 `demo` / `Demo@2026`（登录页已展示，可一键填入）。演示环境内置 42 台模拟主机与 7 天历史数据，演示账号为操作员权限，不能修改密码与系统设置；自行搭建演示环境见 [deploy/demo/README.md](deploy/demo/README.md)。
+**在线演示**：<https://aiops.demo.sreyun.com>，演示账号 `demo` / `sreyun.com@2026`（登录页已展示，可一键填入）。演示环境内置 42 台模拟主机与 7 天历史数据，演示账号为操作员权限，不能修改密码与系统设置；自行搭建演示环境见 [deploy/demo/README.md](deploy/demo/README.md)。
 
 ---
 
