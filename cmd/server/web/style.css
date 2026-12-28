@@ -415,7 +415,7 @@ body{
   background:var(--panel2); border:1px solid var(--line2); border-radius:var(--r-sm);
   padding:8px 15px; cursor:pointer;
   transition:background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
-  display:inline-flex; align-items:center; gap:7px; font-weight:500;
+  display:inline-flex; align-items:center; gap:7px; font-weight:500; text-decoration:none;
 }
 .btn:hover{border-color:var(--hover-border); background:var(--panel3); color:var(--txt)}
 .btn:active{background:var(--line)}

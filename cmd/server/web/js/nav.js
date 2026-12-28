@@ -757,6 +757,7 @@ function switchView(view) {
   window.scrollTo(0, 0);
 }
 navItems.forEach(n => n.addEventListener("click", () => {
+  if (!n.dataset.view) return;
   switchView(n.dataset.view);
   const appEl = $("app");
   if (appEl) appEl.classList.remove("nav-open");

@@ -1775,7 +1775,7 @@ function startApp() {
   }
   schedulePoll();
   // 视图切换时立即调整轮询频率
-  document.querySelectorAll(".nav-item").forEach(n => n.addEventListener("click", () => setTimeout(schedulePoll, 100)));
+  document.querySelectorAll(".nav-item[data-view]").forEach(n => n.addEventListener("click", () => setTimeout(schedulePoll, 100)));
   // 标签页可见性变化时重排轮询
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") { refresh(true); schedulePoll(); }
