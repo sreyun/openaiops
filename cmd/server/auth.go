@@ -96,6 +96,7 @@ func isPublicPath(r *http.Request) bool {
 		"/api/v1/agent/logs",                 // fingerprint-gated log ingest (checked in the handler)
 		"/api/v1/brand",                      // public console branding metadata
 		"/status",                            // public Status Page (HTML)
+		"/upgrade", "/upgrade.js",            // public License & Upgrade Center shell (mutating admin APIs remain admin-gated)
 		"/api/v1/public/status",              // public Status Page (JSON; optional token in handler)
 		"/metrics":                           // Prometheus scrape: AIOPS_METRICS_TOKEN Bearer or full session, checked in handleMetrics
 		return true

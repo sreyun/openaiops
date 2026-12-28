@@ -137,25 +137,47 @@ func countAlertLevels(alerts []Alert) (crit, warn int) {
 	return crit, warn
 }
 
-// licenseStatus returns the current license status.
-// Open-source version always returns "active" with no restrictions.
+// licenseStatus returns the current license status backed by LicenseHub Ed25519 verification.
 func (s *Server) licenseStatus() licenseStatusResult {
-	return licenseStatusResult{
-		State:     "active",
-		DaysLeft:  9999,
-		UsedHosts: 0,
-		MaxHosts:  0, // 0 = unlimited
-		ReadOnly:  false,
-		Enforced:  false,
-		Vendor:    "open-source",
-		InstallID: "",
+	st := s.currentLicenseStatus()
+	res := licenseStatusResult{
+		State:       "active",
+		DaysLeft:    9999,
+		MaxHosts:    st.Limits.MaxHosts,
+		ReadOnly:    false,
+		Enforced:    false,
+		Vendor:      "sreyun",
+		InstallID:   st.MachineCode,
+		Edition:     st.Edition,
+		Customer:    st.Customer,
+		Serial:      st.Serial,
+		ExpiresAt:   st.ExpiresAt,
+		BuyURL:      st.BuyURL,
+		UpgradePath: st.UpgradePath,
+		Error:       st.Reason,
 	}
+	switch st.State {
+	case "valid", "demo":
+		res.State = "active"
+	case "grace":
+		res.State = "grace"
+	case "expired":
+		res.State = "expired"
+	case "invalid":
+		res.State = "invalid"
+	default:
+		res.State = "unlicensed"
+	}
+	if st.ExpiresAt != "" && !st.Perpetual {
+		if t, ok := parseLicenseTime(st.ExpiresAt); ok {
+			res.DaysLeft = int(time.Until(t).Hours() / 24)
+		}
+	}
+	return res
 }
 
 // handleLicense serves GET /api/v1/license for the settings page's license
-// card. The open-source build has no license gate; report that state (with the
-// real host count) instead of leaving the route unregistered, which made the
-// card show a load failure and the /api 404 "panel binary too old" hint.
+// card with real LicenseHub status and machine fingerprint.
 func (s *Server) handleLicense(w http.ResponseWriter, r *http.Request) {
 	st := s.licenseStatus()
 	if s.store != nil {
@@ -164,8 +186,7 @@ func (s *Server) handleLicense(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
-// handleLicenseUnsupported answers POST / DELETE /api/v1/admin/license with an
-// explicit "not applicable in this edition" instead of a misleading 404.
+// handleLicenseUnsupported answers legacy calls when needed.
 func (s *Server) handleLicenseUnsupported(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotImplemented, map[string]string{
 		"error": Tr(r, "license.not_supported"),
@@ -175,12 +196,19 @@ func (s *Server) handleLicenseUnsupported(w http.ResponseWriter, r *http.Request
 
 // licenseStatusResult represents the license status for API responses.
 type licenseStatusResult struct {
-	State     string `json:"state"`
-	DaysLeft  int    `json:"days_left"`
-	UsedHosts int    `json:"used_hosts"`
-	MaxHosts  int    `json:"max_hosts"`
-	ReadOnly  bool   `json:"read_only"`
-	Enforced  bool   `json:"enforced"`
-	Vendor    string `json:"vendor,omitempty"`
-	InstallID string `json:"install_id,omitempty"`
+	State       string `json:"state"`
+	DaysLeft    int    `json:"days_left"`
+	UsedHosts   int    `json:"used_hosts"`
+	MaxHosts    int    `json:"max_hosts"`
+	ReadOnly    bool   `json:"read_only"`
+	Enforced    bool   `json:"enforced"`
+	Vendor      string `json:"vendor,omitempty"`
+	InstallID   string `json:"install_id,omitempty"`
+	Edition     string `json:"edition,omitempty"`
+	Customer    string `json:"customer,omitempty"`
+	Serial      string `json:"serial,omitempty"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
+	BuyURL      string `json:"buy_url,omitempty"`
+	UpgradePath string `json:"upgrade_path,omitempty"`
+	Error       string `json:"error,omitempty"`
 }

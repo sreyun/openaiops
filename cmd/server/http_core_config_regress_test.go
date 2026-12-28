@@ -540,12 +540,15 @@ func TestLicenseRoutesRegistered(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &st); err != nil || st.State == "" {
 		t.Fatalf("license payload: %v %s", err, rr.Body.String())
 	}
-	for _, m := range []string{http.MethodPost, http.MethodDelete} {
-		rr := httptest.NewRecorder()
-		mux.ServeHTTP(rr, httptest.NewRequest(m, "/api/v1/admin/license", strings.NewReader(`{}`)))
-		if rr.Code != http.StatusNotImplemented {
-			t.Fatalf("%s /api/v1/admin/license = %d, want 501", m, rr.Code)
-		}
+	rrPost := httptest.NewRecorder()
+	mux.ServeHTTP(rrPost, httptest.NewRequest(http.MethodPost, "/api/v1/admin/license", strings.NewReader(`{}`)))
+	if rrPost.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/admin/license = %d, want 400", rrPost.Code)
+	}
+	rrDel := httptest.NewRecorder()
+	mux.ServeHTTP(rrDel, httptest.NewRequest(http.MethodDelete, "/api/v1/admin/license", nil))
+	if rrDel.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/admin/license = %d, want 200", rrDel.Code)
 	}
 }
 

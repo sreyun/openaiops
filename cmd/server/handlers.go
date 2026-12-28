@@ -501,6 +501,7 @@ func (s *Server) Routes() http.Handler {
 	// License card (settings page): the open-source build reports "no gate".
 	mux.HandleFunc("GET /api/v1/license", s.handleLicense)
 	mux.HandleFunc("GET /upgrade", s.handleUpgradePage)
+	mux.HandleFunc("GET /upgrade.js", s.handleUpgradeJS)
 	mux.HandleFunc("GET /api/v1/admin/license", s.handleGetAdminLicense)
 	mux.HandleFunc("POST /api/v1/admin/license", s.handleSetAdminLicense)
 	mux.HandleFunc("POST /api/v1/admin/license/activate", s.handleActivateAdminLicense)
