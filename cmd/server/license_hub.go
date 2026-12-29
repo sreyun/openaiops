@@ -683,7 +683,7 @@ details.legacy summary{cursor:pointer;font-size:12px;color:var(--muted);user-sel
       <div class="price">¥12,800<small>/ 买断</small></div>
       <ul class="feat">
         <li>不限期永久 Ed25519 商业授权</li>
-        <li>全量解锁 50+ 主机与 AI 自动化运维能力</li>
+        <li>支持至多 200 台主机，解锁 AI 诊断、编排剧本与移动端 App</li>
         <li>专为内网政企私有化部署打造，断网稳定运行</li>
       </ul>
       <a class="btn btn-soft btn-full" href="%s/portal/checkout?product=openaiops&amp;plan=pro-perpetual&amp;currency=CNY" target="_blank" rel="noopener">⚡ 免登录直接支付</a>
