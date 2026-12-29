@@ -678,13 +678,13 @@ details.legacy summary{cursor:pointer;font-size:12px;color:var(--muted);user-sel
       <a class="btn btn-primary btn-full" href="%s/portal/checkout?product=openaiops&amp;plan=pro-year&amp;currency=CNY" target="_blank" rel="noopener">⚡ 免登录直接支付</a>
     </div>
     <div class="plan">
-      <div class="plan-name">专业版 · 永久买断</div>
-      <div class="plan-sub">一次买断长期有效，含 12 个月升级与技术维护</div>
-      <div class="price">¥12,800<small>/ 买断</small></div>
+      <div class="plan-name">Pro 专业版 · 永久买断</div>
+      <div class="plan-sub">按 3 年订阅费一次性买断，含 12 个月原厂维护（企业定制版按需报价）</div>
+      <div class="price">¥1,797<small>/ 买断</small></div>
       <ul class="feat">
-        <li>不限期永久 Ed25519 商业授权</li>
-        <li>支持至多 200 台主机，解锁 AI 诊断、编排剧本与移动端 App</li>
-        <li>专为内网政企私有化部署打造，断网稳定运行</li>
+        <li>不限期永久 Ed25519 商业授权，免 AGPL-3.0 传染</li>
+        <li>支持至多 50 台主机，解锁 AI 诊断、编排剧本与移动端 App</li>
+        <li>专为内网私有化部署打造，支持离线 .lic 断网稳定运行</li>
       </ul>
       <a class="btn btn-soft btn-full" href="%s/portal/checkout?product=openaiops&amp;plan=pro-perpetual&amp;currency=CNY" target="_blank" rel="noopener">⚡ 免登录直接支付</a>
     </div>
