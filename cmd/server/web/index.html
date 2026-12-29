@@ -4266,6 +4266,10 @@
       </div>
     </div>
     <div class="field" id="loginCodeField" style="display:none"><label data-i18n="login.totp_code">动态验证码</label><input type="text" id="loginCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" data-i18n-placeholder="login.totp_placeholder" placeholder="Authenticator 6 位口令"></div>
+    <div id="loginRememberRow" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:-4px 0 12px;font-size:13px">
+      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0"><input type="checkbox" id="loginRememberCred"><span>记住账号和密码</span></label>
+      <button type="button" id="loginClearCred" style="border:0;background:none;color:var(--muted,#64748b);font-size:12px;cursor:pointer;padding:0;display:none">清除已保存</button>
+    </div>
     <button class="btn primary block" type="submit" data-i18n="ui.login">登 录</button>
     <div class="login-divider" id="ssoLoginDivider" hidden><span data-i18n="login.or_continue">或使用以下方式继续</span></div>
     <div id="ssoLoginBtns" class="sso-login-btns" hidden></div>
