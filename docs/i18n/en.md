@@ -15,6 +15,8 @@ Observe · Alert · Remediate · Remote ops · Agent OTA · AI diagnosis — one
 
 [Quick start](#-quick-start) · [Core capabilities](#-core-capabilities) · [Docs](../README.md) · [Changelog](../../CHANGELOG.md) · [Releases](https://github.com/sreyun/openaiops/releases)
 
+[Live demo](https://aiops.demo.sreyun.com) · [Product page](https://www.sreyun.com/en/product/openaiops.html) · Made by [SREYUN](https://www.sreyun.com/en/)
+
 </div>
 
 ---
