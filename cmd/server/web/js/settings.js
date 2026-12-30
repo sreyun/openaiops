@@ -2616,7 +2616,7 @@ async function loadLicenseInfo() {
       : "";
     const quota = `${l.used_hosts || 0} / ${l.max_hosts ? l.max_hosts : "不限"}（历史峰值 ${l.peak_hosts || 0}）`;
     el.innerHTML = `<div class="sre-row"><div class="sre-row-main">
-        <div class="sre-row-title"><span class="tag ${cls}">${esc(stateText)}</span>${l.enforced ? "" : ' <span class="tag">未强制</span>'} ${esc(l.customer || "")}</div>
+        <div class="sre-row-title"><span class="tag ${cls}">${esc(stateText)}</span>${l.enforced ? "" : ' <span class="tag">未强制</span>'}${l.edition ? ` <span class="tag">${esc(l.edition)}</span>` : ""}</div>
         <div class="sre-row-sub">有效期至 ${esc(expires)} ${esc(daysNote)} · 主机用量 ${esc(quota)}${l.error ? " · " + esc(l.error) : ""}</div>
         <div class="sre-row-sub mono">部署指纹：${esc(l.install_id || "")}</div>
       </div></div>`;

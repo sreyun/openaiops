@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -140,19 +141,30 @@ func countAlertLevels(alerts []Alert) (crit, warn int) {
 // licenseStatus returns the current license status backed by LicenseHub Ed25519 verification.
 func (s *Server) licenseStatus() licenseStatusResult {
 	st := s.currentLicenseStatus()
+	isActivated := st.Edition != "community" && (st.State == "valid" || st.State == "grace")
+	customer := st.Customer
+	if st.Edition != "community" || st.Serial != "" || strings.Contains(customer, "@") {
+		customer = ""
+	}
+	buyURL := st.BuyURL
+	vendor := "sreyun"
+	if isActivated {
+		buyURL = ""
+		vendor = ""
+	}
 	res := licenseStatusResult{
 		State:       "active",
 		DaysLeft:    9999,
 		MaxHosts:    st.Limits.MaxHosts,
 		ReadOnly:    false,
 		Enforced:    false,
-		Vendor:      "sreyun",
+		Vendor:      vendor,
 		InstallID:   st.MachineCode,
 		Edition:     st.Edition,
-		Customer:    st.Customer,
+		Customer:    customer,
 		Serial:      st.Serial,
 		ExpiresAt:   st.ExpiresAt,
-		BuyURL:      st.BuyURL,
+		BuyURL:      buyURL,
 		UpgradePath: st.UpgradePath,
 		Error:       st.Reason,
 	}
