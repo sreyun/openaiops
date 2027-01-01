@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -636,17 +637,74 @@ func (m *hostSecurityManager) summary() []map[string]any {
 
 // --- OSV --- (query / hydration / severity scoring: host_security_osv.go)
 
+var (
+	osvDebBackportRe = regexp.MustCompile(`(?i)deb(\d+)u`)
+	osvDebDistroRe   = regexp.MustCompile(`(?i)debian[^0-9]*(\d+)`)
+	osvUbuntuVerRe   = regexp.MustCompile(`\b(\d{2}\.\d{2})\b`)
+	osvAlpineVerRe   = regexp.MustCompile(`(?i)\bv?(\d+\.\d+)\b`)
+)
+
+func qualifyOSVEcosystem(eco, distro, version string) string {
+	if eco == "" || strings.Contains(eco, ":") {
+		return eco
+	}
+	d := strings.ToLower(distro)
+	switch eco {
+	case "Debian":
+		if m := osvDebBackportRe.FindStringSubmatch(version); len(m) == 2 {
+			return "Debian:" + m[1]
+		}
+		if m := osvDebDistroRe.FindStringSubmatch(distro); len(m) == 2 {
+			return "Debian:" + m[1]
+		}
+		for codename, rel := range map[string]string{
+			"stretch":  "9",
+			"buster":   "10",
+			"bullseye": "11",
+			"bookworm": "12",
+			"trixie":   "13",
+			"forky":    "14",
+		} {
+			if strings.Contains(d, codename) {
+				return "Debian:" + rel
+			}
+		}
+	case "Ubuntu":
+		if m := osvUbuntuVerRe.FindStringSubmatch(distro); len(m) == 2 {
+			return "Ubuntu:" + m[1]
+		}
+		if m := osvUbuntuVerRe.FindStringSubmatch(version); len(m) == 2 {
+			return "Ubuntu:" + m[1]
+		}
+		for codename, rel := range map[string]string{
+			"bionic": "18.04",
+			"focal":  "20.04",
+			"jammy":  "22.04",
+			"noble":  "24.04",
+		} {
+			if strings.Contains(d, codename) {
+				return "Ubuntu:" + rel
+			}
+		}
+	case "Alpine":
+		if m := osvAlpineVerRe.FindStringSubmatch(distro); len(m) == 2 {
+			return "Alpine:v" + m[1]
+		}
+	}
+	return eco
+}
+
 func mapPkgEcosystem(pkg hsAgentPkg, distro, pkgMgr string) (eco, name string) {
 	name = strings.TrimSpace(pkg.Name)
 	if name == "" {
 		return "", ""
 	}
 	if e := strings.TrimSpace(pkg.Ecosystem); e != "" {
-		return e, name
+		return qualifyOSVEcosystem(e, distro, pkg.Version), name
 	}
 	switch strings.ToLower(pkgMgr) {
 	case "apk":
-		return "Alpine", name
+		return qualifyOSVEcosystem("Alpine", distro, pkg.Version), name
 	case "rpm":
 		d := strings.ToLower(distro)
 		switch {
@@ -677,9 +735,9 @@ func mapPkgEcosystem(pkg hsAgentPkg, distro, pkgMgr string) (eco, name string) {
 		// dpkg / apt
 		d := strings.ToLower(distro)
 		if strings.Contains(d, "ubuntu") {
-			return "Ubuntu", name
+			return qualifyOSVEcosystem("Ubuntu", distro, pkg.Version), name
 		}
-		return "Debian", name
+		return qualifyOSVEcosystem("Debian", distro, pkg.Version), name
 	}
 }
 
