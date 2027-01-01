@@ -137,3 +137,75 @@ func TestClamAVDefaultEnabled(t *testing.T) {
 		t.Fatal("disable_clamav should win")
 	}
 }
+
+func TestMapPkgEcosystemReleaseScopedForBackports(t *testing.T) {
+	cases := []struct {
+		name    string
+		pkg     hsAgentPkg
+		distro  string
+		pkgMgr  string
+		wantEco string
+	}{
+		{
+			name:    "debian12_from_deb12u_suffix",
+			pkg:     hsAgentPkg{Name: "busybox", Version: "1:1.35.0-4+deb12u1+b1"},
+			distro:  "debian",
+			pkgMgr:  "dpkg",
+			wantEco: "Debian:12",
+		},
+		{
+			name:    "debian12_from_distro_string",
+			pkg:     hsAgentPkg{Name: "openssl", Version: "3.0.11-1~deb12u2"},
+			distro:  "Debian GNU/Linux 12 (bookworm)",
+			pkgMgr:  "dpkg",
+			wantEco: "Debian:12",
+		},
+		{
+			name:    "debian12_from_codename",
+			pkg:     hsAgentPkg{Name: "curl", Version: "7.88.1-10"},
+			distro:  "Debian bookworm",
+			pkgMgr:  "dpkg",
+			wantEco: "Debian:12",
+		},
+		{
+			name:    "debian11_from_deb11u_suffix_even_when_agent_sets_bare_debian",
+			pkg:     hsAgentPkg{Name: "busybox", Version: "1:1.30.1-6+deb11u1", Ecosystem: "Debian"},
+			distro:  "debian",
+			pkgMgr:  "dpkg",
+			wantEco: "Debian:11",
+		},
+		{
+			name:    "ubuntu_release_scoped",
+			pkg:     hsAgentPkg{Name: "openssl", Version: "3.0.2-0ubuntu1.18"},
+			distro:  "Ubuntu 22.04.5 LTS",
+			pkgMgr:  "dpkg",
+			wantEco: "Ubuntu:22.04",
+		},
+		{
+			name:    "alpine_release_scoped",
+			pkg:     hsAgentPkg{Name: "busybox", Version: "1.36.1-r29"},
+			distro:  "Alpine Linux v3.20",
+			pkgMgr:  "apk",
+			wantEco: "Alpine:v3.20",
+		},
+		{
+			name:    "explicit_versioned_ecosystem_preserved",
+			pkg:     hsAgentPkg{Name: "busybox", Version: "1:1.35.0-4+deb12u1+b1", Ecosystem: "Debian:12"},
+			distro:  "debian",
+			pkgMgr:  "dpkg",
+			wantEco: "Debian:12",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eco, name := mapPkgEcosystem(tc.pkg, tc.distro, tc.pkgMgr)
+			if name != tc.pkg.Name {
+				t.Fatalf("name = %q, want %q", name, tc.pkg.Name)
+			}
+			if eco != tc.wantEco {
+				t.Fatalf("ecosystem = %q, want %q", eco, tc.wantEco)
+			}
+		})
+	}
+}
